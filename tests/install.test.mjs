@@ -420,9 +420,9 @@ test("all platform transforms", () => {
         assert.match(dispatch, /codex dispatch for \$gsd-path/, label);
         assert.ok(agentsKept, label);
       } else if (target === "opencode") {
-        assert.match(content, /Run gsd-path, gsd-path-build, and gsd-path-discuss/, label);
+        assert.match(content, /Run @gsd-path, @gsd-path-build, and @gsd-path-discuss/, label);
         assert.doesNotMatch(content, /[$/]gsd-path/, label);
-        assert.match(dispatch, /opencode dispatch for gsd-path/, label);
+        assert.match(dispatch, /opencode dispatch for @gsd-path/, label);
         assert.ok(!agentsKept, label);
       } else if (target === installer.SHARED_AGENT_PROFILE) {
         assert.match(content, /\$gsd-path \(Codex\)/, label);
@@ -441,7 +441,7 @@ test("all platform transforms", () => {
       }
       if (target === "opencode" || target === installer.SHARED_AGENT_PROFILE) {
         assert.match(content, /opencode\/autoinvoke: "false"/, label);
-        assert.match(content, /opencode\/slash: "true"/, label);
+        assert.doesNotMatch(content, /opencode\/slash/, label);
       }
     }
   }
@@ -475,6 +475,43 @@ test("staging from the real repo applies the real platform adapter to every skil
       assert.equal(router.split(invocation).length - 1, 1);
       assert.doesNotMatch(router, /\(other hosts\)/);
     }
+  }
+});
+
+test("opencode staging uses @skill and leaves repository paths alone", () => {
+  const staged = path.join(root, "staged-real-opencode");
+  fs.mkdirSync(staged);
+  installer.stageTarget(REPO_ROOT, "opencode", staged);
+  const router = fs.readFileSync(path.join(staged, "gsd-path", "SKILL.md"), "utf8");
+  const config = fs.readFileSync(
+    path.join(staged, "gsd-path", "references", "config.md"),
+    "utf8"
+  );
+  const buildNative = fs.readFileSync(
+    path.join(staged, "gsd-path", "references", "build-native.md"),
+    "utf8"
+  );
+  const runtime = fs.readFileSync(
+    path.join(staged, "gsd-path", "references", "runtime-selection.md"),
+    "utf8"
+  );
+  assert.match(router, /@gsd-path status/);
+  assert.match(router, /opencode\/autoinvoke: "false"/);
+  assert.doesNotMatch(router, /opencode\/slash/);
+  assert.doesNotMatch(router, /[$/]gsd-path status/);
+  assert.doesNotMatch(router, /\$gsd-path/);
+  assert.match(router, /\.\.\/gsd-path-forensics\/scripts\/pipeline_diagnose\.py/);
+  assert.match(config, /@path config/);
+  assert.doesNotMatch(config, /\/path config/);
+  assert.doesNotMatch(config, /\$path/);
+  assert.match(buildNative, /skills\/gsd-path/);
+  assert.match(runtime, /refs\/gsd-path\//);
+  for (const file of fs.readdirSync(staged, { recursive: true })) {
+    const full = path.join(staged, file);
+    if (!full.endsWith(".md") || !fs.statSync(full).isFile()) continue;
+    const text = fs.readFileSync(full, "utf8");
+    assert.doesNotMatch(text, /\$gsd-path|\$path/, file);
+    assert.doesNotMatch(text, /\/gsd-path status|\/path status|\/path config/, file);
   }
 });
 
