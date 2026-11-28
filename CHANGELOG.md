@@ -18,6 +18,9 @@ test-only changes are not listed; the Git history has them.
 - Roll back a pull-request milestone that awaits merge when a required forge check fails, with `archive_milestone.py abandon-integration`: it closes the PR unmerged, rewinds the bound branch, and routes the failing check to patch planning so the milestone re-ships.
 
 ### Fixed
+- Check a backticked `path:line`, `path:line-line`, or `path:line:column` citation in a task brief against the path, so a missing file is not skipped when the citation includes a location.
+- Warn when a task Verify has more than one command and does not stop at the first failure (`set -e` or steps joined with `&&`). The Verify still runs as written.
+- Let routing continue after a milestone is abandoned when a closed build recovery on the same branch belongs to that milestone.
 - Link the installed `WORKFLOW.md` to GitHub so its links resolve in consuming projects. Existing installs keep their copy; see [UPDATE.md](UPDATE.md) to adopt it.
 - Land and recover tasks that declare non-ASCII paths, such as `docs/4-决策/x.md`, without a `core.quotePath` workaround.
 - Let a parallel task coder delete files in a dispatched task worktree when the hook runs from the primary checkout, and accept non-ASCII literal paths in guarded delete and move commands.
