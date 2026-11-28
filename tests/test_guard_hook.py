@@ -3722,9 +3722,16 @@ class GuardHookTests(unittest.TestCase):
         subprocess.run(["git", "remote", "add", "origin", str(repo)], cwd=repo, check=True)
         outside = repo.parent / "outside"
         outside.mkdir()
-        helper = shlex.quote(str(Path(guard_hook.__file__).with_name("status_runtime.py")))
-        quoted_repo = shlex.quote(str(repo))
-        quoted_outside = shlex.quote(str(outside))
+        # Forward slashes: a backslash in a helper command is unproven, and
+        # shlex.quote of a Windows path leaves the redirect target split.
+        def quoted(path):
+            return shlex.quote(Path(path).as_posix())
+
+        helper = quoted(Path(guard_hook.__file__).with_name("status_runtime.py"))
+        quoted_repo = quoted(repo)
+        quoted_outside = quoted(outside)
+        outside_out = quoted(outside / "out")
+        outside_status = quoted(outside / "status.json")
 
         allowed = (
             'grep -n "program" README.md',
@@ -3744,9 +3751,9 @@ class GuardHookTests(unittest.TestCase):
             f'cd {quoted_outside} && FOO="$(whoami)" env',
             "ls README.md 2>&1",
             "ls README.md 2>/dev/null",
-            f"ls README.md > {quoted_outside}/out",
+            f"ls README.md > {outside_out}",
             f"python3 -B {helper} --repo {quoted_repo}",
-            f"python3 -B {helper} --repo {quoted_repo} > {quoted_outside}/status.json",
+            f"python3 -B {helper} --repo {quoted_repo} > {outside_status}",
             f"python3 -B {helper} --repo {quoted_repo} 2>&1",
         )
         denied = (
