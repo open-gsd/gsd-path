@@ -2724,7 +2724,7 @@ class DispatchDriverTests(unittest.TestCase):
         receipt = self.panel(root, "--wait", "60", default_resources=True)
         self.assertEqual(receipt["status"], "pass", receipt)
         self.assertEqual(receipt["families"]["gpt"]["slug"], "gpt-6-astra")
-        self.assertTrue((root / ".project/review/wave-1.cycle1.panel.gpt.md").is_file())
+        self.assertFalse((root / ".project/review/wave-1.cycle1.panel.gpt.md").exists())
         self.assertTrue((root / receipt["panel"]).is_file())
         self.assertEqual(self.subjects(root)[0], "build: record wave 1 cycle 1 review")
         self.assertEqual(run_git(root, "status", "--porcelain").stdout, "")

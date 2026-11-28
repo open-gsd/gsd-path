@@ -16,13 +16,16 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 if __package__:
     from .pipeline_state import PipelineStateError, load_state
     from . import _common
+    from .archive_milestone import ArchiveError, canonical_wave_files
 else:
     try:
         from pipeline_state import PipelineStateError, load_state
         import _common
+        from archive_milestone import ArchiveError, canonical_wave_files
     except ImportError:  # pragma: no cover - package imports used by tests
         from scripts.pipeline_state import PipelineStateError, load_state
         from scripts import _common
+        from scripts.archive_milestone import ArchiveError, canonical_wave_files
 
 
 PIPELINE = "gsd-path/v2"
@@ -2290,6 +2293,12 @@ def validate_wave_evidence(
         raise HandoffError(
             f"wave review must be the canonical path {expected_review.as_posix()}"
         )
+    # The archive name check, run at the wave gate (#565). A per-family panel
+    # file that only claims a wave-cycle name must not wait until complete.
+    try:
+        canonical_wave_files(root / project_dir / "review")
+    except ArchiveError as error:
+        raise HandoffError(str(error)) from error
     wave = int(named.group("wave"))
     cycle = int(named.group("cycle"))
     lens = named.group("lens")

@@ -33,6 +33,14 @@ if __package__:
 else:
     import roadmap
 
+if __package__:
+    from .archive_milestone import ArchiveError, require_plan_panel_evidence
+else:
+    try:
+        from archive_milestone import ArchiveError, require_plan_panel_evidence
+    except ImportError:  # pragma: no cover - package imports used by tests
+        from scripts.archive_milestone import ArchiveError, require_plan_panel_evidence
+
 if __package__:  # imported as scripts.state_checkpoint
     from . import pipeline_state
     from .pipeline_state import (
@@ -449,6 +457,27 @@ def _resume_checkpoint_locked(
     return approved
 
 
+def _require_plan_panel(repo: Path, project_dir: str) -> None:
+    """The archive panel rule, run at plan approval (#565).
+
+    A plan approval that has no PLAN.md yet (pre-Git deferral) has no
+    review_panel line to enforce. A symlink is still rejected.
+    """
+    track = pipeline_state._track_root(repo, project_dir)
+    plan_path = track / "plan" / "PLAN.md"
+    if not plan_path.exists() and not plan_path.is_symlink():
+        return
+    plan_text = pipeline_state._read_real_file(plan_path, "PLAN.md")
+    try:
+        require_plan_panel_evidence(
+            plan_text,
+            track / "review" / "PLAN-PANEL.md",
+            track / "review" / "PLAN-PANEL.skipped.json",
+        )
+    except ArchiveError as error:
+        raise PipelineStateError(str(error)) from error
+
+
 def _validate_plan_briefs(repo: Path, kind: str, project_dir: str) -> None:
     if kind != "plan":
         return
@@ -614,6 +643,8 @@ def checkpoint_approval(
         recovery_reviews = None
         if kind == "plan" and project_dir == ".project":
             recovery_reviews = pipeline_state._build_recovery().restore_unchanged_reviews(resolved)
+        if kind == "plan":
+            _require_plan_panel(resolved, project_dir)
         expected = {
             "phase": state.phase,
             "status": state.status,
@@ -730,6 +761,8 @@ def defer_approval(
             if recovery and recovery["active"]:
                 raise PipelineStateError("build recovery requires a plan checkpoint")
         _validate_plan_briefs(resolved, kind, project_dir)
+        if kind == "plan":
+            _require_plan_panel(resolved, project_dir)
         if patch:
             event = "patch plan approved"
         expected = {

@@ -1873,6 +1873,20 @@ class Panel(Children):
     def relative(self, family: str) -> str:
         return f"{self.project_dir}/review/wave-{self.wave}.cycle{self.cycle}.panel.{family}.md"
 
+    def drop_merged_family_files(self) -> None:
+        """Remove collected family reviews once merge has consumed them (#565)."""
+        prefix = f"{self.project_dir}/review/wave-{self.wave}.cycle{self.cycle}.panel."
+        for entry in self.receipt.get("families", {}).values():
+            relative = entry.get("path")
+            if not isinstance(relative, str) or not relative.startswith(prefix) or not relative.endswith(".md"):
+                continue
+            if relative == f"{prefix}md":
+                continue
+            path = self.primary / relative
+            if path.is_symlink() or not path.is_file():
+                continue
+            path.unlink()
+
     def brief(self, state: Dict[str, object], tasks: List[Dict[str, object]], depth: str, review: str) -> str:
         agents = self.primary / "AGENTS.md"
         lines = [
@@ -2030,6 +2044,9 @@ class Panel(Children):
             failure = self.input_failure(str(roster["base"]), paths)
             if failure:
                 raise DriverStop(failure)
+            # The merged panel.md is the canonical artifact. A per-family
+            # wave-cycle name left in review/ fails the wave gate and complete.
+            self.drop_merged_family_files()
             self.checkpoint(paths, "persist the wave review and its review panel")
             self.receipt["status"] = "pass"
             return self.receipt

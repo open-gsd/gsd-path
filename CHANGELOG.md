@@ -18,7 +18,7 @@ test-only changes are not listed; the Git history has them.
 - Roll back a pull-request milestone that awaits merge when a required forge check fails, with `archive_milestone.py abandon-integration`: it closes the PR unmerged, rewinds the bound branch, and routes the failing check to patch planning so the milestone re-ships.
 
 ### Fixed
-- Plan approval checks plan-panel evidence, and the wave gate rejects a non-canonical wave-cycle file in `review/`, using the same checks archive uses.
+- Plan approval checks plan-panel evidence, and the wave gate rejects a non-canonical wave-cycle file in `review/`, using the same checks archive uses. After a wave panel merges, its per-family review files are removed from `review/`.
 - Link the installed `WORKFLOW.md` to GitHub so its links resolve in consuming projects. Existing installs keep their copy; see [UPDATE.md](UPDATE.md) to adopt it.
 - Land and recover tasks that declare non-ASCII paths, such as `docs/4-决策/x.md`, without a `core.quotePath` workaround.
 - Let a parallel task coder delete files in a dispatched task worktree when the hook runs from the primary checkout, and accept non-ASCII literal paths in guarded delete and move commands.
