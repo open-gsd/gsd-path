@@ -35,7 +35,6 @@ if __package__:
         collect_artifact_recoveries,
     )
     from . import _common
-    from . import detect_project
     from . import roadmap
 else:
     try:
@@ -46,10 +45,9 @@ else:
             collect_artifact_recoveries,
         )
         import _common
-        import detect_project
         import roadmap
     except ModuleNotFoundError as error:  # pragma: no cover - package imports used by tests
-        if error.name not in {"isolation", "_common", "detect_project", "roadmap"}:
+        if error.name not in {"isolation", "_common", "roadmap"}:
             raise
         from scripts.isolation import (
             IsolationError,
@@ -57,7 +55,7 @@ else:
             checkpoint as isolation_checkpoint,
             collect_artifact_recoveries,
         )
-        from scripts import _common, detect_project, roadmap
+        from scripts import _common, roadmap
 
 try:  # pragma: no cover - exercised only on Windows
     import fcntl
@@ -2308,7 +2306,21 @@ def _state_template() -> Path:
     raise PipelineStateError("cannot find the state template")
 
 
+def _detect_project():
+    # Imported here so loading this module does not pin detect_project to the
+    # process before a selected runtime reloads the scripts package.
+    if __package__:
+        from . import detect_project
+    else:
+        try:
+            import detect_project
+        except ModuleNotFoundError:  # pragma: no cover - package imports used by tests
+            from scripts import detect_project
+    return detect_project
+
+
 def _require_owned(repo: Path) -> str:
+    detect_project = _detect_project()
     try:
         payload = detect_project.classify(repo)
     except detect_project.DetectError as error:
@@ -2414,6 +2426,7 @@ def open_lookahead(
     def reclassify() -> str:
         return _require_owned(resolved)
 
+    detect_project = _detect_project()
     try:
         detect_project.publish_lookahead_state(resolved, rendered, reclassify)
     except detect_project.DetectError as error:

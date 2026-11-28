@@ -10,7 +10,7 @@ from datetime import date
 from pathlib import Path
 from unittest import mock
 
-from scripts import pipeline_git, pipeline_state, state_checkpoint, state_promote
+from scripts import detect_project, pipeline_git, pipeline_state, state_checkpoint, state_promote
 from tests.test_task_briefs import PLAN_WAVE, TASK_TEMPLATE
 
 PIPELINE_STATE_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "pipeline_state.py"
@@ -990,7 +990,7 @@ class PipelineStateTests(unittest.TestCase):
             (project / "ROADMAP.md").write_bytes(
                 roadmap_text().replace("Status: shipped\n", "Status: active\n", 1).encode("utf-8"),
             )
-            real_classify = pipeline_state.detect_project.classify
+            real_classify = detect_project.classify
             calls = {"count": 0}
 
             def classify(target):
@@ -999,7 +999,7 @@ class PipelineStateTests(unittest.TestCase):
                     return {"verdict": "orphan", "pipeline": None, "signals": [], "orphan_paths": [], "route": "recover-orphan"}
                 return real_classify(target)
 
-            with mock.patch.object(pipeline_state.detect_project, "classify", side_effect=classify):
+            with mock.patch.object(detect_project, "classify", side_effect=classify):
                 with self.assertRaisesRegex(pipeline_state.PipelineStateError, "not owned"):
                     pipeline_state.open_lookahead(repo, "second")
             self.assertFalse((project / "next").exists())
