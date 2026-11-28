@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 from . import subprocess_platform
 
@@ -21,6 +21,26 @@ def _git(root: str, *args: str) -> Optional[str]:
     if result.returncode != 0:
         return None
     return result.stdout.strip()
+
+
+def revision_key(root) -> Tuple[Optional[str], Optional[bool], Optional[str], Optional[str]]:
+    """Git facts a Path card reads that a `.project` mtime does not.
+
+    A ship commit, a dirty worktree, a push of the bound branch, and a fetch
+    of origin's default branch change this key. A directory that is not a
+    Git checkout stays a constant empty key so the poll does not spawn Git
+    for it (#561).
+    """
+    root = str(root)
+    if not (Path(root) / ".git").exists():
+        return (None, None, None, None)
+    facts = git_branch_head_dirty(root)
+    return (
+        facts["head"],
+        facts["dirty"],
+        _git(root, "rev-parse", "--verify", "--quiet", "@{upstream}"),
+        _git(root, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/HEAD"),
+    )
 
 
 def git_branch_head_dirty(root) -> dict:

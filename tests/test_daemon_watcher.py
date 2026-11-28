@@ -175,6 +175,56 @@ class WatcherTests(unittest.TestCase):
         watcher.poll_once(scan_sessions=False)
         self.assertIsNot(watcher.projects[str(self.project)], stale)
 
+    def git(self, *args: str) -> str:
+        import subprocess
+        result = subprocess.run(
+            ["git", "-C", str(self.project), *args],
+            check=True, capture_output=True, text=True,
+        )
+        return result.stdout.strip()
+
+    def test_reprobes_when_git_changes_without_a_project_write(self) -> None:
+        make_project(self.project)
+        self.git("init", "-b", "gsd-path/M001")
+        self.git("config", "user.email", "test@example.test")
+        self.git("config", "user.name", "Test")
+        self.git("add", ".")
+        self.git("commit", "-m", "base")
+        self.git("remote", "add", "origin", str(self.project))
+        calls = []
+        watcher = self.watcher(probe_hook=calls.append)
+        watcher.poll_once(scan_sessions=False)
+        watcher.poll_once(scan_sessions=False)
+        self.assertEqual(calls, [str(self.project)])
+
+        self.git("commit", "--allow-empty", "-m", "ship")
+        watcher.poll_once(scan_sessions=False)
+        self.assertEqual(len(calls), 2)
+
+        (self.project / "README").write_text("uncommitted\n", encoding="utf-8")
+        watcher.poll_once(scan_sessions=False)
+        watcher.poll_once(scan_sessions=False)
+        self.assertEqual(len(calls), 3)
+
+        self.git("update-ref", "refs/remotes/origin/M001", "HEAD")
+        self.git("branch", "--set-upstream-to", "origin/M001")
+        watcher.poll_once(scan_sessions=False)
+        self.assertEqual(len(calls), 4)
+        remote_only = self.git("commit-tree", "HEAD^{tree}", "-m", "pushed")
+        self.git("update-ref", "refs/remotes/origin/M001", remote_only)
+        watcher.poll_once(scan_sessions=False)
+        self.assertEqual(len(calls), 5)
+
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        watcher.poll_once(scan_sessions=False)
+        self.assertEqual(len(calls), 6)
+        other_main = self.git("commit-tree", "HEAD^{tree}", "-m", "fetched main")
+        self.git("update-ref", "refs/remotes/origin/main", other_main)
+        watcher.poll_once(scan_sessions=False)
+        watcher.poll_once(scan_sessions=False)
+        self.assertEqual(len(calls), 7)
+
     def test_reprobes_when_ship_writes_the_member_close_journal(self) -> None:
         # The journal lives in the Git common dir and ship never touches .project for it.
         import json
