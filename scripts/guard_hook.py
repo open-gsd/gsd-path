@@ -2806,6 +2806,7 @@ def shell_tokens(command, direct=True):
                 )
                 part.descriptor = descriptor
                 part.literal = literal
+                part.source = word if len(parts) == 1 else str(part)
                 tokens.append(part)
     except ValueError as error:
         raise ValueError(
@@ -2822,12 +2823,12 @@ def shell_tokens(command, direct=True):
     marked = []
     for token in tokens:
         count = sum(character in PARAMETER_MARKERS for character in token)
-        redirection, descriptor, literal = (
-            token.redirection, token.descriptor, token.literal
+        redirection, descriptor, literal, source = (
+            token.redirection, token.descriptor, token.literal, token.source
         )
         token = ShellToken(token)
-        token.redirection, token.descriptor, token.literal = (
-            redirection, descriptor, literal
+        token.redirection, token.descriptor, token.literal, token.source = (
+            redirection, descriptor, literal, source
         )
         token.double_quoted, flags = tuple(flags[:count]), flags[count:]
         marked.append(token)
@@ -4787,12 +4788,61 @@ def bundled_helper_invocation(command, tokens, working_directories, helpers=PIPE
     return False
 
 
+def _unquoted_shell_metacharacter(token):
+    """Whether a token still contains shell syntax the guard did not parse as an operator.
+
+    A redirection token is already an operator. A fully quoted word is data,
+    including a `|` inside `'a|b'`. A mixed word is data only for the characters
+    that were inside a plain quoted segment (`--format="%H | %s"`).
+    """
+    if getattr(token, "redirection", False):
+        return False
+    if getattr(token, "literal", None) == "quoted":
+        return False
+    source = getattr(token, "source", None)
+    if getattr(token, "literal", None) == "mixed" and source is not None:
+        return AMBIGUOUS_SHELL_SYNTAX.search(PLAIN_QUOTED_SEGMENT.sub("", source)) is not None
+    return AMBIGUOUS_SHELL_SYNTAX.search(str(token)) is not None
+
+
+def _python_helper_command(tokens):
+    for token in tokens:
+        if SHELL_ASSIGNMENT_PATTERN.match(token):
+            continue
+        name = str(token).replace("\\", "/").rsplit("/", 1)[-1].casefold()
+        return name in {"python", "python3", "py", "python.exe", "python3.exe", "py.exe"}
+    return False
+
+
+def tokens_without_shell_redirections(tokens):
+    """Drop redirection operators, their targets, and a descriptor digit written against them."""
+    skip = set()
+    for index, token in enumerate(tokens):
+        if getattr(token, "literal", None) == "quoted":
+            continue
+        if ">" not in token and "<" not in token:
+            continue
+        if not set(token) <= SHELL_WRITE_REDIRECTION_CHARS:
+            continue
+        skip.add(index)
+        if (
+            index
+            and str(tokens[index - 1]).isdigit()
+            and len(tokens[index - 1]) == 1
+            and getattr(tokens[index - 1], "redirection", False)
+        ):
+            skip.add(index - 1)
+        if index + 1 < len(tokens):
+            skip.add(index + 1)
+    return [token for index, token in enumerate(tokens) if index not in skip]
+
+
 def archive_command_is_read_only(
     command, tokens, archive_context=False, git_commands=ARCHIVE_READ_GIT_COMMANDS,
     source=None,
 ):
     """`source` is the unexpanded (segment, assignments) whose tokens keep their quote flags."""
-    if archive_context and AMBIGUOUS_SHELL_SYNTAX.search(command):
+    if archive_context and any(_unquoted_shell_metacharacter(token) for token in tokens):
         return False
     if not archive_context:
         return True
@@ -4815,6 +4865,15 @@ def archive_command_is_read_only(
     if executable == "sed":
         in_place, _inputs, script_is_read_only = sed_arguments(arguments)
         return not in_place and script_is_read_only
+    if git_commands == CLOSED_READ_GIT_COMMANDS and executable in {"date", "ps"}:
+        # `date -s` / `--set` changes the clock. Display forms and `ps` do not
+        # write the closed milestone (#560).
+        if executable == "date" and any(
+            argument.startswith("-s") or argument.startswith("--set")
+            for argument in arguments
+        ):
+            return False
+        return True
     if executable in ARCHIVE_READ_COMMANDS:
         return True
     if executable != "git":
@@ -5041,7 +5100,8 @@ def _closed_fetch_allowed(git, segment, directories) -> bool:
     git_command);
     (2) the remote's configuration fetches read-only (see
     _configured_fetch_read_only).
-    Any refspec or option on the command line stays denied.
+    Any refspec stays denied. The only command-line options allowed are
+    the exact quiet flags `-q` and `--quiet`.
     """
     if git is None:
         return False
@@ -5054,10 +5114,13 @@ def _closed_fetch_allowed(git, segment, directories) -> bool:
         index += 2
     if words[index:index + 1] != ["fetch"]:
         return False
-    remote = arguments[0] if arguments else None
-    if remote is not None and not REMOTE_NAME.fullmatch(remote):
+    operands = [
+        argument for argument in arguments if argument not in {"-q", "--quiet"}
+    ]
+    if len(operands) > 1:
         return False
-    if len(arguments) > 1:
+    remote = operands[0] if operands else None
+    if remote is not None and not REMOTE_NAME.fullmatch(remote):
         return False
     if remote is None:
         # No argument fetches the current branch's remote, else origin.
@@ -5087,6 +5150,16 @@ def closed_shell_execution_reason(
         helpers = helpers | {"discussion_records.py"}
     if bundled_helper_invocation(command, tokens, working_directories, helpers):
         return None
+    stripped = tokens_without_shell_redirections(tokens)
+    if stripped != list(tokens) and _python_helper_command(stripped):
+        # A pinned helper stays read-only when its only additions are
+        # redirections. An in-repo or protected target is still a write.
+        # Only a python helper is reconsidered: stripping redirections from
+        # `exec 3>/dev/null` would otherwise look like a bare `exec`.
+        if bundled_helper_invocation(
+            shlex.join(stripped), stripped, working_directories, helpers
+        ) and protected_shell_write_reason(tokens, working_directories) is None:
+            return None
     for segment, directories, assignments, _prefix in shell_segment_contexts(
         tokens, working_directories, initial_assignments
     ):
@@ -5221,8 +5294,19 @@ def command_denial(command, working_directories, allow_destructive=True):
         reason = closed_shell_execution_reason(command, tokens, working_directories)
         if reason:
             return reason
-        for inner in substitutions:
-            reason = command_denial(inner, working_directories, allow_destructive=False)
+        substitution_directories = {}
+        for segment, directories, _assignments, _prefix in shell_segment_contexts(
+            tokens, working_directories
+        ):
+            for token in segment:
+                for match in SUBSTITUTION_PLACEHOLDER_SYNTAX.finditer(token):
+                    substitution_directories[int(match.group(1))] = directories
+        for index, inner in enumerate(substitutions):
+            reason = command_denial(
+                inner,
+                substitution_directories.get(index, working_directories),
+                allow_destructive=False,
+            )
             if reason is not None:
                 return reason
         for segment, directories, assignments, prefix in shell_segment_contexts(

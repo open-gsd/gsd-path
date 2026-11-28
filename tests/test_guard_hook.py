@@ -3716,6 +3716,62 @@ class GuardHookTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assert_denied(inside(command))
 
+    def test_closed_milestone_read_only_commands_from_issue_560(self):
+        repo = self.make_closed_milestone_repo()
+        (repo / "README.md").write_text("program roadmap\n", encoding="utf-8")
+        subprocess.run(["git", "remote", "add", "origin", str(repo)], cwd=repo, check=True)
+        outside = repo.parent / "outside"
+        outside.mkdir()
+        helper = shlex.quote(str(Path(guard_hook.__file__).with_name("status_runtime.py")))
+        quoted_repo = shlex.quote(str(repo))
+        quoted_outside = shlex.quote(str(outside))
+
+        allowed = (
+            'grep -n "program" README.md',
+            'grep -n -E "program|roadmap" README.md',
+            "grep -c 'zoo|ontology' README.md",
+            'git log -1 --format="%H %s" HEAD',
+            'git log -1 --format="%H | %s" HEAD',
+            'date "+%H:%M:%S"',
+            "date",
+            "ps",
+            "ps -axo pid,command | grep python",
+            "git fetch origin",
+            "git fetch origin --quiet",
+            "git fetch --quiet origin",
+            "git status --short",
+            f"cd {quoted_outside} && grep -n -E 'a|b' /etc/hosts",
+            f'cd {quoted_outside} && FOO="$(whoami)" env',
+            "ls README.md 2>&1",
+            "ls README.md 2>/dev/null",
+            f"ls README.md > {quoted_outside}/out",
+            f"python3 -B {helper} --repo {quoted_repo}",
+            f"python3 -B {helper} --repo {quoted_repo} > {quoted_outside}/status.json",
+            f"python3 -B {helper} --repo {quoted_repo} 2>&1",
+        )
+        denied = (
+            "gh issue list --repo open-gsd/gsd-path --limit 1",
+            "date -s now",
+            "date --set now",
+            "ls README.md > notes.txt",
+            "ls README.md >& notes.txt",
+            "echo hello > notes.txt",
+            "git fetch origin main",
+            "git fetch --prune origin",
+            "git commit -m 'a|b'",
+            "ps | tee notes.txt",
+            f"python3 -B {helper} --repo {quoted_repo} > notes.txt",
+            f'cd {quoted_outside} && FOO="$(rm {quoted_repo}/README.md)" env',
+            f'cd {quoted_outside} && FOO="$(git -C {quoted_repo} commit -m x)" env',
+            "python3 -c 'print(1)'",
+        )
+        for command in allowed:
+            with self.subTest(command=command, decision="allow"):
+                self.assert_allowed(self.bash_in(repo, command))
+        for command in denied:
+            with self.subTest(command=command, decision="deny"):
+                self.assert_denied(self.bash_in(repo, command))
+
     def test_git_global_execution_options_deny_everywhere(self):
         # The pre-#468 hole: global options before the subcommand were
         # stripped before the read-only checks, so --upload-pack/--exec
