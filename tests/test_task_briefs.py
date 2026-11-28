@@ -269,7 +269,7 @@ class TaskBriefTests(unittest.TestCase):
             self.assertEqual(code, 0, error)
             warning = "T001: ## Verify runs more than one command and does not stop at the first failure"
             self.assertIn(warning, json.loads(output)["warnings"])
-            self.assertIn(f"task brief warning: {warning}", error)
+            self.assertNotIn(warning, error)
             for verify in (
                 "set -e\npython3 tests/test_app.py\ngrep ok tests/test_app.py",
                 "set -euo pipefail\npython3 tests/test_app.py\ngrep ok tests/test_app.py",

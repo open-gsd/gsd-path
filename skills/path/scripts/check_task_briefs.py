@@ -4,8 +4,10 @@
 
 The check is read-only and idempotent: git queries and file reads, no writes.
 Progress goes to stderr (one line every 20 tasks); stdout is exactly the final
-JSON. A host timeout with no output is not a contract verdict — rerun with a
-larger timeout; the checker never hangs on state it changed itself.
+JSON. A Verify that does not stop at its first failure is a `warnings` entry
+in that JSON and does not change the exit code. A host timeout with no output
+is not a contract verdict — rerun with a larger timeout; the checker never
+hangs on state it changed itself.
 """
 
 import argparse
@@ -648,8 +650,6 @@ def validate_task_briefs(
                 f"{task_id}: interface contract is not shared by any other task: {shape}"
             )
 
-    for warning in warnings:
-        print(f"task brief warning: {warning}", file=sys.stderr)
     if problems:
         raise BriefError("\n".join(problems))
     return {"base": resolved_base, "checked": checked, "tasks": len(task_files),
