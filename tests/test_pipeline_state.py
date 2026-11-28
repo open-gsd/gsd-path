@@ -865,6 +865,145 @@ class PipelineStateTests(unittest.TestCase):
                 ):
                     pipeline_state.validate_state(repo, ".project/next")
 
+    def test_open_lookahead_writes_the_selected_track(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            run_git(repo, "init", "-q", "-b", "main")
+            project = repo / ".project"
+            project.mkdir()
+            (project / "STATE.md").write_bytes(
+                state_text(
+                    milestone="first",
+                    phase="build",
+                    status="active",
+                    branch="gsd-path/M001",
+                    integration_default="pull-request",
+                    integration="direct",
+                    integration_source="milestone",
+                    default_branch="trunk",
+                ).encode("utf-8"),
+            )
+            (project / "ROADMAP.md").write_bytes(
+                roadmap_text().replace("Status: shipped\n", "Status: active\n", 1).encode("utf-8"),
+            )
+
+            result = pipeline_state.open_lookahead(repo, "second")
+
+            self.assertEqual(result["status"], "opened")
+            opened = pipeline_state.load_state(repo, ".project/next")[0]
+            self.assertEqual(
+                (opened.milestone, opened.phase, opened.status, opened.branch, opened.archive),
+                ("second", "inspect", "active", None, None),
+            )
+            self.assertEqual(
+                (opened.integration_default, opened.integration, opened.integration_source, opened.default_branch),
+                ("pull-request", "pull-request", "default", "trunk"),
+            )
+            written = (project / "next" / "STATE.md").read_text(encoding="utf-8")
+            self.assertIn(
+                f"{date.today().isoformat()} — inspect — lookahead track accepted for second",
+                written,
+            )
+            self.assertIn("default_branch: trunk", written)
+            with self.assertRaisesRegex(pipeline_state.PipelineStateError, "not absent"):
+                pipeline_state.open_lookahead(repo, "second")
+
+    def test_open_lookahead_omits_default_branch_when_the_active_state_does(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            run_git(repo, "init", "-q", "-b", "main")
+            project = repo / ".project"
+            project.mkdir()
+            (project / "STATE.md").write_bytes(
+                state_text(
+                    milestone="first",
+                    phase="build",
+                    status="active",
+                    branch="gsd-path/M001",
+                ).encode("utf-8"),
+            )
+            (project / "ROADMAP.md").write_bytes(
+                roadmap_text().replace("Status: shipped\n", "Status: active\n", 1).encode("utf-8"),
+            )
+
+            pipeline_state.open_lookahead(repo, "second")
+
+            written = (project / "next" / "STATE.md").read_text(encoding="utf-8")
+            self.assertNotIn("default_branch:", written)
+
+    def test_open_lookahead_refuses_the_wrong_milestone_phase_or_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            run_git(repo, "init", "-q", "-b", "main")
+            project = repo / ".project"
+            project.mkdir()
+            state = project / "STATE.md"
+            state.write_bytes(
+                state_text(
+                    milestone="first",
+                    phase="plan",
+                    status="active",
+                    branch="null",
+                ).encode("utf-8"),
+            )
+            (project / "ROADMAP.md").write_bytes(
+                roadmap_text().replace("Status: shipped\n", "Status: active\n", 1).encode("utf-8"),
+            )
+            with self.assertRaisesRegex(pipeline_state.PipelineStateError, "build/active"):
+                pipeline_state.open_lookahead(repo, "second")
+            self.assertFalse((project / "next").exists())
+
+            state.write_bytes(
+                state_text(
+                    milestone="first",
+                    phase="build",
+                    status="active",
+                    branch="gsd-path/M001",
+                ).encode("utf-8"),
+            )
+            with self.assertRaisesRegex(pipeline_state.PipelineStateError, "not the next eligible"):
+                pipeline_state.open_lookahead(repo, "first")
+            self.assertFalse((project / "next").exists())
+
+            elsewhere = project / "elsewhere"
+            elsewhere.mkdir()
+            (project / "next").symlink_to(elsewhere, target_is_directory=True)
+            with self.assertRaisesRegex(pipeline_state.PipelineStateError, "not owned"):
+                pipeline_state.open_lookahead(repo, "second")
+            self.assertFalse((elsewhere / "STATE.md").exists())
+            self.assertTrue((project / "next").is_symlink())
+
+    def test_open_lookahead_removes_the_directory_when_reclassification_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            run_git(repo, "init", "-q", "-b", "main")
+            project = repo / ".project"
+            project.mkdir()
+            (project / "STATE.md").write_bytes(
+                state_text(
+                    milestone="first",
+                    phase="build",
+                    status="active",
+                    branch="gsd-path/M001",
+                ).encode("utf-8"),
+            )
+            (project / "ROADMAP.md").write_bytes(
+                roadmap_text().replace("Status: shipped\n", "Status: active\n", 1).encode("utf-8"),
+            )
+            real_classify = pipeline_state.detect_project.classify
+            calls = {"count": 0}
+
+            def classify(target):
+                calls["count"] += 1
+                if calls["count"] > 1:
+                    return {"verdict": "orphan", "pipeline": None, "signals": [], "orphan_paths": [], "route": "recover-orphan"}
+                return real_classify(target)
+
+            with mock.patch.object(pipeline_state.detect_project, "classify", side_effect=classify):
+                with self.assertRaisesRegex(pipeline_state.PipelineStateError, "not owned"):
+                    pipeline_state.open_lookahead(repo, "second")
+            self.assertFalse((project / "next").exists())
+
     def test_validate_accepts_initial_lookahead_inspect_state(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

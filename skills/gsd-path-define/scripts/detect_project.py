@@ -41,7 +41,7 @@ import sys
 sys.dont_write_bytecode = True
 from datetime import date
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Iterable, NamedTuple, Optional, Sequence
+from typing import Callable, Iterable, NamedTuple, Optional, Sequence
 
 try:
     from . import _common
@@ -1375,6 +1375,336 @@ def project_entries(project_fd: int, project: Path) -> set:
         if ignored_junk(project, name, status):
             entries.discard(name)
     return entries
+
+
+def _rollback_lookahead_directory(project_fd: int, next_status: os.stat_result) -> None:
+    try:
+        current = os.stat("next", dir_fd=project_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise DetectError(f"cannot roll back lookahead track: {error}") from error
+    if (
+        is_link_like(Path("next"), current)
+        or not stat.S_ISDIR(current.st_mode)
+        or not os.path.samestat(next_status, current)
+    ):
+        return
+    try:
+        os.rmdir("next", dir_fd=project_fd)
+    except OSError as error:
+        raise DetectError(f"cannot roll back lookahead track: {error}") from error
+
+
+def _publish_new_file(dir_fd: int, directory: Path, payload: bytes) -> None:
+    """Publish STATE.md as a new regular file inside the directory held by dir_fd."""
+    create = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_BINARY", 0)
+    state_fd = None
+    created_status = None
+    created_name = STATE_TEMP_NAME
+    try:
+        try:
+            state_fd = os.open(STATE_TEMP_NAME, create, 0o644, dir_fd=dir_fd)
+            lock_exclusive(state_fd)
+        except OSError as error:
+            raise DetectError(f"cannot reserve temporary STATE.md: {error}") from error
+        created_status = os.fstat(state_fd)
+        if is_link_like(directory / STATE_TEMP_NAME, created_status) or not stat.S_ISREG(
+            created_status.st_mode
+        ):
+            raise DetectError("temporary STATE.md is not a regular file")
+        if created_status.st_nlink != 1:
+            raise DetectError("temporary STATE.md has an unexpected link count")
+        try:
+            named_temporary = os.stat(STATE_TEMP_NAME, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError as error:
+            if "STATE.md" in listdir_anchored(dir_fd):
+                raise DetectError("STATE.md already exists") from error
+            raise DetectError("temporary STATE.md disappeared") from error
+        if not os.path.samestat(created_status, named_temporary):
+            raise DetectError("temporary STATE.md changed before writing")
+        if "STATE.md" in listdir_anchored(dir_fd):
+            raise DetectError("STATE.md already exists")
+        os.ftruncate(state_fd, 0)
+        write_all(state_fd, payload)
+        os.fsync(state_fd)
+        current_state = os.stat(STATE_TEMP_NAME, dir_fd=dir_fd, follow_symlinks=False)
+        if (
+            is_link_like(directory / STATE_TEMP_NAME, current_state)
+            or not stat.S_ISREG(current_state.st_mode)
+            or current_state.st_nlink != 1
+            or not os.path.samestat(created_status, current_state)
+        ):
+            raise DetectError("temporary STATE.md changed while writing")
+        if project_entries(dir_fd, directory) != {STATE_TEMP_NAME}:
+            raise DetectError("lookahead track changed while creating STATE.md")
+        try:
+            os.link(
+                STATE_TEMP_NAME,
+                "STATE.md",
+                src_dir_fd=dir_fd,
+                dst_dir_fd=dir_fd,
+                follow_symlinks=False,
+            )
+        except FileExistsError as error:
+            raise DetectError("STATE.md already exists") from error
+        created_name = "STATE.md"
+        os.unlink(STATE_TEMP_NAME, dir_fd=dir_fd)
+        published = os.stat("STATE.md", dir_fd=dir_fd, follow_symlinks=False)
+        if published.st_nlink != 1 or not os.path.samestat(created_status, published):
+            raise DetectError("STATE.md changed while publishing")
+        if project_entries(dir_fd, directory) != {"STATE.md"}:
+            raise DetectError("lookahead track changed while publishing STATE.md")
+        os.fsync(dir_fd)
+        closing = state_fd
+        state_fd = None
+        created_status = None
+        try:
+            os.close(closing)
+        except OSError as error:
+            raise DetectError(f"cannot close STATE.md: {error}") from error
+    except BaseException:
+        if state_fd is not None:
+            rollback_created_state(dir_fd, created_status, created_name)
+            try:
+                os.close(state_fd)
+            except OSError:
+                pass
+            state_fd = None
+        raise
+
+
+def _publish_lookahead_posix(root: Path, content: str, reclassify: Callable[[], str]) -> None:
+    payload = content.encode("utf-8")
+    flags = directory_flags()
+    project = root / ".project"
+    next_path = project / "next"
+    if lstat_evidence(next_path, missing_ok=True) is not None:
+        raise DetectError("lookahead track is not absent: .project/next")
+    root_status = lstat_evidence(root, missing_ok=False)
+    project_status = lstat_evidence(project, missing_ok=False)
+    if project_status is None or is_link_like(project, project_status) or not stat.S_ISDIR(
+        project_status.st_mode
+    ):
+        raise DetectError("cannot create a lookahead track through a non-directory .project")
+    root_fd = project_fd = next_fd = None
+    next_status = None
+    try:
+        try:
+            root_fd = os.open(root, flags)
+        except OSError as error:
+            raise DetectError(f"cannot open repo for lookahead creation: {error}") from error
+        opened_root = os.fstat(root_fd)
+        if (
+            is_link_like(root, opened_root)
+            or not stat.S_ISDIR(opened_root.st_mode)
+            or not os.path.samestat(root_status, opened_root)
+        ):
+            raise DetectError("repo changed while opening the lookahead track")
+        try:
+            project_fd = os.open(".project", flags, dir_fd=root_fd)
+        except OSError as error:
+            raise DetectError(f"cannot open .project for lookahead creation: {error}") from error
+        opened_project = os.fstat(project_fd)
+        if (
+            is_link_like(project, opened_project)
+            or not stat.S_ISDIR(opened_project.st_mode)
+            or not os.path.samestat(project_status, opened_project)
+        ):
+            raise DetectError(".project changed while opening the lookahead track")
+        lock_exclusive(project_fd)
+        try:
+            os.stat("next", dir_fd=project_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise DetectError("lookahead track is not absent: .project/next")
+        try:
+            os.mkdir("next", dir_fd=project_fd)
+        except FileExistsError as error:
+            raise DetectError("lookahead track is not absent: .project/next") from error
+        except OSError as error:
+            raise DetectError(f"cannot create lookahead track: {error}") from error
+        named_next = os.stat("next", dir_fd=project_fd, follow_symlinks=False)
+        next_status = named_next
+        if is_link_like(next_path, named_next) or not stat.S_ISDIR(named_next.st_mode):
+            raise DetectError("lookahead track is not a real directory")
+        try:
+            next_fd = os.open("next", flags, dir_fd=project_fd)
+        except OSError as error:
+            raise DetectError(f"cannot open lookahead track: {error}") from error
+        opened_next = os.fstat(next_fd)
+        if not stat.S_ISDIR(opened_next.st_mode) or not os.path.samestat(named_next, opened_next):
+            raise DetectError("lookahead track changed while opening")
+        lock_exclusive(next_fd)
+        if reclassify() != "owned":
+            raise DetectError("project classifier verdict is not owned")
+        current_next = os.stat("next", dir_fd=project_fd, follow_symlinks=False)
+        if (
+            is_link_like(next_path, current_next)
+            or not stat.S_ISDIR(current_next.st_mode)
+            or not os.path.samestat(opened_next, current_next)
+        ):
+            raise DetectError("lookahead track changed after classification")
+        if project_entries(next_fd, next_path) not in (set(), {STATE_TEMP_NAME}):
+            raise DetectError("lookahead track is not empty")
+        _publish_new_file(next_fd, next_path, payload)
+        next_status = None
+    except BaseException as error:
+        if project_fd is not None and next_status is not None:
+            try:
+                _rollback_lookahead_directory(project_fd, next_status)
+            except DetectError as rollback_error:
+                raise rollback_error from error
+        if isinstance(error, DetectError):
+            raise
+        if isinstance(error, OSError):
+            raise DetectError(f"cannot create lookahead STATE.md: {error}") from error
+        raise
+    finally:
+        close_file_descriptors(next_fd, project_fd, root_fd)
+
+
+def _publish_lookahead_windows(root: Path, content: str, reclassify: Callable[[], str]) -> None:
+    win = _WindowsHandles()
+    payload = content.encode("utf-8")
+    project = root / ".project"
+    next_path = project / "next"
+    if lstat_evidence(next_path, missing_ok=True) is not None:
+        raise DetectError("lookahead track is not absent: .project/next")
+    root_fd = project_fd = next_fd = state_fd = None
+    next_status = None
+    delete_state = False
+    with _common.directory_mutex(project):
+        try:
+            try:
+                root_fd = win.open_root(root)
+            except OSError as error:
+                raise DetectError(f"cannot open repo for lookahead creation: {error}") from error
+            try:
+                project_fd = win.open_relative(
+                    root_fd, ".project", _DIRECTORY_ACCESS, _PIN_SHARE,
+                    _FILE_OPEN, _FILE_DIRECTORY_FILE,
+                )
+            except OSError as error:
+                raise DetectError(
+                    f"cannot open .project for lookahead creation: {error}"
+                ) from error
+            opened_project = os.fstat(project_fd)
+            if is_link_like(project, opened_project) or not stat.S_ISDIR(opened_project.st_mode):
+                raise DetectError("cannot create a lookahead track through a non-directory .project")
+            try:
+                next_fd = win.open_relative(
+                    project_fd, "next", _DIRECTORY_ACCESS, _PIN_SHARE,
+                    _FILE_CREATE, _FILE_DIRECTORY_FILE,
+                )
+            except FileExistsError as error:
+                raise DetectError("lookahead track is not absent: .project/next") from error
+            except OSError as error:
+                raise DetectError(f"cannot create lookahead track: {error}") from error
+            next_status = os.fstat(next_fd)
+            if is_link_like(next_path, next_status) or not stat.S_ISDIR(next_status.st_mode):
+                raise DetectError("lookahead track is not a real directory")
+            if reclassify() != "owned":
+                raise DetectError("project classifier verdict is not owned")
+            current_next = lstat_evidence(next_path, missing_ok=False)
+            if (
+                is_link_like(next_path, current_next)
+                or not os.path.samestat(next_status, current_next)
+            ):
+                raise DetectError("lookahead track changed after classification")
+            if windows_project_entries(next_path) not in (set(), {STATE_TEMP_NAME}):
+                raise DetectError("lookahead track is not empty")
+            try:
+                state_fd = win.open_relative(
+                    next_fd, STATE_TEMP_NAME, _GENERIC_READ | _GENERIC_WRITE | _DELETE,
+                    0, _FILE_OPEN_IF, _FILE_NON_DIRECTORY_FILE,
+                )
+            except OSError as error:
+                raise DetectError(f"cannot reserve temporary STATE.md: {error}") from error
+            created_status = os.fstat(state_fd)
+            if is_link_like(next_path / STATE_TEMP_NAME, created_status) or not stat.S_ISREG(
+                created_status.st_mode
+            ):
+                raise DetectError("temporary STATE.md is not a regular file")
+            if created_status.st_nlink != 1:
+                raise DetectError("temporary STATE.md has an unexpected link count")
+            delete_state = True
+            if "STATE.md" in os.listdir(next_path):
+                raise DetectError("STATE.md already exists")
+            os.ftruncate(state_fd, 0)
+            write_all(state_fd, payload)
+            os.fsync(state_fd)
+            if windows_project_entries(next_path) != {STATE_TEMP_NAME}:
+                raise DetectError("lookahead track changed while creating STATE.md")
+            try:
+                win.rename_no_replace(state_fd, next_fd, "STATE.md")
+            except OSError as error:
+                if "STATE.md" in os.listdir(next_path):
+                    raise DetectError("STATE.md already exists") from error
+                raise DetectError(f"cannot publish STATE.md: {error}") from error
+            published = lstat_evidence(next_path / "STATE.md", missing_ok=False)
+            if (
+                is_link_like(next_path / "STATE.md", published)
+                or published.st_nlink != 1
+                or not os.path.samestat(created_status, published)
+            ):
+                raise DetectError("STATE.md changed while publishing")
+            if windows_project_entries(next_path) != {"STATE.md"}:
+                raise DetectError("lookahead track changed while publishing STATE.md")
+            delete_state = False
+            next_status = None
+        except BaseException as error:
+            if state_fd is not None and delete_state:
+                try:
+                    win.delete_on_close(state_fd)
+                except OSError as rollback_error:
+                    raise DetectError(
+                        f"cannot roll back lookahead STATE.md: {rollback_error}"
+                    ) from error
+            # Close the state handle before removing the directory: delete-on-close
+            # removes the file at close, and a held directory cannot be removed.
+            close_file_descriptors(state_fd, next_fd)
+            state_fd = None
+            next_fd = None
+            if next_status is not None:
+                current = lstat_evidence(next_path, missing_ok=True)
+                if (
+                    current is not None
+                    and not is_link_like(next_path, current)
+                    and stat.S_ISDIR(current.st_mode)
+                    and os.path.samestat(next_status, current)
+                ):
+                    try:
+                        os.rmdir(next_path)
+                    except OSError as rollback_error:
+                        raise DetectError(
+                            f"cannot roll back lookahead track: {rollback_error}"
+                        ) from error
+            if isinstance(error, DetectError):
+                raise
+            if isinstance(error, OSError):
+                raise DetectError(f"cannot create lookahead STATE.md: {error}") from error
+            raise
+        finally:
+            close_file_descriptors(state_fd, next_fd, project_fd, root_fd)
+
+
+def publish_lookahead_state(root: Path, content: str, reclassify: Callable[[], str]) -> None:
+    """Create a real `.project/next/STATE.md` without following a symlink.
+
+    `reclassify` runs after the directory exists and before STATE.md is
+    published. It must return `owned`. Any other result, or any error, removes
+    the directory this call created.
+    """
+    root = root.resolve()
+    if ANCHORED_STATE_CREATE_SUPPORTED:
+        _publish_lookahead_posix(root, content, reclassify)
+        return
+    if WINDOWS_STATE_CREATE_SUPPORTED:
+        _publish_lookahead_windows(root, content, reclassify)
+        return
+    raise DetectError("anchored no-follow lookahead creation is unavailable")
 
 
 def write_state_anchored(
