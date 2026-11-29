@@ -21,6 +21,7 @@ import re
 import stat
 import subprocess
 import sys
+from datetime import datetime, timezone
 
 # Runtime helpers must not modify their immutable installation.
 sys.dont_write_bytecode = True
@@ -2541,6 +2542,8 @@ def activate_task(
     activated = _activated_task_text(
         text, task_id, agent, resolved_base, worktree, task_branch
     )
+    if task_branch is not None:
+        _require_activation_allowed(worktree, task_id, resolved_base)
     _replace_regular_file(task_path, activated.encode("utf-8"), mode)
     if task_branch is not None:
         authorization_ref = task_authorization_ref(task_id)
@@ -2561,6 +2564,15 @@ def activate_task(
             if existing.returncode != 0 or existing.stdout.strip() != resolved_base:
                 _replace_regular_file(task_path, text.encode("utf-8"), mode)
                 raise IsolationError("could not record task worktree authorization")
+        else:
+            # finish and deactivate-task save their record before they delete the ref, so
+            # a ref created after that delete always sees the record here.
+            try:
+                _require_activation_allowed(worktree, task_id, resolved_base)
+            except IsolationError:
+                _delete_task_authorization(worktree, task_branch)
+                _replace_regular_file(task_path, text.encode("utf-8"), mode)
+                raise
     result = {
         "agent": agent,
         "base": resolved_base,
@@ -2582,6 +2594,206 @@ def _write_native_dispatch_record(worktree: Path, activation: Dict[str, object])
     except ImportError:
         return
     dispatch_driver.record_native_activation(worktree, activation)
+
+
+def _reauthorization_reason(reason: str) -> str:
+    """The stripped operator reason; blank and placeholder text is refused, its truth is not judged."""
+    cleaned = reason.strip()
+    word = cleaned.strip("`'\"[]().!?-_ ").casefold()
+    if (word in {"", "none", "n/a", "na", "null", "tbd", "todo", "placeholder", "reason"}
+            or re.search(r"<[A-Za-z][^<>]*>", cleaned)):
+        raise IsolationError(
+            "the reauthorization reason must state the environmental cause, not a blank or placeholder")
+    return cleaned
+
+
+def failed_finish_marker(attempt_dir: Path, base: str) -> Optional[Dict[str, object]]:
+    """The marker that matches this attempt's saved failed Verify, or None without one (#572)."""
+    evidence = attempt_dir / "verify.json"
+    if not evidence.is_file():
+        return None
+    data = evidence.read_bytes()
+    try:
+        verify = json.loads(data)
+        failed = verify["exit_code"] != 0 or any(item["exit_code"] != 0 for item in verify.get("regressions", []))
+    except (KeyError, TypeError, ValueError) as error:
+        raise IsolationError(f"unreadable Verify evidence: {evidence}") from error
+    if not failed:
+        return None
+    return {"attempt": attempt_dir.name, "base": base, "verify_sha256": _sha256(data)}
+
+
+def _isolate_attempts(worktree: Path, task_id: str) -> List[Tuple[Path, Dict[str, object]]]:
+    """The newest attempt record of this isolate in each dispatch ledger.
+
+    This reads the ledgers without dispatch_driver, which a pinned runtime does not ship.
+    """
+    newest: Dict[Path, Path] = {}
+    for state in (common_git_dir(worktree) / "gsd-path" / "dispatch").glob(
+            f"**/{task_id}/attempt-*/state.json"):
+        task_dir = state.parents[1]
+        if (task_dir not in newest
+                or int(state.parent.name.split("-")[1]) > int(newest[task_dir].parent.name.split("-")[1])):
+            newest[task_dir] = state
+    attempts = []
+    for state in newest.values():
+        try:
+            record = json.loads(state.read_text(encoding="utf-8"))
+            mine = Path(str(record["worktree"])).resolve() == worktree
+        except (KeyError, TypeError, ValueError) as error:
+            raise IsolationError(f"unreadable dispatch record: {state}") from error
+        if mine:
+            attempts.append((state, record))
+    return attempts
+
+
+def _require_activation_allowed(worktree: Path, task_id: str, base: str) -> None:
+    """Refuse a plain activation that would undo a failed finish or a rejection at this base (#572)."""
+    for state, record in _isolate_attempts(worktree, task_id):
+        # finish saves a failed Verify before it clears the ref, so its evidence counts
+        # even when a crash kept the outcome from being saved.
+        if record.get("base") == base and (
+                record.get("outcome") == "blocked" or record.get("deactivated_at")
+                or failed_finish_marker(state.parent, base)):
+            raise IsolationError(
+                f"task {task_id} has a blocked or rejected attempt at this base; "
+                "use --reauthorize or the full retry")
+
+
+def reauthorize_task(repo: Path, task_id: str, reason: str) -> Dict[str, object]:
+    """Re-arm a coordinator parallel task authorization a failed finish cleared (#572).
+
+    A failed finish clears the authorization ref so that attempt cannot land.
+    When the failure was environmental, the isolate still stands at the same
+    base with the same live copy, and this explicit command re-records the
+    authorization at that base so a rerunning finish can land without a full
+    re-isolate. The copy is coder-writable, so every binding comes from the
+    orchestrator-owned dispatch ledger instead: the native activation names
+    the agent, base, task file, branch, and worktree the live copy must still
+    match, the primary task must still be pending, the contract at the
+    recorded base must be unchanged with an append-only Log, and the task
+    branch must stand unchanged at that base. Nothing inside the failed
+    attempt's own machinery invokes this; it is an operator decision, under the
+    driver lock. Nothing detects the cause: the operator states it, and the
+    reason is saved in the attempt record before the ref is created, so a
+    crash can leave a reason without an authorization but never the reverse.
+    """
+    reason = _reauthorization_reason(reason)
+    repo = require_directory(repo, "repo")
+    try:
+        if __package__:
+            from . import dispatch_driver
+        else:
+            import dispatch_driver
+    except ImportError as error:
+        raise IsolationError(
+            "--reauthorize needs dispatch_driver.py; run isolation.py from the installed build skill") from error
+    try:
+        primary = dispatch_driver.dispatch_primary(repo)
+        lock = dispatch_driver.acquire_lock(primary)
+    except dispatch_driver.DriverStop as error:
+        raise IsolationError(str(error)) from error
+    with lock:
+        return _reauthorize_task_locked(dispatch_driver, primary, task_id, reason)
+
+
+def _reauthorize_task_locked(
+        dispatch_driver, primary: Path, task_id: str, reason: str) -> Dict[str, object]:
+    task_id = validate_task_id(task_id)
+    record = next(
+        (state for state in dispatch_driver.latest_states(dispatch_driver.records_root(primary))
+         if state.get("task_id") == task_id),
+        None,
+    )
+    if record is None:
+        raise IsolationError(f"task {task_id} has no recorded activation")
+    if record.get("mode") == "member":
+        raise IsolationError(
+            f"task {task_id} is a member task; reauthorize it with "
+            "activate-member-task --reauthorize")
+    if record.get("mode") != "parallel":
+        raise IsolationError(
+            f"task {task_id} is serial and has no authorization to re-arm; rerun finish")
+    if record.get("outcome") == "landed":
+        raise IsolationError(f"task {task_id} already landed; there is nothing to reauthorize")
+    if record.get("command") or not record.get("native"):
+        raise IsolationError(
+            f"task {task_id} was dispatched by round, so finish cannot land it; use the full retry")
+    if record.get("deactivated_at"):
+        raise IsolationError(f"task {task_id} was deactivated, which rejects the attempt; use the full retry")
+    branch = task_branch_name(task_id)
+    if record.get("task_branch") != branch:
+        raise IsolationError(f"task {task_id} activation names another task branch")
+    recorded_base = require_full_sha(str(record["base"]))
+    task_file = relative_posix(str(record["task_file"]))
+    if not task_file.startswith(".project/tasks/"):
+        raise IsolationError("task activation file must stay under .project/tasks/")
+    sidecar = sidecar_root(primary, "task", task_id)
+    recorded_worktree = Path(str(record.get("worktree", ""))).resolve()
+    if recorded_worktree != sidecar.resolve():
+        raise IsolationError(
+            f"task {task_id} worktree differs from its recorded activation; re-isolate instead")
+    if require_attached(sidecar) != branch:
+        raise IsolationError(f"task worktree is not on its task branch: {sidecar}")
+    task_path = _real_file(sidecar, task_file, "task live copy")
+    copy_text, _ = _read_task_text(task_path)
+    fields, error = task_frontmatter(copy_text)
+    if error or fields is None or fields.get("id") != task_id:
+        raise IsolationError(error or "unreadable task live copy")
+    if fields.get("status") != "in-progress":
+        raise IsolationError(f"task {task_id} live copy is not in-progress")
+    agent = fields.get("agent")
+    if not isinstance(agent, str) or not agent or agent == "null" or "\n" in agent:
+        raise IsolationError(f"task {task_id} live copy lacks its agent")
+    recorded_agent = record.get("agent")
+    if recorded_agent and agent != recorded_agent:
+        raise IsolationError(
+            f"task {task_id} live copy activation fields differ from its "
+            "recorded activation; re-isolate instead")
+    live_worktree = fields.get("worktree")
+    if (fields.get("base") != recorded_base or fields.get("task_branch") != branch
+            or not isinstance(live_worktree, str)
+            or Path(live_worktree).resolve() != sidecar.resolve()):
+        raise IsolationError(
+            f"task {task_id} live copy activation fields differ from its "
+            "recorded activation; re-isolate instead")
+    primary_task = primary / task_file
+    if primary_task.is_symlink() or not primary_task.is_file():
+        raise IsolationError(f"primary task file is missing: {task_file}")
+    primary_fields, primary_error = task_frontmatter(primary_task.read_text(encoding="utf-8"))
+    if primary_error or primary_fields is None:
+        raise IsolationError(primary_error or f"unreadable primary task: {task_file}")
+    if primary_fields.get("status") != "pending":
+        raise IsolationError(
+            f"task {task_id} is {primary_fields.get('status')} in the primary; "
+            "there is nothing to reauthorize")
+    tip = run_git(primary, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").stdout.strip()
+    if tip != recorded_base:
+        raise IsolationError(f"task branch {branch} moved off its base")
+    bound = require_bound(primary)
+    if run_git(primary, "merge-base", "--is-ancestor", recorded_base,
+               f"refs/heads/{bound}").returncode != 0:
+        raise IsolationError("task base is not on the bound branch")
+    resolved_base = require_commit(primary, recorded_base)
+    contract = git_text(primary, "show", f"{resolved_base}:{task_file}")
+    task_log_delta(contract, copy_text)
+    ref = task_authorization_ref(task_id)
+    recorded = run_git(primary, "rev-parse", "--verify", "--quiet", ref).stdout.strip()
+    if recorded:
+        raise IsolationError(f"task {task_id} already has an authorization; run finish or deactivate it")
+    marker = failed_finish_marker(Path(str(record["_path"])).parent, recorded_base)
+    if record.get("outcome") != "blocked" or marker is None or record.get("failed_finish") != marker:
+        raise IsolationError(
+            f"task {task_id} has no saved failed Verify from finish in this attempt; use the full retry")
+    dispatch_driver.update_state(record, reauthorizations=[
+        *record.get("reauthorizations", []),
+        {"at": dispatch_driver.now(), "reason": reason, "verify_sha256": marker["verify_sha256"]}])
+    created = run_git(primary, "update-ref", ref, recorded_base, "0" * len(recorded_base))
+    if created.returncode != 0:
+        raise IsolationError("could not record task authorization")
+    return {"agent": agent, "base": resolved_base, "status": "in-progress",
+            "task_branch": branch, "task_file": task_file, "worktree": str(sidecar),
+            "reauthorized": True, "reason": reason}
 
 
 def _write_native_member_dispatch_record(coordinator: Path, activation: Dict[str, object]) -> None:
@@ -2749,9 +2961,7 @@ def runtime_hotfix(
     }
 
 
-def deactivate_task(
-    worktree: Path, task_id: str, task_branch: str
-) -> Dict[str, object]:
+def _deactivation_target(worktree: Path, task_id: str, task_branch: str) -> Tuple[Path, str]:
     worktree = require_directory(worktree, "task worktree")
     if worktree_root(worktree) != worktree:
         raise IsolationError(f"task worktree is not its Git root: {worktree}")
@@ -2762,6 +2972,13 @@ def deactivate_task(
         or require_attached(worktree) != expected_branch
     ):
         raise IsolationError("task deactivation branch does not match the task worktree")
+    return worktree, task_id
+
+
+def deactivate_task(
+    worktree: Path, task_id: str, task_branch: str
+) -> Dict[str, object]:
+    worktree, task_id = _deactivation_target(worktree, task_id, task_branch)
     _delete_task_authorization(worktree, task_branch)
     return {
         "status": "deactivated",
@@ -2769,6 +2986,28 @@ def deactivate_task(
         "task_id": task_id,
         "worktree": str(worktree),
     }
+
+
+def reject_task(worktree: Path, task_id: str, task_branch: str) -> Dict[str, object]:
+    """Deactivate on the operator's decision: the attempt can never be reauthorized (#572).
+
+    `finish` calls deactivate_task instead. The rejection is saved before the ref is
+    deleted, also when the ref is already gone; when it cannot be saved, the ref stays.
+    """
+    worktree, task_id = _deactivation_target(worktree, task_id, task_branch)
+    try:
+        with contextlib.ExitStack() as locks:
+            for ledger in sorted({state.parents[2] for state, _ in _isolate_attempts(worktree, task_id)}):
+                locks.enter_context(_common.exclusive_lock(ledger / "driver.lock", blocking=False))
+            for state, record in _isolate_attempts(worktree, task_id):  # read again under the lock
+                if not record.get("deactivated_at"):
+                    record["deactivated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    _common.atomic_write(state, json.dumps(record, indent=2, sort_keys=True) + "\n")
+            return deactivate_task(worktree, task_id, task_branch)
+    except BlockingIOError as error:
+        raise IsolationError("another dispatch_driver invocation holds the lock") from error
+    except OSError as error:
+        raise IsolationError(f"could not save the rejection of {task_id}: {error}") from error
 
 
 def _landed_task_text(text: str, base: str) -> str:
@@ -5832,11 +6071,25 @@ def parser() -> argparse.ArgumentParser:
         "activate-task", help="record one helper-owned task dispatch"
     )
     activate_task_parser.add_argument("--repo", type=Path, required=True)
-    activate_task_parser.add_argument("--base", required=True)
+    activate_task_parser.add_argument("--base")
     activate_task_parser.add_argument("--task-id", required=True)
-    activate_task_parser.add_argument("--agent", required=True)
-    activate_task_parser.add_argument("--task-file", required=True)
+    activate_task_parser.add_argument("--agent")
+    activate_task_parser.add_argument("--task-file")
     activate_task_parser.add_argument("--task-branch")
+    activate_task_parser.add_argument(
+        "--reauthorize", action="store_true",
+        help="after a Verify failed in finish for a cause outside the product, "
+             "re-record the authorization that finish cleared, for the same live "
+             "copy at the same base, without re-isolating (#572). Requires --reason. "
+             "Needs this attempt's saved failed Verify and marker; refused after "
+             "deactivate-task and for a task that round dispatched. A product "
+             "failure needs the full retry"
+    )
+    activate_task_parser.add_argument(
+        "--reason",
+        help="with --reauthorize, required: the environmental cause. It is saved in the "
+             "attempt record and proves nothing; the operator is responsible for the decision"
+    )
 
     isolate_member_parser = subparsers.add_parser(
         "isolate-member-task", help="create a member task sidecar at the member bound tip"
@@ -5889,7 +6142,8 @@ def parser() -> argparse.ArgumentParser:
     deactivate_task_parser = subparsers.add_parser(
         "deactivate-task",
         help="revoke one helper-owned task dispatch (parallel tasks only: a serial "
-             "task has no task branch and no authorization to deactivate)",
+             "task has no task branch and no authorization to deactivate). This "
+             "rejects the attempt: --reauthorize refuses it afterwards",
     )
     deactivate_task_parser.add_argument("--repo", type=Path, required=True)
     deactivate_task_parser.add_argument("--task-id", required=True)
@@ -5976,6 +6230,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     argument_parser = parser()
     arguments = argument_parser.parse_args(argv)
     try:
+        if arguments.command == "activate-task" and (
+            (arguments.reauthorize and (
+                arguments.reason is None
+                or arguments.agent or arguments.task_file or arguments.base or arguments.task_branch))
+            or (not arguments.reauthorize and (
+                arguments.reason is not None
+                or not (arguments.agent and arguments.task_file and arguments.base)))
+        ):
+            argument_parser.error(
+                "activate-task requires --agent, --task-file, and --base, "
+                "or only --reauthorize and --reason (which use the recorded activation)"
+            )
         if arguments.command == "activate-member-task" and (
             (arguments.reauthorize and (arguments.agent or arguments.task_file or arguments.base))
             or (not arguments.reauthorize
@@ -5993,14 +6259,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 arguments.round_size,
             )
         elif arguments.command == "activate-task":
-            result = activate_task(
-                arguments.repo,
-                arguments.base,
-                arguments.task_id,
-                arguments.agent,
-                arguments.task_file,
-                arguments.task_branch,
-            )
+            if arguments.reauthorize:
+                result = reauthorize_task(arguments.repo, arguments.task_id, arguments.reason)
+            else:
+                result = activate_task(
+                    arguments.repo,
+                    arguments.base,
+                    arguments.task_id,
+                    arguments.agent,
+                    arguments.task_file,
+                    arguments.task_branch,
+                )
         elif arguments.command == "isolate-member-task":
             result = isolate_member_task(arguments.repo, arguments.member, arguments.task_id)
         elif arguments.command == "activate-member-task":
@@ -6023,7 +6292,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 arguments.authorized_by,
             )
         elif arguments.command == "deactivate-task":
-            result = deactivate_task(
+            result = reject_task(
                 arguments.repo,
                 arguments.task_id,
                 arguments.task_branch,

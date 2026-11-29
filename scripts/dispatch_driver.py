@@ -237,7 +237,9 @@ def should_open_native_shell(root: Path, task_id: str, base: str) -> bool:
         return True
     latest = read_attempt(attempts[-1])
     if latest.get("outcome") is None and not latest.get("command"):
-        return False
+        # A parallel attempt keeps its failure and rejection evidence; a new base starts a new attempt.
+        return (latest.get("mode") == "parallel" and str(latest.get("base")) != base
+                and bool(latest.get("deactivated_at") or attempts[-1].with_name("verify.json").is_file()))
     if latest.get("outcome") == "blocked" and str(latest.get("base")) == base:
         return False
     return True
@@ -331,6 +333,7 @@ def record_native_activation(worktree: Path, activation: Dict[str, object]) -> N
         wave=wave,
         title=str(fields.get("title")) if fields else None,
         files=list(fields.get("files") or []) if fields else None,
+        agent=str(activation["agent"]),
     )
 
 
@@ -852,6 +855,12 @@ def land_task(primary: Path, state: Dict[str, object]) -> Dict[str, object]:
     if not passed or broken:
         if state["mode"] == "parallel":
             isolation.deactivate_task(worktree, task_id, str(state["task_branch"]))
+            # An older pinned isolation.py cannot record a rejection, so it gets no marker.
+            marker_of = getattr(isolation, "failed_finish_marker", None)
+            if marker_of and state.get("native") and not state.get("command") and state.get("_path"):
+                # Last, in one write: a crash before it leaves a failure that --reauthorize refuses.
+                update_state(state, outcome="blocked",
+                             failed_finish=marker_of(evidence_dir, str(state["base"])))
         elif state["mode"] == "member":
             isolation.deactivate_member_task(primary, str(state["member"]), task_id)
         if passed:
@@ -2622,7 +2631,8 @@ def main(argv=None) -> int:
                     if (native and records[0]["outcome"] == "blocked" and records[0].get("native")
                             and not records[0].get("command")):
                         # A failed finish leaves a host-dispatched task active at its base: finish may run again.
-                        update_state(records[0], outcome=None, reason=None)
+                        update_state(records[0], outcome=None, reason=None,
+                                     **({"failed_finish": None} if records[0].get("failed_finish") else {}))
                     native = None
             if arguments.task_id in current.proven:
                 commit = current.proven[arguments.task_id]
