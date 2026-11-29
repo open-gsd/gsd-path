@@ -686,6 +686,7 @@ def _run_status_command(command: List[str]) -> Tuple[Optional[dict], str]:
             errors="replace",
             timeout=STATUS_COMMAND_TIMEOUT,
             check=False,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
         )
     except subprocess.TimeoutExpired:
         # Name the timeout: a slow runtime is not an unavailable one, and a

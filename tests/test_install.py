@@ -826,13 +826,13 @@ class InstallerTests(unittest.TestCase):
                         )
                     elif target == "opencode":
                         self.assertIn(
-                            "Run gsd-path, gsd-path-build, and gsd-path-discuss",
+                            "Run @gsd-path, @gsd-path-build, and @gsd-path-discuss",
                             content,
                             name,
                         )
                         self.assertNotIn("$gsd-path", content, name)
                         self.assertNotIn("/gsd-path", content, name)
-                        self.assertIn("opencode dispatch for gsd-path", dispatch, name)
+                        self.assertIn("opencode dispatch for @gsd-path", dispatch, name)
                         self.assertFalse((staged / name / "agents").exists(), name)
                     elif target == install.SHARED_AGENT_PROFILE:
                         self.assertIn("$gsd-path (Codex)", content, name)
@@ -858,7 +858,42 @@ class InstallerTests(unittest.TestCase):
                         self.assertIn("disable-model-invocation: true", content, name)
                     if target in ("opencode", install.SHARED_AGENT_PROFILE):
                         self.assertIn('opencode/autoinvoke: "false"', content, name)
-                        self.assertIn('opencode/slash: "true"', content, name)
+                        self.assertNotIn("opencode/slash", content, name)
+
+    def test_opencode_staging_uses_at_skill_and_leaves_repository_paths_alone(self):
+        repo = Path(install.__file__).resolve().parents[1]
+        staged = self.root / "staged-real-opencode"
+        staged.mkdir()
+        install.stage_target(repo, "opencode", staged)
+        router = (staged / "gsd-path" / "SKILL.md").read_text(encoding="utf-8")
+        config = (staged / "gsd-path" / "references" / "config.md").read_text(
+            encoding="utf-8"
+        )
+        build_native = (
+            staged / "gsd-path" / "references" / "build-native.md"
+        ).read_text(encoding="utf-8")
+        runtime = (
+            staged / "gsd-path" / "references" / "runtime-selection.md"
+        ).read_text(encoding="utf-8")
+        self.assertIn("@gsd-path status", router)
+        self.assertIn('opencode/autoinvoke: "false"', router)
+        self.assertNotIn("opencode/slash", router)
+        self.assertNotIn("$gsd-path", router)
+        self.assertNotIn("/gsd-path status", router)
+        self.assertIn("../gsd-path-forensics/scripts/pipeline_diagnose.py", router)
+        self.assertIn("@path config", config)
+        self.assertNotIn("/path config", config)
+        self.assertNotIn("$path", config)
+        self.assertIn("skills/gsd-path", build_native)
+        self.assertIn("refs/gsd-path/", runtime)
+        for markdown in staged.rglob("*.md"):
+            text = markdown.read_text(encoding="utf-8")
+            relative = markdown.relative_to(staged).as_posix()
+            self.assertNotIn("$gsd-path", text, relative)
+            self.assertNotIn("$path", text, relative)
+            self.assertNotIn("/gsd-path status", text, relative)
+            self.assertNotIn("/path status", text, relative)
+            self.assertNotIn("/path config", text, relative)
 
     def test_real_repo_staging_applies_real_adapter_to_every_skill(self):
         repo = Path(install.__file__).resolve().parents[1]

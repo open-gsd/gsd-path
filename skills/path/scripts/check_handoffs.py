@@ -320,24 +320,46 @@ def _evidence_field(text: str, field: str, relative: str) -> str:
     return _non_placeholder(matches[0], f"{relative} finding {field}")
 
 
+def _capture(errors: List[str], call):
+    """Record a handoff failure and keep checking the rest of the evidence (#583)."""
+    try:
+        return call()
+    except HandoffError as error:
+        errors.append(str(error))
+        return None
+
+
 def _validate_evidence(
     root: Path,
     relative: str,
     dimension: str,
     assigned_questions: Sequence[str],
-) -> None:
-    text = _read(root, relative)
+) -> List[str]:
+    """Return every format error in one evidence file.
+
+    The research gate allows one corrected redispatch. Stopping at the first
+    problem made each later format error cost that redispatch (#583).
+    """
+    try:
+        text = _read(root, relative)
+    except HandoffError as error:
+        return [str(error)]
+    errors: List[str] = []
     if len(re.findall(rf"(?m)^# Evidence — {re.escape(dimension)}\s*$", text)) != 1:
-        raise HandoffError(f"{relative} must name evidence dimension {dimension}")
+        errors.append(f"{relative} must name evidence dimension {dimension}")
     dimension_values = re.findall(r"(?m)^Dimension:\s*(.*)$", text)
-    if len(dimension_values) != 1 or _non_placeholder(
-        dimension_values[0], f"{relative} Dimension"
-    ) != dimension:
-        raise HandoffError(f"{relative} Dimension must be {dimension}")
+    if len(dimension_values) != 1:
+        errors.append(f"{relative} Dimension must be {dimension}")
+    else:
+        parsed = _capture(
+            errors, lambda: _non_placeholder(dimension_values[0], f"{relative} Dimension")
+        )
+        if parsed is not None and parsed != dimension:
+            errors.append(f"{relative} Dimension must be {dimension}")
     question_values = re.findall(r"(?m)^Questions assigned:\s*(.*)$", text)
     expected_questions = "; ".join(assigned_questions) if assigned_questions else "none"
     if len(question_values) != 1 or question_values[0].strip() != expected_questions:
-        raise HandoffError(
+        errors.append(
             f"{relative} Questions assigned must be {expected_questions!r}"
         )
 
@@ -348,19 +370,25 @@ def _validate_evidence(
         if not title.startswith("Finding"):
             continue
         if not title.startswith("Finding: "):
-            raise HandoffError(f"{relative} has a malformed Finding heading")
-        _non_placeholder(title[len("Finding: ") :], f"{relative} finding heading")
+            errors.append(f"{relative} has a malformed Finding heading")
+            continue
+        _capture(
+            errors,
+            lambda title=title: _non_placeholder(
+                title[len("Finding: ") :], f"{relative} finding heading"
+            ),
+        )
         end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
         findings.append(text[heading.end() : end])
     if not findings:
-        raise HandoffError(f"{relative} has no findings")
+        errors.append(f"{relative} has no findings")
     for finding in findings:
-        _evidence_field(finding, "Claim", relative)
-        _evidence_field(finding, "Source", relative)
-        confidence = _evidence_field(finding, "Confidence", relative)
-        if confidence not in {"high", "medium", "low"}:
-            raise HandoffError(f"{relative} finding has invalid Confidence: {confidence}")
-        _evidence_field(finding, "Why it matters here", relative)
+        for field in ("Claim", "Source", "Confidence", "Why it matters here"):
+            value = _capture(
+                errors, lambda field=field, finding=finding: _evidence_field(finding, field, relative)
+            )
+            if field == "Confidence" and value is not None and value not in {"high", "medium", "low"}:
+                errors.append(f"{relative} finding has invalid Confidence: {value}")
 
     answer_headings = [
         (index, heading)
@@ -368,30 +396,41 @@ def _validate_evidence(
         if heading.group("title") == "Assigned questions — answers"
     ]
     if len(answer_headings) != 1:
-        raise HandoffError(
+        errors.append(
             f"{relative} must contain one ## Assigned questions — answers section"
         )
+        return errors
     index, heading = answer_headings[0]
     end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
     answer_lines = [line.strip() for line in text[heading.end() : end].splitlines() if line.strip()]
     if not assigned_questions:
         if answer_lines != ["- none"]:
-            raise HandoffError(f"{relative} must record no assigned-question answers")
-        return
+            errors.append(f"{relative} must record no assigned-question answers")
+        return errors
     answers = []
+    parsed_every_answer = True
     for line in answer_lines:
         match = re.fullmatch(r"- (?P<question>.+?) → (?P<answer>.+)", line)
         if match is None:
-            raise HandoffError(f"{relative} has a malformed assigned-question answer")
+            errors.append(f"{relative} has a malformed assigned-question answer")
+            parsed_every_answer = False
+            continue
         question = match.group("question").strip()
-        answer = _non_placeholder(
-            match.group("answer"), f"{relative} answer for {question}"
+        answer = _capture(
+            errors,
+            lambda question=question, match=match: _non_placeholder(
+                match.group("answer"), f"{relative} answer for {question}"
+            ),
         )
+        if answer is None:
+            parsed_every_answer = False
+            continue
         answers.append((question, answer))
-    if [question for question, _answer in answers] != list(assigned_questions):
-        raise HandoffError(
+    if parsed_every_answer and [question for question, _answer in answers] != list(assigned_questions):
+        errors.append(
             f"{relative} assigned-question answers do not match RESEARCH.md"
         )
+    return errors
 
 
 def _research_questions(intent: str) -> List[str]:
@@ -516,6 +555,7 @@ def validate_research_artifacts(
         for dimension in assigned_dimensions
     ):
         raise HandoffError("every assigned question must target a dispatched dimension")
+    evidence_errors: List[str] = []
     for dimension in dispatched:
         dimension_questions = [
             question
@@ -523,13 +563,18 @@ def validate_research_artifacts(
             if dimension in assigned_dimensions
         ]
         if not dimension_questions:
-            raise HandoffError(f"dispatched {dimension} has no assigned research question")
-        _validate_evidence(
-            root,
-            evidence_outputs[dimension],
-            dimension,
-            dimension_questions,
+            evidence_errors.append(f"dispatched {dimension} has no assigned research question")
+            continue
+        evidence_errors.extend(
+            _validate_evidence(
+                root,
+                evidence_outputs[dimension],
+                dimension,
+                dimension_questions,
+            )
         )
+    if evidence_errors:
+        raise HandoffError("\n".join(evidence_errors))
 
     return {
         "phase": "research",

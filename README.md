@@ -102,7 +102,8 @@ written; it does not change the directory used by `--local`. If the repo
 already has an `AGENTS.md`, the install adds a marked GSD Path block and keeps
 your text; see [project contracts](UPDATE.md#update-project-contracts). Run
 `npx @opengsd/gsd-path@latest --help` for all options. After installing, invoke
-`$path` in Codex or `/path` on slash-command hosts to start the pipeline.
+`$path` in Codex, `/path` on slash-command hosts, or `@path` in OpenCode to
+start the pipeline.
 See [Install (summary)](#install-summary) for the host list and source-checkout commands.
 The npm command installs the latest published release; a source checkout may
 contain newer changes.
@@ -119,13 +120,16 @@ contain newer changes.
    Server, use the [`external-landing` mode](WORKFLOW.md#integration) when
    the default branch accepts merge requests only.
 2. Start or reload the host session so it discovers the installed skills.
-3. Invoke `$path` in Codex, or `/path` on slash-command hosts. The router
-   identifies the project and guides you through the required inputs and approvals.
+3. Invoke `$path` in Codex, `/path` on slash-command hosts, or `@path` in
+   OpenCode. The router identifies the project and guides you through the
+   required inputs and approvals.
 4. Resume later from the same folder with the router. Use `$path status`
-   (Codex) or `/path status` to inspect progress without advancing.
+   (Codex), `/path status` on slash-command hosts, or `@path status` in
+   OpenCode to inspect progress without advancing.
 
 For an unattended quick-lane run, invoke `$gsd-path --pre-approve intent,plan`
-in Codex or `/gsd-path --pre-approve intent,plan` on slash-command hosts before
+in Codex, `/gsd-path --pre-approve intent,plan` on slash-command hosts, or
+`@gsd-path --pre-approve intent,plan` in OpenCode before
 milestone intent approval. This grants those two gates for one milestone when
 their checks pass. Required answers, failed checks, and other approval gates
 still pause for you. Shipping always needs manual approval.
@@ -494,16 +498,18 @@ node scripts/install.mjs --uninstall --all --dry-run                 # preview; 
 | `--claude` | `~/.claude/skills` | `/path` or `/gsd-path` |
 | `--cursor` | `~/.cursor/skills` (+ subagent) | `/path` or `/gsd-path` |
 | `--grok` | `~/.grok/skills` | `/path` or `/gsd-path` |
-| `--opencode` | OpenCode config `skills/` | `/path` or `/gsd-path` (OpenCode v2 host) |
+| `--opencode` | OpenCode config `skills/` | `@path` or `@gsd-path` |
 | `--copilot` | `~/.copilot/skills` | `/path` or `/gsd-path` |
 | `--qwen` | `~/.qwen/skills` | `/path` or `/gsd-path` |
 | `--antigravity` | Antigravity skills dir | `/path` or `/gsd-path` |
 | `--kiro` | `~/.kiro/skills` | `/path` or `/gsd-path` |
 | `--kimi` | `~/.kimi-code/skills` | `/path` or `/gsd-path` |
 
-OpenCode stable: ask to load and use the `gsd-path` skill.
+OpenCode: invoke `@gsd-path` or the short alias `@path`. OpenCode does not
+register these as slash commands.
 `gsd-path` remains the canonical router name; `path` is its short menu alias.
-For a single phase, use `$gsd-path-plan` in Codex or `/gsd-path-plan` on slash hosts.
+For a single phase, use `$gsd-path-plan` in Codex, `/gsd-path-plan` on slash
+hosts, or `@gsd-path-plan` in OpenCode.
 
 `scripts/install.py` — Python install, including `--local`, `--update`, and `--uninstall`.
 The Node CLI remains the interactive and npm entry point. See [FULL.md](FULL.md) and
