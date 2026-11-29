@@ -2574,12 +2574,14 @@ class ShellToken(str):
     unquoted parts where no unquoted part can expand, and None when the shell
     may build the word in another way (escapes, an expanding unquoted part, a
     line continuation in the word or one that joins it to the next word).
+    `source` is the word as written. It is None when a second shell parses it.
     """
 
     double_quoted = ()
     redirection = False
     descriptor = False
     literal = None
+    source = None
     body = None
 
 
@@ -2806,7 +2808,7 @@ def shell_tokens(command, direct=True):
                 )
                 part.descriptor = descriptor
                 part.literal = literal
-                part.source = word if len(parts) == 1 else str(part)
+                part.source = word if direct and len(parts) == 1 else None
                 tokens.append(part)
     except ValueError as error:
         raise ValueError(
@@ -4788,61 +4790,12 @@ def bundled_helper_invocation(command, tokens, working_directories, helpers=PIPE
     return False
 
 
-def _unquoted_shell_metacharacter(token):
-    """Whether a token still contains shell syntax the guard did not parse as an operator.
-
-    A redirection token is already an operator. A fully quoted word is data,
-    including a `|` inside `'a|b'`. A mixed word is data only for the characters
-    that were inside a plain quoted segment (`--format="%H | %s"`).
-    """
-    if getattr(token, "redirection", False):
-        return False
-    if getattr(token, "literal", None) == "quoted":
-        return False
-    source = getattr(token, "source", None)
-    if getattr(token, "literal", None) == "mixed" and source is not None:
-        return AMBIGUOUS_SHELL_SYNTAX.search(PLAIN_QUOTED_SEGMENT.sub("", source)) is not None
-    return AMBIGUOUS_SHELL_SYNTAX.search(str(token)) is not None
-
-
-def _python_helper_command(tokens):
-    for token in tokens:
-        if SHELL_ASSIGNMENT_PATTERN.match(token):
-            continue
-        name = str(token).replace("\\", "/").rsplit("/", 1)[-1].casefold()
-        return name in {"python", "python3", "py", "python.exe", "python3.exe", "py.exe"}
-    return False
-
-
-def tokens_without_shell_redirections(tokens):
-    """Drop redirection operators, their targets, and a descriptor digit written against them."""
-    skip = set()
-    for index, token in enumerate(tokens):
-        if getattr(token, "literal", None) == "quoted":
-            continue
-        if ">" not in token and "<" not in token:
-            continue
-        if not set(token) <= SHELL_WRITE_REDIRECTION_CHARS:
-            continue
-        skip.add(index)
-        if (
-            index
-            and str(tokens[index - 1]).isdigit()
-            and len(tokens[index - 1]) == 1
-            and getattr(tokens[index - 1], "redirection", False)
-        ):
-            skip.add(index - 1)
-        if index + 1 < len(tokens):
-            skip.add(index + 1)
-    return [token for index, token in enumerate(tokens) if index not in skip]
-
-
 def archive_command_is_read_only(
     command, tokens, archive_context=False, git_commands=ARCHIVE_READ_GIT_COMMANDS,
     source=None,
 ):
     """`source` is the unexpanded (segment, assignments) whose tokens keep their quote flags."""
-    if archive_context and any(_unquoted_shell_metacharacter(token) for token in tokens):
+    if archive_context and AMBIGUOUS_SHELL_SYNTAX.search(command):
         return False
     if not archive_context:
         return True
@@ -4865,15 +4818,6 @@ def archive_command_is_read_only(
     if executable == "sed":
         in_place, _inputs, script_is_read_only = sed_arguments(arguments)
         return not in_place and script_is_read_only
-    if git_commands == CLOSED_READ_GIT_COMMANDS and executable in {"date", "ps"}:
-        # `date -s` / `--set` changes the clock. Display forms and `ps` do not
-        # write the closed milestone (#560).
-        if executable == "date" and any(
-            argument.startswith("-s") or argument.startswith("--set")
-            for argument in arguments
-        ):
-            return False
-        return True
     if executable in ARCHIVE_READ_COMMANDS:
         return True
     if executable != "git":
@@ -5100,8 +5044,7 @@ def _closed_fetch_allowed(git, segment, directories) -> bool:
     git_command);
     (2) the remote's configuration fetches read-only (see
     _configured_fetch_read_only).
-    Any refspec stays denied. The only command-line options allowed are
-    the exact quiet flags `-q` and `--quiet`.
+    Any refspec or option on the command line stays denied.
     """
     if git is None:
         return False
@@ -5114,13 +5057,10 @@ def _closed_fetch_allowed(git, segment, directories) -> bool:
         index += 2
     if words[index:index + 1] != ["fetch"]:
         return False
-    operands = [
-        argument for argument in arguments if argument not in {"-q", "--quiet"}
-    ]
-    if len(operands) > 1:
-        return False
-    remote = operands[0] if operands else None
+    remote = arguments[0] if arguments else None
     if remote is not None and not REMOTE_NAME.fullmatch(remote):
+        return False
+    if len(arguments) > 1:
         return False
     if remote is None:
         # No argument fetches the current branch's remote, else origin.
@@ -5141,6 +5081,133 @@ def _closed_fetch_allowed(git, segment, directories) -> bool:
     )
 
 
+# A word that no shell can expand: unquoted path and option characters, single
+# quotes, and double quotes without an expansion, an escape, or history.
+LITERAL_SHELL_WORD = re.compile(r"""(?:[\w./=:%+,@-]|'[^']*'|"[^"$`\\!]*")+""")
+# No option of these programs writes a file or runs another program.
+CLOSED_PLAIN_READ_COMMANDS = frozenset({"cat", "grep", "head", "ls", "ps", "stat", "tail", "wc"})
+# Not a search path (zsh also reads `path`) and not a loader setting.
+CLOSED_SUBSTITUTION_WORD = re.compile(
+    r'(?!(?i:\w*PATH=|LD_|DYLD_))[A-Za-z_]\w*="\$\{' + SUBSTITUTION_PLACEHOLDER + r'0\}"'
+)
+
+
+def literal_shell_word(token):
+    source = getattr(token, "source", None)
+    return (
+        source is not None
+        and token.literal is not None
+        and not token.redirection
+        and LITERAL_SHELL_WORD.fullmatch(source) is not None
+        and PLAIN_QUOTED_SEGMENT.sub(lambda match: match.group(0)[1:-1], source) == token
+        # A quoted | is data (#560). Other quoted shell syntax stays unproven.
+        and AMBIGUOUS_SHELL_SYNTAX.search(token.replace("|", "")) is None
+    )
+
+
+def closed_external_path(token, working_directories):
+    """Whether a word is a literal absolute path outside all pipeline scope (#468).
+
+    `..` is refused: the shell resolves it by name, the guard by link target.
+    """
+    return (
+        literal_shell_word(token)
+        and is_absolute_path(token)
+        and ".." not in token.split("/")
+        and closed_destructive_scope_reason([str(token)], working_directories) is None
+    )
+
+
+def without_external_redirections(tokens, working_directories):
+    """Drop each final `2>&1`, and each final > or >> to a closed_external_path."""
+    tokens = list(tokens)
+    while len(tokens) > 2 and tokens[-2].redirection:
+        if tokens[-3:] == ["2", ">&", "1"] and tokens[-3].redirection:
+            del tokens[-3:]
+        elif tokens[-2] in {">", ">>"} and closed_external_path(
+            tokens[-1], working_directories
+        ):
+            del tokens[-2:]
+            if tokens[-1].redirection and tokens[-1].isdigit():  # the 2 of 2>file
+                del tokens[-1]
+        else:
+            break
+    return tokens
+
+
+def closed_plain_read(segment, working_directories):
+    """Whether one simple command, in exactly the #560 forms, only reads."""
+    words = without_external_redirections(segment, working_directories)
+    if not words or not all(map(literal_shell_word, words)) or words[0] != words[0].source:
+        return False
+    name, *arguments = words
+    if name == "date":
+        # Any other operand or option can set the clock.
+        return not arguments or (len(arguments) == 1 and arguments[0].startswith("+"))
+    if name != "git":
+        return name in CLOSED_PLAIN_READ_COMMANDS
+    if arguments[:1] == ["log"]:
+        return not any(
+            git_option_in(argument, GIT_READ_WRITE_OPTIONS) for argument in arguments
+        )
+    if arguments[:1] == ["fetch"]:
+        fetch = [word for word in words if word not in {"-q", "--quiet"}]
+        return _closed_fetch_allowed(git_command(fetch), fetch, working_directories)
+    return False
+
+
+def closed_plain_reads(tokens, working_directories):
+    """Whether a whole command line is closed_plain_read commands and nothing else.
+
+    Any other command, assignment, or grouping could change the directory or
+    what a name such as `date` runs, so one of them leaves the line unproven.
+    """
+    operators = [token for token in tokens if token and set(token) <= set("|;&()\n\r")]
+    segments = list(command_segments(tokens))
+    return (
+        # A quoted operator is an argument; its source still has the quotes.
+        {token.source for token in operators} <= {"|", "||", "&&", ";"}
+        # command_segments drops shell control words.
+        and len(operators) + sum(map(len, segments)) == len(tokens)
+        and all(closed_plain_read(segment, working_directories) for segment in segments)
+    )
+
+
+def closed_read_only_line(command, tokens, working_directories):
+    """Whether the line that the host's shell parses is a proven #560 read.
+
+    This only lifts a denial from closed_shell_execution_reason. Never use it
+    for a string that a second shell parses: quotes there prove nothing.
+    """
+    return closed_plain_reads(tokens, working_directories) or bundled_helper_invocation(
+        command, without_external_redirections(tokens, working_directories),
+        working_directories, {"status_runtime.py"},
+    )
+
+
+def closed_substitution_directory(tokens, inner, working_directories):
+    """The directory of `inner`, the READ in `cd DIR && NAME="$(READ)" [env]`, or None.
+
+    `&&` proves that the cd worked. Another substitution, assignment, or
+    command could change what runs or write, so only this form is proven.
+    """
+    if (
+        len(tokens) < 4
+        or [token.source for token in tokens[4:]] not in ([], ["env"])
+        or tokens[0].source != "cd"
+        or tokens[2].source != "&&"
+        or CLOSED_SUBSTITUTION_WORD.fullmatch(tokens[3].source or "") is None
+        or not closed_external_path(tokens[1], working_directories)
+    ):
+        return None
+    directory = native_path_text(str(tokens[1]))
+    if not os.path.isdir(directory):
+        return None
+    if inner == "whoami" or closed_plain_reads(shell_tokens(inner), [directory]):
+        return directory
+    return None
+
+
 def closed_shell_execution_reason(
     command, tokens, working_directories, initial_assignments=None
 ):
@@ -5150,16 +5217,6 @@ def closed_shell_execution_reason(
         helpers = helpers | {"discussion_records.py"}
     if bundled_helper_invocation(command, tokens, working_directories, helpers):
         return None
-    stripped = tokens_without_shell_redirections(tokens)
-    if stripped != list(tokens) and _python_helper_command(stripped):
-        # A pinned helper stays read-only when its only additions are
-        # redirections. An in-repo or protected target is still a write.
-        # Only a python helper is reconsidered: stripping redirections from
-        # `exec 3>/dev/null` would otherwise look like a bare `exec`.
-        if bundled_helper_invocation(
-            shlex.join(stripped), stripped, working_directories, helpers
-        ) and protected_shell_write_reason(tokens, working_directories) is None:
-            return None
     for segment, directories, assignments, _prefix in shell_segment_contexts(
         tokens, working_directories, initial_assignments
     ):
@@ -5291,22 +5348,20 @@ def command_denial(command, working_directories, allow_destructive=True):
         expression_reason = powershell_expression_reason(tokens)
         if expression_reason:
             return expression_reason
+        # Only a substitution is checked with allow_destructive False.
+        outermost = allow_destructive
         reason = closed_shell_execution_reason(command, tokens, working_directories)
-        if reason:
-            return reason
-        substitution_directories = {}
-        for segment, directories, _assignments, _prefix in shell_segment_contexts(
-            tokens, working_directories
+        if reason and not (
+            outermost and closed_read_only_line(command, tokens, working_directories)
         ):
-            for token in segment:
-                for match in SUBSTITUTION_PLACEHOLDER_SYNTAX.finditer(token):
-                    substitution_directories[int(match.group(1))] = directories
-        for index, inner in enumerate(substitutions):
-            reason = command_denial(
-                inner,
-                substitution_directories.get(index, working_directories),
-                allow_destructive=False,
-            )
+            return reason
+        for inner in substitutions:
+            reason = command_denial(inner, working_directories, allow_destructive=False)
+            if reason is not None and outermost:
+                # Only the closed milestone's own denial depends on the directory.
+                directory = closed_substitution_directory(tokens, inner, working_directories)
+                if directory and reason == closed_target_reason([(".", working_directories)]):
+                    reason = command_denial(inner, [directory], allow_destructive=False)
             if reason is not None:
                 return reason
         for segment, directories, assignments, prefix in shell_segment_contexts(

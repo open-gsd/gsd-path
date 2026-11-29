@@ -14,13 +14,23 @@ Closed branches still allow read-only Git inspection (`status`, `log`, `diff`, p
 `git fetch [REMOTE]`, SHA resolution, and next-base selection. They also allow a
 simple literal delete or move whose every operand is outside the closed repository,
 its member checkouts, and the pipeline state roots, and is no ancestor of them.
+They also allow a command line made only of literal `cat`, `grep`, `head`, `ls`, `ps`, `stat`,
+`tail`, `wc`, `date` (with at most one `+FORMAT`), `git log`, and `git fetch` commands. There a
+quoted `|` is data, `-q` and `--quiet` are allowed on the fetch, and each command can end with
+`2>&1` or a redirection outside the repository. The pinned status helper can end the same way.
+In exactly `cd DIR && NAME="$(READ)"`, optionally followed by `env`, DIR is a literal absolute
+path outside the repository, and READ is `whoami` or one of these read commands. NAME is not a
+search path or a loader variable.
+`closed_plain_reads` and `closed_substitution_directory` in
+[`scripts/guard_hook.py`](scripts/guard_hook.py) own the exact forms.
 Branch switching remains router-owned. The [ship contract](skills/gsd-path-ship/SKILL.md) owns integration
 conflict handling and published-validation recovery.
 
 `cat-file` options are restricted by `CLOSED_LISTING_GIT_OPTIONS` in
 [`scripts/guard_hook.py`](scripts/guard_hook.py); filter and text-conversion forms
 are blocked because they can execute external commands. A closed-branch fetch takes
-no global option but `-C`, no command-line refspec or option, and a configured remote
+no global option but `-C`, no command-line refspec or option (except the quiet flags above),
+and a configured remote
 whose repo config fetches read-only; `_closed_fetch_allowed` in the same file owns the
 exact proof.
 
