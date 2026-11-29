@@ -107,7 +107,7 @@ class TaskBriefTests(unittest.TestCase):
         contract: str = CONTRACT,
         context: str = "The task extends `src/app.py` and adds `tests/test_new.py`.",
         approach: str = "- Keep `tests/test_app.py` green.",
-        verify: str = "python3 tests/test_app.py\nbash ./scripts/check.sh tests/test_app.py",
+        verify: str = "set -e\npython3 tests/test_app.py\nbash ./scripts/check.sh tests/test_app.py",
         slug: Optional[str] = None,
     ) -> None:
         files_block = "\n".join(f"  - {entry}" for entry in files)
@@ -220,6 +220,70 @@ class TaskBriefTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("Context names a path missing at the layer base: src/extra.py", error)
             self.assertIn("Verify names a path missing at the layer base: .project/intent/INTENT.md", error)
+
+    def test_line_citation_checks_the_path_and_not_the_suffix(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.init_repo(root)
+            base = self.commit(root)
+            self.write_task(
+                root, "T001", contract="- None",
+                context="Read `src/app.py:12` and `src/app.py:10-20`.",
+                approach="Keep `tests/test_app.py:3:1`.",
+                verify="python3 src/app.py",
+            )
+            code, output, error = self.lint(root, base)
+            self.assertEqual(code, 0, error)
+            self.assertEqual(json.loads(output)["warnings"], [])
+            self.write_task(
+                root, "T001", contract="- None",
+                context="Read `src/missing.py:40`.",
+                approach="See `src/also-missing.py:10-12`.",
+                verify="python3 src/gone.py:9",
+            )
+            code, _, error = self.lint(root, base)
+            self.assertEqual(code, 1)
+            self.assertIn("Context names a path missing at the layer base: src/missing.py", error)
+            self.assertIn("Approach names a path missing at the layer base: src/also-missing.py", error)
+            self.assertIn("Verify names a path missing at the layer base: src/gone.py", error)
+            self.assertNotIn("src/missing.py:40", error)
+            self.write_task(
+                root, "T001", contract="- None",
+                context="Read `src/missing.py:not-a-line`.",
+                verify="python3 src/app.py",
+            )
+            code, _, error = self.lint(root, base)
+            self.assertEqual(code, 0, error)
+
+    def test_multiline_verify_warns_unless_it_stops_at_the_first_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.init_repo(root)
+            base = self.commit(root)
+            self.write_task(
+                root, "T001", contract="- None",
+                context="Read `src/app.py`.",
+                verify="python3 tests/test_app.py\ngrep ok tests/test_app.py",
+            )
+            code, output, error = self.lint(root, base)
+            self.assertEqual(code, 0, error)
+            warning = "T001: ## Verify runs more than one command and does not stop at the first failure"
+            self.assertIn(warning, json.loads(output)["warnings"])
+            self.assertNotIn(warning, error)
+            for verify in (
+                "set -e\npython3 tests/test_app.py\ngrep ok tests/test_app.py",
+                "set -euo pipefail\npython3 tests/test_app.py\ngrep ok tests/test_app.py",
+                "python3 tests/test_app.py &&\ngrep ok tests/test_app.py",
+                "python3 tests/test_app.py",
+            ):
+                self.write_task(
+                    root, "T001", contract="- None",
+                    context="Read `src/app.py`.",
+                    verify=verify,
+                )
+                code, output, error = self.lint(root, base)
+                self.assertEqual(code, 0, error)
+                self.assertEqual(json.loads(output)["warnings"], [], verify)
 
     def test_plan_approval_allows_dependency_produced_files(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

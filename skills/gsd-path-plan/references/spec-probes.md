@@ -113,6 +113,28 @@ rules. Do not choose the search space yourself: a narrower space is a scope
 ruling. Under pre-approval, an unbounded absence criterion is a required
 answer: stop and ask.
 
+## Evidence reach
+
+For each success criterion, name the evidence that proves it and where that
+evidence runs: a local test, a reachable test environment, a third party, a
+device, or a person. A local test or a reachable test environment needs no
+extra question.
+
+When the verifier cannot reach or control the evidence — a third-party
+service, a physical device, a production network, or a person — ask in the
+edge round, recommended ruling first. The user rules on one of three
+options. Do not decide:
+
+- restate the criterion so it can be observed;
+- keep it as a named held-out check;
+- accept the risk.
+
+A restatement amends the criterion. A held-out check is a `held-out` edge
+row whose Detail names the evidence the verifier cannot reach. An accepted
+risk quotes the user's words under `## Constraints` and leaves the criterion
+as written. There is no new table and no new gate. Under pre-approval, an
+unreachable criterion is a required answer: stop and ask.
+
 ## INTENT.md tables
 
 ```markdown
