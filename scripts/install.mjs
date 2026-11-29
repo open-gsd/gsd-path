@@ -195,8 +195,8 @@ function requiredPythonRuntime(command, selected = []) {
 const HOST_NOTES = {
   opencode:
     "note: OpenCode stable discovers the skills but has no documented hard " +
-    'explicit-only switch; OpenCode v2 honors opencode/autoinvoke="false" ' +
-    "and /gsd-path.",
+    'explicit-only switch; OpenCode v2 honors opencode/autoinvoke="false". ' +
+    "Invoke @gsd-path or @path; slash commands are not registered.",
   antigravity:
     "note: Antigravity discovers /gsd-path but has no documented hard " +
     "explicit-only skill switch; invoke the skill explicitly.",
@@ -240,6 +240,25 @@ function sharedInvocations(text) {
     const others = `${MANIFEST.hosts.antigravity.invocation_prefix}${skill}`;
     return `${quote}${codex}${argumentsText}${quote} (Codex) or ${quote}${others}${argumentsText}${quote} (Antigravity/Zed/Muse)`;
   });
+}
+
+function opencodeInvocations(text) {
+  const paired =
+    /(`?)(\$gsd-path(?:-[a-z0-9]+)*|\$path)( (?:status|config))?\1 \(Codex\) (?:and|or) (`?)\/(gsd-path(?:-[a-z0-9]+)*|path)( (?:status|config))?\4 \((?:other hosts|Antigravity\/Zed\/Muse)\)/g;
+  const collapsed = text.replace(
+    paired,
+    (_match, quote, token, args, pairedQuote, pairedSkill, pairedArgs) => {
+      const skill = token.slice(1);
+      if (pairedSkill !== skill || (pairedArgs || "") !== (args || "") || pairedQuote !== quote) {
+        throw new InstallerError("OpenCode invocation pair is inconsistent");
+      }
+      return `${quote}@${skill}${args || ""}${quote}`;
+    }
+  );
+  return collapsed
+    .replaceAll("$gsd-path", "@gsd-path")
+    .replaceAll("$path", "@path")
+    .replace(/ \(or `?\/(?:gsd-path(?:-[a-z0-9]+)*|path)(?: status| config)?`?\)/g, "");
 }
 export function skillNamesForManifest(manifest) {
   return [...manifest.skills];
@@ -712,7 +731,7 @@ function augmentFrontmatter(text, target) {
   if (target === "opencode" || target === SHARED_AGENT_PROFILE) {
     const metadata = header.indexOf("metadata:");
     if (metadata === -1) {
-      header.push("metadata:", '  opencode/autoinvoke: "false"', '  opencode/slash: "true"');
+      header.push("metadata:", '  opencode/autoinvoke: "false"');
     } else {
       let sectionEnd = metadata + 1;
       while (
@@ -721,10 +740,7 @@ function augmentFrontmatter(text, target) {
       ) {
         sectionEnd += 1;
       }
-      const values = [
-        ["opencode/autoinvoke:", '  opencode/autoinvoke: "false"'],
-        ["opencode/slash:", '  opencode/slash: "true"'],
-      ];
+      const values = [["opencode/autoinvoke:", '  opencode/autoinvoke: "false"']];
       for (const [key, replacement] of values) {
         let replaced = false;
         for (let index = metadata + 1; index < sectionEnd; index += 1) {
@@ -781,20 +797,21 @@ export function stageTarget(sourceRoot, target, stagedRoot) {
         if (isDirectory(metadata)) fs.rmSync(metadata, { recursive: true });
       }
     }
-    const invocation = target === "opencode" ? "gsd-path" : "/gsd-path";
-    const pathInvocation = target === "opencode" ? "path" : "/path";
+    const invocation = "/gsd-path";
+    const pathInvocation = "/path";
     for (const name of SKILL_NAMES) {
       const entrypoint = path.join(stagedRoot, name, "SKILL.md");
       fs.writeFileSync(entrypoint, augmentFrontmatter(fs.readFileSync(entrypoint, "utf8"), target));
     }
     for (const markdown of markdownFiles(stagedRoot)) {
       const content = fs.readFileSync(markdown, "utf8");
-      fs.writeFileSync(
-        markdown,
+      const transformed =
         target === SHARED_AGENT_PROFILE
           ? sharedInvocations(content)
-          : content.replaceAll("$gsd-path", invocation).replaceAll("$path", pathInvocation)
-      );
+          : target === "opencode"
+            ? opencodeInvocations(content)
+            : content.replaceAll("$gsd-path", invocation).replaceAll("$path", pathInvocation);
+      fs.writeFileSync(markdown, transformed);
     }
   }
 }

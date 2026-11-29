@@ -20,9 +20,11 @@ test-only changes are not listed; the Git history has them.
 
 ### Changed
 - At define, ask where each success criterion's evidence runs. When the verifier cannot reach it, the user restates the criterion, holds it out, or accepts the risk. There is no new table and no new gate.
+- Tell the planner, before it names `files`, to search for the kinds of files that pin or consume a changed behaviour: tests of the old value, mocks and factories, non-code readers, closed vocabularies and build manifests, and shared test seeding helpers.
 
 ### Fixed
 - Open a lookahead track with `pipeline_state.py open-lookahead`. The router asked for a direct `.project/next` write, and the guard denies that write, so no helper could create the track. The command also works from a pinned runtime, and a retry adopts the real, empty `.project/next` that an interrupted open leaves.
+- Install OpenCode skills that the host loads with `@gsd-path` and `@path`. The installer no longer writes `opencode/slash`, which OpenCode does not use to register commands.
 - Check a backticked `path:line`, `path:line-line`, or `path:line:column` citation in a task brief against the path, so a missing file is not skipped when the citation includes a location.
 - Warn, in the brief-lint JSON and without changing the exit code, when a task Verify has more than one command and does not stop at the first failure (`set -e` or steps joined with `&&`). The Verify still runs as written.
 - Let routing continue after a milestone is abandoned when a closed build recovery on the same branch belongs to that milestone.
