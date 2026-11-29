@@ -11,7 +11,7 @@ from datetime import date
 from pathlib import Path
 from unittest import mock
 
-from scripts import detect_project, pipeline_git, pipeline_state, state_checkpoint, state_promote
+from scripts import detect_project, pipeline_git, pipeline_state, review_panel, state_checkpoint, state_promote
 from tests.test_task_briefs import PLAN_WAVE, TASK_TEMPLATE
 
 PIPELINE_STATE_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "pipeline_state.py"
@@ -2129,6 +2129,39 @@ class PipelineStateTests(unittest.TestCase):
             state = pipeline_state.load_state(repo)[0]
             self.assertEqual((state.phase, state.status), ("plan", "done"))
             self.assertIn(".project/STATE.md", run_git(repo, "status", "--porcelain").stdout)
+
+    def test_plan_approval_requires_the_archive_panel_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, expected_head = self._approval_repo(tmp, "plan")
+            plan = repo / ".project" / "plan" / "PLAN.md"
+            plan.write_bytes(
+                plan.read_bytes() + b"\n## Config\n\n- review_panel: detected\n"
+            )
+            message = "exactly one of review/PLAN-PANEL.md"
+            with self.assertRaisesRegex(pipeline_state.PipelineStateError, message):
+                state_checkpoint.checkpoint_approval(repo, "plan", expected_head)
+            with self.assertRaisesRegex(pipeline_state.PipelineStateError, message):
+                state_checkpoint.defer_approval(repo, "plan", patch=True)
+
+            review = repo / ".project" / "review"
+            review.mkdir()
+            receipt = review / "PLAN-PANEL.skipped.json"
+            payload = review_panel.resolve_panel(
+                {"mode": "detected", "families": ()},
+                (),
+            )
+            receipt.write_text(
+                json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            (review / "PLAN-PANEL.md").write_text("# panel\n", encoding="utf-8")
+            with self.assertRaisesRegex(pipeline_state.PipelineStateError, message):
+                state_checkpoint.checkpoint_approval(repo, "plan", expected_head)
+            (review / "PLAN-PANEL.md").unlink()
+
+            result = state_checkpoint.checkpoint_approval(repo, "plan", expected_head)
+
+            self.assertEqual(result["status"], "approved")
 
     def test_patch_plan_approval_defers_its_checkpoint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

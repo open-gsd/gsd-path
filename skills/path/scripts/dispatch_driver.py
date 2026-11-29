@@ -85,18 +85,19 @@ _RUNTIME_ACTIVATION_ORDER = (
     "build_recovery",
     "isolation",
     "pipeline_state",
+    # discussion_validate and archive_milestone import each other. The first
+    # archive_milestone supplies names that only an older pair has; the last
+    # discussion_validate binds the reloaded ArchiveError that STOP_ERRORS catches.
+    # state_checkpoint and check_handoffs import archive_milestone names, so they follow it.
+    "archive_milestone",
+    "discussion_validate",
+    "archive_milestone",
+    "discussion_validate",
     "state_checkpoint",
     "check_task_briefs",
     "build_state",
     "check_handoffs",
     "task_context",
-    # discussion_validate and archive_milestone import each other. The first
-    # archive_milestone supplies names that only an older pair has; the last
-    # discussion_validate binds the reloaded ArchiveError that STOP_ERRORS catches.
-    "archive_milestone",
-    "discussion_validate",
-    "archive_milestone",
-    "discussion_validate",
     "review_findings",
     "model_policy",
 )
@@ -1884,6 +1885,30 @@ class Panel(Children):
     def relative(self, family: str) -> str:
         return f"{self.project_dir}/review/wave-{self.wave}.cycle{self.cycle}.panel.{family}.md"
 
+    def saved_inputs(self, states: Dict[str, Dict[str, object]]) -> List[Path]:
+        """Keep each collected family review beside its dispatch record, so a rerun can merge it
+        after the review/ copy is dropped (#565). Only the bytes validated at collection pass."""
+        inputs = []
+        for state in states.values():
+            collected = self.primary / str(state["relative"])
+            saved = Path(str(state["_path"])).with_name(collected.name)
+            source = collected if os.path.lexists(collected) else saved
+            data = source.read_bytes() if source.is_file() and not source.is_symlink() else None
+            if data is None or hashlib.sha256(data).hexdigest() != state.get("validated_sha256"):
+                raise DriverStop("collected panel review is missing or changed", path=str(source))
+            if source == collected:
+                saved.write_bytes(data)  # a torn write is safe: the review/ copy is still there
+            inputs.append(saved)
+        return inputs
+
+    def drop_merged_family_files(self, states: Dict[str, Dict[str, object]]) -> None:
+        """Remove the review/ copies once merge has consumed them (#565). A rerun finishes a partial removal."""
+        for state in states.values():
+            try:
+                (self.primary / str(state["relative"])).unlink(missing_ok=True)
+            except OSError as error:
+                raise DriverStop(f"merged family review could not be removed: {error}") from error
+
     def brief(self, state: Dict[str, object], tasks: List[Dict[str, object]], depth: str, review: str) -> str:
         agents = self.primary / "AGENTS.md"
         lines = [
@@ -2029,7 +2054,7 @@ class Panel(Children):
                     state.get("outcome") == "collected" for state in states.values()):
                 raise DriverStop("the complete panel roster must be collected before merge")
             mode = roster["mode"]
-            inputs = ",".join(str(self.primary / entry["path"]) for entry in self.receipt["families"].values())
+            inputs = ",".join(map(str, self.saved_inputs(states)))
             failure = self.input_failure(str(roster["base"]), paths)
             if failure:
                 raise DriverStop(failure)
@@ -2041,6 +2066,9 @@ class Panel(Children):
             failure = self.input_failure(str(roster["base"]), paths)
             if failure:
                 raise DriverStop(failure)
+            # The merged panel.md is the canonical artifact. A per-family
+            # wave-cycle name left in review/ fails the wave gate and complete.
+            self.drop_merged_family_files(states)
             self.checkpoint(paths, "persist the wave review and its review panel")
             self.receipt["status"] = "pass"
             return self.receipt

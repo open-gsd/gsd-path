@@ -256,6 +256,17 @@ class BuildReentryTests(unittest.TestCase):
         ).encode("utf-8"))
         self.assertEqual(review_panel.extract_config_value(
             plan.read_text(encoding="utf-8"), review_panel.PLAN_LINE, "PLAN.md"), "detected")
+        # The extractor still reads the commented value, so approval needs the
+        # panel artifact that mode requires. The wave-review drop is the claim.
+        (review.parent / "PLAN-PANEL.skipped.json").write_text(
+            json.dumps(
+                review_panel.resolve_panel({"mode": "detected", "families": ()}, ()),
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
         approved = self.cli("approve", "--kind", "plan", "--expected-head", self.base)
         self.assertFalse(review.exists())
         self.assertEqual(approved["recovery_reviews"], {
@@ -293,6 +304,18 @@ class BuildReentryTests(unittest.TestCase):
                          .replace("None.\n", "- review_panel: detected\n").encode("utf-8"))
         self.assertEqual(review_panel.extract_config_value(
             plan.read_text(encoding="utf-8"), review_panel.PLAN_LINE, "PLAN.md"), "detected")
+        # The live setting now requires the same panel artifact archive already
+        # requires. The wave-review drop is what this test is proving.
+        receipt = review.parent / "PLAN-PANEL.skipped.json"
+        receipt.write_text(
+            json.dumps(
+                review_panel.resolve_panel({"mode": "detected", "families": ()}, ()),
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
         approved = self.cli("approve", "--kind", "plan", "--expected-head", self.base)
         self.assertFalse(review.exists())
         self.assertEqual(approved["recovery_reviews"], {

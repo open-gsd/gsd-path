@@ -2773,6 +2773,24 @@ Tasks reviewed: 2
                 with self.assertRaisesRegex(check_handoffs.HandoffError, "must not declare a review lens"):
                     check_handoffs.validate_wave(root, review=relative)
 
+    def test_wave_gate_rejects_a_noncanonical_wave_cycle_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_plan_handoff(root)
+            relative = self.write_wave_review(root)
+            stray = root / ".project" / "review" / "wave-1.cycle1.panel-claude.md"
+            stray.write_text("# family panel\n", encoding="utf-8")
+
+            with self.assertRaisesRegex(
+                check_handoffs.HandoffError,
+                "canonical wave artifacts must be real wave-N.cycleC.md files",
+            ):
+                check_handoffs.validate_wave(root, review=relative)
+
+            stray.unlink()
+            result = check_handoffs.validate_wave(root, review=relative)
+            self.assertEqual(result["verdict"], "pass")
+
     def test_review_examples_pass_the_handoff_gates(self) -> None:
         examples = Path(__file__).resolve().parents[1] / "skills/gsd-path/templates/examples"
         with tempfile.TemporaryDirectory() as directory:

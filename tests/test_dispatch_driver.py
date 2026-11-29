@@ -3075,6 +3075,127 @@ class DispatchDriverTests(unittest.TestCase):
                 self.assertEqual(receipt["review_verdict"], "blocked", receipt)
                 self.assertIsNone(receipt["checkpoint"])
                 self.assertEqual(self.head(root), head)
+                artifact = root / (receipt.get("panel") or ".project/review/wave-1.cycle1.panel.skipped.json")
+                before = artifact.read_bytes()
+                again = self.panel(root, "--wait", "60", advertised=advertised)
+                self.assertEqual(again["status"], receipt["status"], again)
+                self.assertEqual(again["review_verdict"], "blocked", again)
+                self.assertIsNone(again["checkpoint"])
+                self.assertEqual(artifact.read_bytes(), before)
+                self.assertEqual(self.head(root), head)
+
+    def test_review_blocks_on_a_wave_name_that_the_pinned_runtime_refuses(self) -> None:
+        # Another version: its rule also refuses a name that the installed rule accepts.
+        runtime = self.root / "pinned-runtime"
+        shutil.copytree(PROJECT_ROOT / "scripts", runtime, ignore=shutil.ignore_patterns("__pycache__", "dev"))
+        archive = runtime / "archive_milestone.py"
+        source = archive.read_text(encoding="utf-8")
+        rule = "def canonical_wave_files(reviews: Path) -> Sequence[WaveArtifact]:\n"
+        self.assertEqual(source.count(rule), 1)
+        archive.write_bytes(source.replace(
+            rule, rule + '    if (reviews / "pinned-only.md").exists():\n'
+                         '        raise ArchiveError("pinned version refuses pinned-only.md")\n').encode("utf-8"))
+        for name, reason in (("pinned-only.md", "pinned version refuses pinned-only.md"),
+                             ("wave-1.cycle1.notes.md", "canonical wave artifacts must be real")):
+            with self.subTest(name=name):
+                root = self.root / name
+                root.mkdir()
+                self.fixture(root)
+                self.assertEqual(self.round(root, "--wait", "60")["status"], "done")
+                (root / ".gsd-path").mkdir()
+                (root / ".gsd-path/runtime.json").write_text("{}", encoding="utf-8")
+                (root / ".gsd-path/status_runtime.py").write_text(f"print({str(runtime)!r})\n", encoding="utf-8")
+                (root / ".project/review").mkdir(exist_ok=True)
+                (root / ".project/review" / name).write_text("note\n", encoding="utf-8")
+                run_git(root, "add", "-f", ".gsd-path", ".project/review")
+                run_git(root, "commit", "-qm", "fixture: pinned runtime")
+
+                receipt = self.review(root, "--wait", "60")
+
+                self.assertEqual(receipt["status"], "blocked", receipt)
+                self.assertIn(reason, receipt["blocked"][-1]["reason"])
+                self.assertEqual(receipt["blocked"][-1]["helper"], "check_handoffs.py wave")
+                states = dispatch_driver.latest_states(dispatch_driver.records_root(root) / "reviews")
+                self.assertEqual([state["outcome"] for state in states], ["blocked"])
+                self.assertFalse((root / ".project/review/wave-1.cycle1.md").exists())
+
+    def collected_panel(self) -> list:
+        """Two collected families and a passed review; return the family paths in review/."""
+        self.fixture(self.root)
+        self.set_panel(self.root, "gpt,claude")
+        self.assertEqual(self.round(self.root, "--wait", "60")["status"], "done")
+        self.assertEqual(self.review(self.root, "--wait", "60")["status"], "pass")
+        return [self.root / f".project/review/wave-1.cycle1.panel.{family}.md" for family in ("claude", "gpt")]
+
+    def assert_panel_lands(self, families: list) -> None:
+        receipt = self.panel(self.root, "--wait", "60")
+        self.assertEqual(receipt["status"], "pass", receipt)
+        self.assertEqual(set(receipt["families"]), {"gpt", "claude"})
+        merged = run_git(self.root, "show", f"HEAD:{receipt['panel']}").stdout
+        self.assertIn("Family: gpt", merged)
+        self.assertIn("Family: claude", merged)
+        self.assertEqual([path.exists() for path in families], [False, False])
+        self.assertEqual(run_git(self.root, "status", "--porcelain").stdout, "")
+
+    def test_panel_reruns_after_a_failed_checkpoint(self) -> None:
+        families = self.collected_panel()
+        head = self.head(self.root)
+        with self.holding_wrappers(), \
+                mock.patch.object(dispatch_driver.isolation, "checkpoint",
+                                  side_effect=dispatch_driver.isolation.IsolationError("commit failed")):
+            failed = dispatch_driver.Panel(self.root, self.panel_options()).run()
+        self.assertEqual((failed["status"], failed["blocked"][-1]["reason"]), ("blocked", "commit failed"), failed)
+        self.assertEqual(self.head(self.root), head)
+        self.assert_panel_lands(families)
+
+    def test_panel_reruns_after_a_partial_family_delete(self) -> None:
+        families = self.collected_panel()
+        unlink, removed = Path.unlink, []
+
+        def fail_second(path: Path, *args, **kwargs) -> None:
+            if path in families:
+                if removed:
+                    raise PermissionError("file is in use")
+                removed.append(path)
+            unlink(path, *args, **kwargs)
+
+        with self.holding_wrappers(), mock.patch.object(Path, "unlink", fail_second):
+            failed = dispatch_driver.Panel(self.root, self.panel_options()).run()
+        self.assertEqual(failed["status"], "blocked", failed)
+        self.assertIn("file is in use", failed["blocked"][-1]["reason"])
+        self.assertEqual(sum(path.exists() for path in families), 1)
+        self.assert_panel_lands(families)
+
+    def test_panel_rerun_refuses_a_changed_or_missing_family_review(self) -> None:
+        families = self.collected_panel()
+        with self.holding_wrappers(), \
+                mock.patch.object(dispatch_driver.isolation, "checkpoint",
+                                  side_effect=dispatch_driver.isolation.IsolationError("commit failed")):
+            panel = dispatch_driver.Panel(self.root, self.panel_options())
+            self.assertEqual(panel.run()["status"], "blocked")
+        head = self.head(self.root)
+        merged = self.root / ".project/review/wave-1.cycle1.panel.md"
+        before = merged.read_bytes()
+        saved = Path(panel.states()["gpt"]["_path"]).with_name(families[1].name)
+        original = saved.read_bytes()
+
+        def refused(path: Path) -> None:
+            receipt = self.panel(self.root, "--wait", "60")
+            self.assertEqual(receipt["status"], "blocked", receipt)
+            self.assertEqual(receipt["blocked"][-1]["reason"], "collected panel review is missing or changed")
+            self.assertEqual(receipt["blocked"][-1]["path"], str(path))
+            self.assertEqual(merged.read_bytes(), before)
+            self.assertEqual(self.head(self.root), head)
+
+        families[1].write_bytes(original + b"old review\n")  # a valid saved copy does not hide it
+        refused(families[1])
+        families[1].unlink()
+        saved.write_bytes(original + b"old review\n")
+        refused(saved)
+        saved.unlink()
+        refused(saved)
+        saved.write_bytes(original)
+        self.assert_panel_lands(families)
 
     def test_fix_tasks_preserves_verify_lines_and_skips_carried_batches(self) -> None:
         root = self.root
@@ -3225,7 +3346,7 @@ class DispatchDriverTests(unittest.TestCase):
         receipt = self.panel(root, "--wait", "60", default_resources=True)
         self.assertEqual(receipt["status"], "pass", receipt)
         self.assertEqual(receipt["families"]["gpt"]["slug"], "gpt-6-astra")
-        self.assertTrue((root / ".project/review/wave-1.cycle1.panel.gpt.md").is_file())
+        self.assertFalse((root / ".project/review/wave-1.cycle1.panel.gpt.md").exists())
         self.assertTrue((root / receipt["panel"]).is_file())
         self.assertEqual(self.subjects(root)[0], "build: record wave 1 cycle 1 review")
         self.assertEqual(run_git(root, "status", "--porcelain").stdout, "")
@@ -3314,9 +3435,15 @@ class DispatchDriverTests(unittest.TestCase):
 
 class DispatchPinnedRuntimeTests(unittest.TestCase):
     def test_activate_pinned_runtime_reloads_scripts_isolation(self) -> None:
+        self.run_in_process("DispatchPinnedRuntimeInProcessTests")
+
+    def test_plan_approval_uses_the_pinned_panel_rule(self) -> None:
+        self.run_in_process("PinnedPlanApprovalTests")  # imports more modules than the class above allows
+
+    def run_in_process(self, name: str) -> None:
         completed = subprocess.run(
             [sys.executable, "-B", "-m", "unittest", "-q",
-             "tests._dispatch_pinned_runtime_inprocess"],
+             f"tests._dispatch_pinned_runtime_inprocess.{name}"],
             cwd=PROJECT_ROOT,
             capture_output=True,
             text=True,
