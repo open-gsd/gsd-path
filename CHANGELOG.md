@@ -14,6 +14,7 @@ test-only changes are not listed; the Git history has them.
 ## [Unreleased]
 
 ### Added
+- Ship a filled-in passing wave review, final review, and gap review under `templates/examples/`, and check them with `check_handoffs`.
 - Remove a member repository with `members.py remove`, and change a member's integration mode with `members.py set-integration`.
 - Roll back a pull-request milestone that awaits merge when a required forge check fails, with `archive_milestone.py abandon-integration`: it closes the PR unmerged, rewinds the bound branch, and routes the failing check to patch planning so the milestone re-ships.
 
