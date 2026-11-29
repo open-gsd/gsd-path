@@ -57,12 +57,22 @@ costs the run.
 3. Edit only paths in `files`, plus the task file's Log. A declared
    directory covers the files below it; a declared file covers only itself.
    There is no exception for imports, routes, generated files, or wiring.
-4. Run Verify with
-   `python3 <absolute dispatch_driver.py> verify --repo <absolute primary>
-   --task-id <this task>`. It runs the Verify text in this worktree. Its
-   output is not evidence; landing reruns the command in an isolated
-   worktree. Add `--with-regressions` to also run the regression Verifies
-   landing would run; that output is not evidence either. Fix failures
+4. Run Verify with the exact `Verify command:` line from your brief. For a
+   serial or parallel task, it runs the Verify text in a temporary worktree
+   with the files and index that landing would verify, including new,
+   changed, deleted, and undeclared files. Your worktree does not change, so
+   files that Verify writes do not appear there. The temporary worktree has
+   another path and a detached HEAD. A member task's Verify runs in its live
+   sidecar and can change it. The output is not evidence, and it does not
+   decide the cause of a failure; landing reruns the command. Add
+   `--with-regressions` to also run the regression Verifies that landing
+   would run; that output is not evidence either. After a failed parallel
+   `finish`, this command is unavailable until the operator reauthorizes the
+   task, also when the environment is fixed; after a rejection it stays
+   unavailable. If it reports that the task is not an in-progress task, do
+   not run it again and do not use another way to run it; report the message
+   to the orchestrator. Never reauthorize, activate, or deactivate a task,
+   and never decide whether a failure is environmental. Fix failures
    only within the allowed paths. The orchestrator also runs the Verify of
    each earlier-wave task that shares a file with yours. A Log entry
    `orchestrator regression Verify of <task id>` with `fail` names a task

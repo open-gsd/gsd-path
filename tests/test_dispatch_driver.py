@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -25,7 +26,6 @@ from scripts import _common, dispatch_driver, pipeline_state, runtime_store, sta
 BASH = _common.find_bash()
 from tests import test_handoffs
 from tests.test_pipeline_state import run_git
-from tests.test_task_briefs import TASK_TEMPLATE as TASK_BRIEF
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = PROJECT_ROOT / "scripts/dispatch_driver.py"
@@ -3313,73 +3313,271 @@ class DispatchDriverTests(unittest.TestCase):
 
 
 
-    def test_verify_runs_the_contract_text_in_the_task_worktree_and_is_not_evidence(self) -> None:
+    def verify(self, root: Path, *extra: str) -> dict:
+        return self.driver(root, "verify", "--task-id", "T001", *extra)
+
+    def live_state(self, root: Path, worktree: Path) -> tuple:
+        """Everything that a verify must not change: refs, worktrees, ledgers, live files and live index."""
+        ledger = root / ".git/gsd-path"
+        index = Path(run_git(worktree, "rev-parse", "--path-format=absolute", "--git-path", "index").stdout.strip())
+        files = [*(path for path in ledger.rglob("*") if path.is_file()),
+                 *(path for tree in {root, worktree} for path in tree.rglob("*")
+                   if path.is_file() and ".git" not in path.relative_to(tree).parts)]
+        return (run_git(root, "for-each-ref").stdout, run_git(root, "worktree", "list", "--porcelain").stdout,
+                index.read_bytes(), {str(path): path.read_bytes() for path in files},
+                sorted(str(path) for path in self.verify_sidecar(root).parent.glob("*")))
+
+    def verify_sidecar(self, root: Path) -> Path:
+        return dispatch_driver.isolation.sidecar_root(root, "verify", "task-t001-coder-verify")
+
+    def dispatch_mode(self, mode: str, command: str, name: str = "repo") -> tuple:
+        """A dispatched T001 in a mode whose landing runs in a sidecar; return its primary and worktree."""
+        self.root = self.root.with_name(f"{name}-{mode}")
+        self.root.mkdir()
+        if mode == "parallel":
+            return self.root, self.hand_dispatch_parallel(self.root, command)
+        self.fixture(self.root, deps_t002="[T001]", verify_t001=command)
+        self.hand_dispatch_serial(self.root, "print('hello')\n")
+        return self.root, self.root
+
+    def finish_evidence(self, root: Path) -> tuple:
+        """The finish receipt and the Verify run that it saved."""
+        receipt = self.driver(root, "finish", "--task-id", "T001")
+        saved = sorted(dispatch_driver.records_root(root).glob("T001/*/verify.json"))
+        return receipt, json.loads(saved[-1].read_text(encoding="utf-8"))
+
+    def test_verify_sees_the_files_and_index_that_finish_sees(self) -> None:
+        # The output shows the whole index and its difference from HEAD, so equal output is equal content.
+        command = "\n".join((
+            "set -e", "git ls-files -s -- . ':(exclude).project'", "git status --porcelain --untracked-files=all",
+            "git ls-files --error-unmatch src/app.py rogue.txt", "cat fake_reviewer.py rogue.txt",
+            "test ! -e fake_skeptic.py", "test ! -e ignored.txt",
+            "echo made > made.txt", "git add made.txt", "echo more >> fake_reviewer.py", "rm src/app.py"))
+        for mode in ("serial", "parallel"):
+            with self.subTest(mode=mode):
+                root, worktree = self.dispatch_mode(mode, command)
+                with open(root / ".git/info/exclude", "a", encoding="utf-8") as exclude:
+                    exclude.write("ignored.txt\n")
+                (worktree / "fake_reviewer.py").write_text("changed\n", encoding="utf-8")
+                (worktree / "fake_skeptic.py").unlink()
+                (worktree / "rogue.txt").write_text("undeclared\n", encoding="utf-8")
+                (worktree / "ignored.txt").write_text("ignored\n", encoding="utf-8")
+                before = self.live_state(root, worktree)
+                receipt = self.verify(root)
+                self.assertEqual((receipt["status"], receipt["evidence"]), ("pass", False), receipt)
+                self.assertEqual(self.live_state(root, worktree), before)
+
+                finished, evidence = self.finish_evidence(root)
+                self.assertIn("rogue.txt", finished["reason"])  # the landing still refuses undeclared files
+                self.assertEqual([evidence[key] for key in ("exit_code", "stdout", "stderr")],
+                                 [receipt[key] for key in ("exit_code", "stdout", "stderr")])
+
+    def test_verify_agrees_with_finish_on_a_verify_that_reads_the_index(self) -> None:
+        cases = (("src/app.py", 0, "landed"), ("missing.py", 1, "blocked"))
+        for mode, (name, exit_code, status) in itertools.product(("serial", "parallel"), cases):
+            with self.subTest(mode=mode, name=name):
+                root, worktree = self.dispatch_mode(mode, f"git ls-files --error-unmatch {name}", f"repo-{status}")
+                before = self.live_state(root, worktree)
+                receipt = self.verify(root)
+                self.assertEqual(receipt["exit_code"], exit_code, receipt)
+                self.assertEqual(self.live_state(root, worktree), before)
+                finished, evidence = self.finish_evidence(root)
+                self.assertEqual((finished["status"], evidence["exit_code"]), (status, exit_code), finished)
+
+    def test_verify_and_finish_refuse_a_verify_that_moves_head(self) -> None:
+        for mode in ("serial", "parallel"):
+            with self.subTest(mode=mode):
+                root, worktree = self.dispatch_mode(mode, "git commit -q --allow-empty -m moved")
+                before = self.live_state(root, worktree)
+                receipt = self.verify(root)
+                self.assertEqual(receipt["status"], "blocked", receipt)
+                self.assertIn("HEAD changed", receipt["reason"])
+                self.assertEqual(self.live_state(root, worktree), before)
+                finished = self.driver(root, "finish", "--task-id", "T001")
+                self.assertEqual(finished["status"], "blocked", finished)
+                self.assertIn("HEAD changed", finished["reason"])
+
+    def test_verify_runs_the_contract_text_and_regressions_and_is_not_evidence(self) -> None:
         root = self.root
-        isolate = root / "isolate"
-        base = "a" * 40
-        run_git(root, "init")
-        run_git(root, "config", "user.email", "test@example.test")
-        run_git(root, "config", "user.name", "Test")
-        (root / "README.md").write_text("demo\n", encoding="utf-8")
-        run_git(root, "add", "README.md")
-        run_git(root, "commit", "-m", "init")
-        run_git(root, "checkout", "-b", "gsd-path/M001")
+        worktree = self.hand_dispatch_parallel(root, "printf 'own\\n'\nprintf 'second\\n'")
+        task = worktree / ".project/tasks/T001-demo.md"
+        before = self.live_state(root, worktree)
 
-        def task(task_id: str, *, wave: int, status: str, verify: str, worktree: str = "null") -> str:
-            return TASK_BRIEF.format(
-                task_id=task_id,
-                files_block="  - src/app.py",
-                context="The task extends `src/app.py`.",
-                approach="- Keep the file.",
-                contract="print greeting",
-                verify=verify,
-            ).replace("wave: 1", f"wave: {wave}", 1).replace(
-                "status: pending", f"status: {status}", 1).replace(
-                "base: null", f"base: {base}", 1).replace("worktree: null", f"worktree: {worktree}", 1)
+        def run() -> tuple:
+            with mock.patch.object(dispatch_driver.build_state, "regression_verifies",
+                                   return_value=[{"tasks": ["T009"], "command": "printf 'regressed\\n'; exit 3"}]), \
+                    redirect_stdout(io.StringIO()) as output:
+                code = dispatch_driver.main(
+                    ["verify", "--repo", str(root), "--task-id", "T001", "--with-regressions"])
+            return code, json.loads(output.getvalue())
 
-        own = "printf 'own\\n'\nprintf 'second\\n'"
-        (root / ".project/tasks").mkdir(parents=True)
-        (root / ".project/tasks/T001-demo.md").write_text(
-            task("T001", wave=1, status="done", verify="printf 'regressed\\n'"), encoding="utf-8")
-        current = task("T002", wave=2, status="in-progress", verify=own, worktree=isolate.as_posix())
-        (root / ".project/tasks/T002-demo.md").write_text(current, encoding="utf-8")
-        (isolate / ".project/tasks").mkdir(parents=True)
-        (isolate / ".project/tasks/T002-demo.md").write_text(current, encoding="utf-8")
-        (isolate / "marker").write_text("here", encoding="utf-8")
-        before = (root / ".project/tasks/T002-demo.md").read_bytes()
-
-        output = io.StringIO()
-        with redirect_stdout(output):
-            code = dispatch_driver.main(["verify", "--repo", str(root), "--task-id", "T002", "--with-regressions"])
-        receipt = json.loads(output.getvalue())
-        self.assertEqual(code, 0, receipt)
-        self.assertEqual(receipt["status"], "pass")
+        code, receipt = run()
+        self.assertEqual((code, receipt["status"], receipt["exit_code"]), (3, "fail", 0), receipt)
         self.assertIs(receipt["evidence"], False)
         self.assertIn("not evidence", receipt["note"])
-        self.assertEqual(receipt["cwd"], str(isolate))
         self.assertEqual(receipt["stdout"], "own\nsecond\n")
         self.assertEqual(receipt["regressions"][0]["stdout"], "regressed\n")
-        self.assertEqual(receipt["regressions"][0]["exit_code"], 0)
-        self.assertEqual((root / ".project/tasks/T002-demo.md").read_bytes(), before)
+        self.assertEqual(self.live_state(root, worktree), before)
         self.assertFalse(list(root.rglob("verify.json")))
 
-        failing = current.replace(own, "printf 'nope\\n'\nexit 4")
-        (isolate / ".project/tasks/T002-demo.md").write_text(failing, encoding="utf-8")
-        output = io.StringIO()
-        with redirect_stdout(output):
-            code = dispatch_driver.main(["verify", "--repo", str(root), "--task-id", "T002", "--with-regressions"])
-        receipt = json.loads(output.getvalue())
-        self.assertEqual(code, 4, receipt)
-        self.assertEqual(receipt["status"], "fail")
-        self.assertIs(receipt["evidence"], False)
-        self.assertEqual(receipt["stdout"], "nope\n")
+        text = task.read_text(encoding="utf-8")
+        task.write_text(text.replace("printf 'second\\n'", "exit 4"), encoding="utf-8")
+        code, receipt = run()
+        self.assertEqual((code, receipt["status"], receipt["stdout"]), (4, "fail", "own\n"), receipt)
         self.assertEqual(receipt["regressions"], [])
 
-        help_text = subprocess.run(
-            [sys.executable, "-B", str(SCRIPT), "verify", "--help"],
-            capture_output=True, encoding="utf-8", errors="replace", check=True).stdout
-        self.assertIn("not evidence", help_text)
-        self.assertIn("not landing evidence", help_text)
+    def start_verify(self, root: Path) -> subprocess.Popen:
+        """Start a verify that waits in its Verify text, and return when that text runs."""
+        started = root.parent / "started"
+        process = subprocess.Popen(
+            [sys.executable, "-B", str(SCRIPT), "verify", "--repo", str(root), "--task-id", "T001"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(process.wait)
+        deadline = time.monotonic() + 30
+        while not started.exists():
+            self.assertLess(time.monotonic(), deadline, "the Verify text did not start")
+            time.sleep(0.05)
+        started.unlink()
+        return process
+
+    def waiting_verify(self) -> str:
+        started, proceed = ((self.root.parent / name).as_posix() for name in ("started", "proceed"))
+        return f"echo part > partial.txt\ntouch '{started}'\ntest -e '{proceed}' || exec sleep 20"
+
+    @unittest.skipIf(os.name == "nt", "Windows ends a process without a signal that it can handle")
+    def test_verify_cleans_up_after_a_signal_and_after_a_hard_kill(self) -> None:
+        root = self.root
+        worktree = self.hand_dispatch_parallel(root, self.waiting_verify())
+        before = self.live_state(root, worktree)
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(signal=number):
+                process = self.start_verify(root)
+                self.assertTrue(self.verify_sidecar(root).is_dir())
+                process.send_signal(number)
+                self.assertNotEqual(process.wait(timeout=30), 0)
+                self.assertEqual(self.live_state(root, worktree), before)
+
+        process = self.start_verify(root)
+        process.kill()
+        process.wait()
+        self.assertTrue(self.verify_sidecar(root).is_dir())  # nothing can clean up after a hard kill
+        (root.parent / "proceed").touch()
+        self.assertEqual(self.verify(root)["status"], "pass")  # the next verify removes what it left
+        self.assertEqual(self.live_state(root, worktree), before)
+
+    def test_verify_does_not_delete_a_directory_that_it_does_not_own(self) -> None:
+        root = self.root
+        self.hand_dispatch_parallel(root)
+        foreign = self.verify_sidecar(root) / "keep.txt"
+        foreign.parent.mkdir(parents=True)
+        foreign.write_text("keep\n", encoding="utf-8")
+        receipt = self.verify(root)
+        self.assertEqual(receipt["status"], "blocked", receipt)
+        self.assertEqual(foreign.read_text(encoding="utf-8"), "keep\n")
+
+    def test_two_verifies_of_one_task_do_not_share_a_sidecar(self) -> None:
+        root = self.root
+        worktree = self.hand_dispatch_parallel(root, "test ! -e mark\ntouch mark\nsleep 1\ntest -e mark")
+        before = self.live_state(root, worktree)
+        command = [sys.executable, "-B", str(SCRIPT), "verify", "--repo", str(root), "--task-id", "T001"]
+        both = [subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                for _ in range(2)]
+        for process in both:
+            output = process.communicate(timeout=60)[0]
+            self.assertEqual(process.returncode, 0, output)
+        self.assertEqual(self.live_state(root, worktree), before)
+
+    def test_verify_is_unavailable_from_a_failed_finish_until_reauthorization(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        unavailable = "task T001 is not an in-progress task with a recorded base"
+        self.assertEqual(self.verify(root)["reason"], unavailable)
+        self.service().touch()  # the fixed environment alone does not make it available
+        self.assertEqual(self.verify(root)["reason"], unavailable)
+        self.assertEqual(self.reauthorize(root).returncode, 0)
+        before = self.live_state(root, worktree)
+        self.assertEqual(self.verify(root)["status"], "pass")
+        self.assertEqual(self.live_state(root, worktree), before)
+        self.assertEqual(self.driver(root, "finish", "--task-id", "T001")["status"], "landed")
+
+    def test_verify_stays_unavailable_after_a_rejection(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        self.service().touch()
+        self.deactivate(worktree)
+        self.assertEqual(self.verify(root)["reason"], "task T001 is not an in-progress task with a recorded base")
+        self.assertNotEqual(self.reauthorize(root).returncode, 0)
+        self.assertEqual(self.verify(root)["reason"], "task T001 is not an in-progress task with a recorded base")
+
+    def test_a_generated_brief_gives_a_verify_command_that_the_coder_can_run(self) -> None:
+        # Spaces in the project and skill paths, and a pinned runtime that has no driver.
+        home = self.root.with_name("home with space")
+        skill = home / "installed skill"
+        shutil.copytree(PROJECT_ROOT / "skills/gsd-path-build", skill)
+        runtime = home / "pinned runtime"
+        runtime.mkdir()
+        for helper in runtime_store.RUNTIME_FILES:
+            shutil.copyfile(PROJECT_ROOT / "scripts" / helper, runtime / helper)
+        coder = home / "coder.py"
+        coder.write_text(textwrap.dedent(
+            """
+            import json, os, re, subprocess, sys
+            from pathlib import Path
+            brief = sys.stdin.buffer.read().decode("utf-8")
+            task = re.search(r"GSD Path task (T\\d+)", brief).group(1)
+            worktree = Path(re.search(r"^Work only in this worktree root: (.+)$", brief, re.M).group(1))
+            copy = Path(re.search(r"^Task file: (.+)$", brief, re.M).group(1))
+            for name, text in {"T001": {"src/app.py": "print('hello')\\n"},
+                               "T002": {"tests/test_app.py": "print('ok')\\n"}}[task].items():
+                (worktree / name).parent.mkdir(parents=True, exist_ok=True)
+                (worktree / name).write_bytes(text.encode("utf-8"))
+            copy.write_bytes(copy.read_bytes() + b"- coder: done\\n")
+            command = re.search(r"^Verify command: (.+)$", brief, re.M).group(1)
+            ran = subprocess.run([os.environ["VERIFY_SHELL"], "-c", command], cwd=worktree, capture_output=True,
+                                 text=True, stdin=subprocess.DEVNULL)
+            Path(os.environ["VERIFY_OUT"], task + ".json").write_text(json.dumps(
+                {"command": command, "cwd": str(worktree), "code": ran.returncode, "out": ran.stdout + ran.stderr}))
+            print(f"RESULT: {task} ready")
+            """), encoding="utf-8")
+        for deps, modes in (("[]", "parallel"), ("[T001]", "serial")):
+            with self.subTest(mode=modes):
+                root = self.root = home / f"{modes} project"
+                root.mkdir()
+                self.fixture(root, deps_t002=deps)
+                (root / ".gsd-path").mkdir()
+                (root / ".gsd-path/runtime.json").write_text("{}", encoding="utf-8")
+                (root / ".gsd-path/status_runtime.py").write_text(f"print({str(runtime)!r})\n", encoding="utf-8")
+                run_git(root, "add", "-f", ".gsd-path")
+                run_git(root, "commit", "-qm", "fixture: pinned runtime")
+                out = home / f"{modes} out"
+                out.mkdir()
+                ran = subprocess.run(
+                    [sys.executable, "-B", str(skill / "scripts/dispatch_driver.py"), "round", "--repo", str(root),
+                     "--wave", "1", "--wait", "90", "--child-command", shlex.join([sys.executable, str(coder)])],
+                    capture_output=True, encoding="utf-8", stdin=subprocess.DEVNULL,
+                    env=dict(os.environ, VERIFY_OUT=str(out), VERIFY_SHELL=BASH))
+                self.assertEqual(json.loads(ran.stdout)["status"], "done", ran.stdout + ran.stderr)
+                results = [json.loads(path.read_text()) for path in sorted(out.glob("*.json"))]
+                self.assertEqual(len(results), 2)
+                for task, result in zip(("T001", "T002"), results):
+                    self.assertEqual(result["code"], 0, result)
+                    receipt = json.loads(result["out"])
+                    self.assertEqual((receipt["task"], receipt["status"]), (task, "pass"))
+                    argv = shlex.split(result["command"])
+                    self.assertEqual(Path(argv[1]).resolve(), (skill / "scripts/dispatch_driver.py").resolve())
+                    self.assertEqual(Path(argv[argv.index("--repo") + 1]).resolve(), root.resolve())
+                    self.assertTrue(Path(argv[1]).is_absolute() and Path(argv[4]).is_absolute(), argv)
+                    self.assertEqual(Path(result["cwd"]) == root.resolve(), modes == "serial")
+                    for directory in (root, Path(result["cwd"])):
+                        self.assertEqual(self.guard(directory, result["command"]), 0, result)
+                        self.assertEqual(
+                            self.guard(directory, "git update-ref -d refs/gsd-path/task-authorizations/T001"), 2)
+
+    def guard(self, directory: Path, command: str) -> int:
+        return subprocess.run(
+            [sys.executable, "-B", str(PROJECT_ROOT / "scripts/guard_hook.py")], capture_output=True,
+            encoding="utf-8", input=json.dumps(
+                {"tool_name": "Bash", "tool_input": {"command": command, "cwd": str(directory)}})).returncode
 
 
 class DispatchPinnedRuntimeTests(unittest.TestCase):

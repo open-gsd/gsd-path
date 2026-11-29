@@ -25,7 +25,7 @@ class TaskContextTests(unittest.TestCase):
                 dict(worktree=str(repo), task_id='T001', task_file='T001.md',
                      base='a' * 40, mode='serial'),
                 ROOT / 'skills/gsd-path/references/coder.md',
-                ROOT / 'skills/gsd-path/templates/task.md')
+                ROOT / 'skills/gsd-path/templates/task.md', repo)
             self.assertIn('1. First outcome.', brief)
             self.assertIn('Keep the wire format.', brief)
             self.assertNotIn('2. Other outcome.', brief)
