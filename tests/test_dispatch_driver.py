@@ -24,6 +24,7 @@ from scripts import _common, dispatch_driver, pipeline_state, state_checkpoint
 BASH = _common.find_bash()
 from tests import test_handoffs
 from tests.test_pipeline_state import run_git
+from tests.test_task_briefs import TASK_TEMPLATE as TASK_BRIEF
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = PROJECT_ROOT / "scripts/dispatch_driver.py"
@@ -2809,6 +2810,75 @@ class DispatchDriverTests(unittest.TestCase):
         self.assertEqual(receipt["status"], "skipped", receipt)
         self.assertEqual(self.subjects(root)[0], "build: record wave 1 cycle 1 review")
 
+
+
+    def test_verify_runs_the_contract_text_in_the_task_worktree_and_is_not_evidence(self) -> None:
+        root = self.root
+        isolate = root / "isolate"
+        base = "a" * 40
+        run_git(root, "init")
+        run_git(root, "config", "user.email", "test@example.test")
+        run_git(root, "config", "user.name", "Test")
+        (root / "README.md").write_text("demo\n", encoding="utf-8")
+        run_git(root, "add", "README.md")
+        run_git(root, "commit", "-m", "init")
+        run_git(root, "checkout", "-b", "gsd-path/M001")
+
+        def task(task_id: str, *, wave: int, status: str, verify: str, worktree: str = "null") -> str:
+            return TASK_BRIEF.format(
+                task_id=task_id,
+                files_block="  - src/app.py",
+                context="The task extends `src/app.py`.",
+                approach="- Keep the file.",
+                contract="print greeting",
+                verify=verify,
+            ).replace("wave: 1", f"wave: {wave}", 1).replace(
+                "status: pending", f"status: {status}", 1).replace(
+                "base: null", f"base: {base}", 1).replace("worktree: null", f"worktree: {worktree}", 1)
+
+        own = "printf 'own\\n'\nprintf 'second\\n'"
+        (root / ".project/tasks").mkdir(parents=True)
+        (root / ".project/tasks/T001-demo.md").write_text(
+            task("T001", wave=1, status="done", verify="printf 'regressed\\n'"), encoding="utf-8")
+        current = task("T002", wave=2, status="in-progress", verify=own, worktree=isolate.as_posix())
+        (root / ".project/tasks/T002-demo.md").write_text(current, encoding="utf-8")
+        (isolate / ".project/tasks").mkdir(parents=True)
+        (isolate / ".project/tasks/T002-demo.md").write_text(current, encoding="utf-8")
+        (isolate / "marker").write_text("here", encoding="utf-8")
+        before = (root / ".project/tasks/T002-demo.md").read_bytes()
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = dispatch_driver.main(["verify", "--repo", str(root), "--task-id", "T002", "--with-regressions"])
+        receipt = json.loads(output.getvalue())
+        self.assertEqual(code, 0, receipt)
+        self.assertEqual(receipt["status"], "pass")
+        self.assertIs(receipt["evidence"], False)
+        self.assertIn("not evidence", receipt["note"])
+        self.assertEqual(receipt["cwd"], str(isolate))
+        self.assertEqual(receipt["stdout"], "own\nsecond\n")
+        self.assertEqual(receipt["regressions"][0]["stdout"], "regressed\n")
+        self.assertEqual(receipt["regressions"][0]["exit_code"], 0)
+        self.assertEqual((root / ".project/tasks/T002-demo.md").read_bytes(), before)
+        self.assertFalse(list(root.rglob("verify.json")))
+
+        failing = current.replace(own, "printf 'nope\\n'\nexit 4")
+        (isolate / ".project/tasks/T002-demo.md").write_text(failing, encoding="utf-8")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = dispatch_driver.main(["verify", "--repo", str(root), "--task-id", "T002", "--with-regressions"])
+        receipt = json.loads(output.getvalue())
+        self.assertEqual(code, 4, receipt)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertIs(receipt["evidence"], False)
+        self.assertEqual(receipt["stdout"], "nope\n")
+        self.assertEqual(receipt["regressions"], [])
+
+        help_text = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "verify", "--help"],
+            capture_output=True, encoding="utf-8", errors="replace", check=True).stdout
+        self.assertIn("not evidence", help_text)
+        self.assertIn("not landing evidence", help_text)
 
 
 class DispatchPinnedRuntimeTests(unittest.TestCase):

@@ -57,10 +57,16 @@ costs the run.
 3. Edit only paths in `files`, plus the task file's Log. A declared
    directory covers the files below it; a declared file covers only itself.
    There is no exception for imports, routes, generated files, or wiring.
-4. Run Verify. Fix failures only within the allowed paths. The orchestrator
-   also runs the Verify of each earlier-wave task that shares a file with
-   yours. A Log entry `orchestrator regression Verify of <task id>` with
-   `fail` names a task you broke; make its Verify pass too.
+4. Run Verify with
+   `python3 <absolute dispatch_driver.py> verify --repo <absolute primary>
+   --task-id <this task>`. It runs the Verify text in this worktree. Its
+   output is not evidence; landing reruns the command in an isolated
+   worktree. Add `--with-regressions` to also run the regression Verifies
+   landing would run; that output is not evidence either. Fix failures
+   only within the allowed paths. The orchestrator also runs the Verify of
+   each earlier-wave task that shares a file with yours. A Log entry
+   `orchestrator regression Verify of <task id>` with `fail` names a task
+   you broke; make its Verify pass too.
 5. Append the implementation and Verify result to Log. On a block, append the
    specific reason. Do not edit frontmatter state.
 

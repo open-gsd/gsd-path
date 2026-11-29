@@ -664,6 +664,43 @@ def run_verify(command: str, cwd: Path) -> Dict[str, object]:
     return {"exit_code": completed.returncode, "stdout": completed.stdout, "stderr": completed.stderr}
 
 
+def verify_task(primary: Path, task_id: str, *, with_regressions: bool = False) -> Dict[str, object]:
+    """Run a task Verify in its worktree. The result is not landing evidence.
+
+    Landing still reruns the command in an isolated worktree. This command
+    only lets a coder execute the contract text where they are working.
+    """
+    state = state_from_task(primary, task_id)
+    worktree = Path(str(state["worktree"]))
+    task_path = worktree / str(state["task_file"])
+    try:
+        command = _common.task_verify_command(task_path.read_text(encoding="utf-8"))
+    except OSError as error:
+        raise DriverStop(f"task {task_id} Verify could not be read: {error}", task=task_id) from error
+    if not command:
+        raise DriverStop("task has no Verify command", task=task_id)
+    if with_regressions:
+        execution, reruns = landing_verify(
+            command, build_state.regression_verifies(primary, task_id, command), worktree)
+    else:
+        execution = run_verify(command, worktree)
+        reruns = []
+    failed = bool(execution["exit_code"]) or any(item["exit_code"] for item in reruns)
+    result: Dict[str, object] = {
+        "status": "fail" if failed else "pass",
+        "evidence": False,
+        "note": "This output is not evidence. Landing reruns the Verify in an isolated worktree.",
+        "task": task_id,
+        "cwd": str(worktree),
+        "exit_code": execution["exit_code"],
+        "stdout": execution["stdout"],
+        "stderr": execution["stderr"],
+    }
+    if with_regressions:
+        result["regressions"] = reruns
+    return result
+
+
 def landing_verify(command: str, regressions: List[Dict[str, object]],
                    cwd: Path) -> Tuple[Dict[str, object], List[Dict[str, object]]]:
     """The task's own Verify, then every regression Verify when the own one passes."""
@@ -2558,6 +2595,22 @@ def main(argv=None) -> int:
     finish_parser.add_argument("--repo", type=Path, required=True)
     finish_parser.add_argument("--task-id", required=True)
     finish_parser.add_argument("--project-dir", default=".project")
+    verify_parser = commands.add_parser(
+        "verify",
+        help="run a task Verify in its worktree; this output is not landing evidence",
+        description=(
+            "Run the task's Verify, exactly as written, in the task worktree. "
+            "This output is not evidence and is not landing evidence. The "
+            "orchestrator's isolated rerun at landing is the evidence."
+        ),
+    )
+    verify_parser.add_argument("--repo", type=Path, required=True)
+    verify_parser.add_argument("--task-id", required=True)
+    verify_parser.add_argument(
+        "--with-regressions",
+        action="store_true",
+        help="also run the regression Verifies landing would run; this output is not evidence",
+    )
     answer_parser = commands.add_parser("answer", help="record an orchestrator answer for a question")
     answer_parser.add_argument("--repo", type=Path, required=True)
     answer_parser.add_argument("--task-id", required=True)
@@ -2582,7 +2635,7 @@ def main(argv=None) -> int:
     _activate_pinned_runtime(primary)
     lock = None
     try:
-        if arguments.action != "status":
+        if arguments.action not in ("status", "verify"):
             lock = acquire_lock(primary)
         if arguments.action == "panel":
             require_files(parser, arguments, "role_brief", "template")
@@ -2656,6 +2709,9 @@ def main(argv=None) -> int:
                 current.receipt["landed"].append(
                     finish_task(primary, native or state_from_task(primary, arguments.task_id)))
             result = finish_receipt(current.receipt)
+        elif arguments.action == "verify":
+            result = verify_task(
+                primary, arguments.task_id, with_regressions=arguments.with_regressions)
         elif arguments.action == "answer":
             result = answer(primary, arguments.task_id, arguments.answer)
         elif arguments.action == 'reassign-model':
@@ -2673,6 +2729,15 @@ def main(argv=None) -> int:
         if lock is not None:
             lock.close()
     print(json.dumps(result, sort_keys=True, default=str))
+    if result.get("status") == "fail":
+        code = result.get("exit_code")
+        if isinstance(code, int) and code:
+            return code
+        for item in result.get("regressions") or []:
+            regression_code = item.get("exit_code")
+            if isinstance(regression_code, int) and regression_code:
+                return regression_code
+        return 1
     return 0 if result["status"] != "blocked" else 1
 
 
