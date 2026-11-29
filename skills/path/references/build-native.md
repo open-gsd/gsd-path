@@ -218,8 +218,20 @@ dispatch contract and perform steps 1–5 by hand.
    that the live copy's Log stayed append-only and the member base is
    unchanged; it re-arms the authorization the failed finish cleared, and the
    next `finish` runs the full Verify set once and lands (#461). A
-   product-failure rejection instead follows the full retry: copy the live
-   copy's Log delta into the coordinator task file,
+   coordinator parallel task has the same environmental path. A failed
+   finish clears its authorization and leaves the isolate. When the failure
+   was outside the product and the coder fixed the environment inside that
+   isolate, rerun `python3 <absolute isolation.py> activate-task --repo
+   <absolute primary> --task-id <id> --reauthorize`. It reads the agent,
+   base, task file, branch, and worktree from the dispatch ledger, requires
+   the contract at that base with an append-only Log and the task branch
+   still at that base, and re-arms the authorization with a create-only
+   update. A failed finish never calls it. A serial task has no
+   authorization ref; rerun `finish` after the environment is fixed. A
+   product-failure rejection of that parallel task follows the full retry
+   above: copy its Log, checkpoint it, and retire the isolate. A
+   product-failure rejection of the member task follows its own full retry:
+   copy the live copy's Log delta into the coordinator task file,
    checkpoint it, then retire the sidecar with `python3 <absolute isolation.py>
    retire-member-task --repo <absolute primary> --member <member> --task-id
    <id> --task-file <task path> --force`. It refuses until the committed task

@@ -331,6 +331,7 @@ def record_native_activation(worktree: Path, activation: Dict[str, object]) -> N
         wave=wave,
         title=str(fields.get("title")) if fields else None,
         files=list(fields.get("files") or []) if fields else None,
+        agent=str(activation["agent"]),
     )
 
 

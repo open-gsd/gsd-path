@@ -1552,6 +1552,142 @@ class DispatchDriverTests(unittest.TestCase):
         self.assertTrue(worktree.is_dir())
         self.assertNotIn("orchestrator Verify", (worktree / ".project/tasks/T001-demo.md").read_text(encoding="utf-8"))
 
+    def isolation_cli(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-B", str(PROJECT_ROOT / "scripts/isolation.py"), *args],
+            capture_output=True, encoding="utf-8", errors="replace")
+
+    def fail_parallel_finish(self, root: Path) -> Path:
+        """Dispatch T001 in a parallel isolate, then fail its finish on a broken product file."""
+        worktree = self.hand_dispatch_parallel(root)
+        (worktree / "src/app.py").write_bytes("raise SystemExit(1)\n".encode("utf-8"))
+        failed = self.driver(root, "finish", "--task-id", "T001")
+        self.assertEqual(failed["status"], "blocked", failed)
+        self.assertEqual(failed["reason"], "Verify failed in the isolate")
+        self.assertEqual(run_git(root, "for-each-ref", "refs/gsd-path/task-authorizations/T001").stdout, "")
+        record = json.loads((dispatch_driver.records_root(root) / "T001/attempt-1/state.json")
+                            .read_text(encoding="utf-8"))
+        self.assertEqual(record["agent"], "build_t001")
+        self.assertEqual(record["outcome"], "blocked")
+        return worktree
+
+    def test_reauthorized_parallel_task_finish_lands_after_a_failed_verify(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        (worktree / "src/app.py").write_bytes("print('hello')\n".encode("utf-8"))
+        task = worktree / ".project/tasks/T001-demo.md"
+        task.write_text(task.read_text(encoding="utf-8") + "- coder: fixed the environment\n", encoding="utf-8")
+        blocked = self.driver(root, "finish", "--task-id", "T001")
+        self.assertEqual(blocked["reason"], "task T001 dispatch record is blocked; use round")
+        self.assertEqual(run_git(root, "for-each-ref", "refs/gsd-path/task-authorizations/T001").stdout, "")
+
+        reauthorized = self.isolation_cli(
+            "activate-task", "--repo", str(root), "--task-id", "T001", "--reauthorize")
+        self.assertEqual(reauthorized.returncode, 0, reauthorized.stderr)
+        receipt = json.loads(reauthorized.stdout)
+        self.assertIs(receipt["reauthorized"], True)
+        self.assertEqual(run_git(root, "rev-parse", "refs/gsd-path/task-authorizations/T001").stdout.strip(),
+                         receipt["base"])
+
+        finished = self.driver(root, "finish", "--task-id", "T001")
+        self.assertEqual(finished["status"], "landed", finished)
+        self.assertEqual(run_git(root, "show", "HEAD:src/app.py").stdout, "print('hello')\n")
+        again = self.isolation_cli(
+            "activate-task", "--repo", str(root), "--task-id", "T001", "--reauthorize")
+        self.assertNotEqual(again.returncode, 0, again.stdout)
+        self.assertIn("nothing to reauthorize", again.stderr)
+
+    def test_reauthorize_refuses_a_changed_parallel_activation(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        task = worktree / ".project/tasks/T001-demo.md"
+        task.write_text(task.read_text(encoding="utf-8").replace(
+            "title: Demo task T001", "title: changed contract"), encoding="utf-8")
+        refused = self.isolation_cli(
+            "activate-task", "--repo", str(root), "--task-id", "T001", "--reauthorize")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("changes the task contract", refused.stderr)
+        self.assertEqual(run_git(root, "for-each-ref", "refs/gsd-path/task-authorizations/T001").stdout, "")
+
+    def test_reauthorize_refuses_a_moved_parallel_branch(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        (worktree / "extra.txt").write_text("drift\n", encoding="utf-8")
+        run_git(worktree, "add", "extra.txt")
+        run_git(worktree, "commit", "-q", "-m", "drift off the base")
+        refused = self.isolation_cli(
+            "activate-task", "--repo", str(root), "--task-id", "T001", "--reauthorize")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("moved off its base", refused.stderr)
+
+    def test_reauthorize_refuses_a_forged_parallel_base_or_agent(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        task = worktree / ".project/tasks/T001-demo.md"
+        original = task.read_text(encoding="utf-8")
+        task.write_text(original.replace(f"base: {self.head(worktree)}", "base: " + "0" * 40), encoding="utf-8")
+        forged = self.isolation_cli(
+            "activate-task", "--repo", str(root), "--task-id", "T001", "--reauthorize")
+        self.assertNotEqual(forged.returncode, 0, forged.stdout)
+        self.assertIn("differ from its recorded activation", forged.stderr)
+        task.write_text(original.replace("agent: build_t001", "agent: someone_else"), encoding="utf-8")
+        swapped = self.isolation_cli(
+            "activate-task", "--repo", str(root), "--task-id", "T001", "--reauthorize")
+        self.assertNotEqual(swapped.returncode, 0, swapped.stdout)
+        self.assertIn("differ from its recorded activation", swapped.stderr)
+        self.assertEqual(run_git(root, "for-each-ref", "refs/gsd-path/task-authorizations/T001").stdout, "")
+
+    def test_reauthorize_refuses_a_settled_primary_task_and_a_held_lock(self) -> None:
+        root = self.root
+        self.fail_parallel_finish(root)
+        task = root / ".project/tasks/T001-demo.md"
+        task.write_text(task.read_text(encoding="utf-8").replace(
+            "status: pending", "status: done"), encoding="utf-8")
+        run_git(root, "add", "-A")
+        run_git(root, "commit", "-q", "-m", "task settled")
+        refused = self.isolation_cli(
+            "activate-task", "--repo", str(root), "--task-id", "T001", "--reauthorize")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("nothing to reauthorize", refused.stderr)
+        self.assertEqual(run_git(root, "for-each-ref", "refs/gsd-path/task-authorizations/T001").stdout, "")
+
+        run_git(root, "reset", "-q", "--hard", "HEAD^")
+        with dispatch_driver.acquire_lock(root):
+            locked = self.isolation_cli(
+                "activate-task", "--repo", str(root), "--task-id", "T001", "--reauthorize")
+        self.assertEqual(locked.returncode, 1, locked.stderr)
+        self.assertEqual(locked.stderr.strip(), "another dispatch_driver invocation holds the lock")
+
+    def test_reauthorize_accepts_a_legacy_record_without_an_agent(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        (worktree / "src/app.py").write_bytes("print('hello')\n".encode("utf-8"))
+        record_path = dispatch_driver.records_root(root) / "T001/attempt-1/state.json"
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        record.pop("agent")
+        record_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        reauthorized = self.isolation_cli(
+            "activate-task", "--repo", str(root), "--task-id", "T001", "--reauthorize")
+        self.assertEqual(reauthorized.returncode, 0, reauthorized.stderr)
+        self.assertIs(json.loads(reauthorized.stdout)["reauthorized"], True)
+        again = self.isolation_cli(
+            "activate-task", "--repo", str(root), "--task-id", "T001", "--reauthorize")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIs(json.loads(again.stdout)["reauthorized"], False)
+
+    def test_reauthorize_refuses_extra_flags_and_a_serial_task(self) -> None:
+        root = self.root
+        self.fixture(root, deps_t002="[T001]")
+        mixed = self.isolation_cli(
+            "activate-task", "--repo", str(root), "--task-id", "T001", "--reauthorize",
+            "--agent", "build_t001")
+        self.assertEqual(mixed.returncode, 2)
+        self.hand_dispatch_serial(root, "print('hello')\n")
+        refused = self.isolation_cli(
+            "activate-task", "--repo", str(root), "--task-id", "T001", "--reauthorize")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("serial and has no authorization", refused.stderr)
+
     def test_resume_after_in_flight_does_not_cross_the_wave_boundary(self) -> None:
         root = self.root
         self.fixture(root, wave_t002=2)

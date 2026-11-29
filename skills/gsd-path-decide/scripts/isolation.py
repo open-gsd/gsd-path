@@ -2584,6 +2584,127 @@ def _write_native_dispatch_record(worktree: Path, activation: Dict[str, object])
     dispatch_driver.record_native_activation(worktree, activation)
 
 
+def reauthorize_task(repo: Path, task_id: str) -> Dict[str, object]:
+    """Re-arm a coordinator parallel task authorization a failed finish cleared (#572).
+
+    A failed finish clears the authorization ref so that attempt cannot land.
+    When the failure was environmental, the isolate still stands at the same
+    base with the same live copy, and this explicit command re-records the
+    authorization at that base so a rerunning finish can land without a full
+    re-isolate. The copy is coder-writable, so every binding comes from the
+    orchestrator-owned dispatch ledger instead: the native activation names
+    the agent, base, task file, branch, and worktree the live copy must still
+    match, the primary task must still be pending, the contract at the
+    recorded base must be unchanged with an append-only Log, and the task
+    branch must stand unchanged at that base. Nothing inside the failed
+    attempt's own machinery invokes this; it is an owner decision, under the
+    driver lock. The authorization ref is created only when it is absent.
+    """
+    repo = require_directory(repo, "repo")
+    try:
+        if __package__:
+            from . import dispatch_driver
+        else:
+            import dispatch_driver
+    except ImportError:  # pragma: no cover - package import used by tests
+        from scripts import dispatch_driver
+    try:
+        primary = dispatch_driver.dispatch_primary(repo)
+        lock = dispatch_driver.acquire_lock(primary)
+    except dispatch_driver.DriverStop as error:
+        raise IsolationError(str(error)) from error
+    with lock:
+        return _reauthorize_task_locked(dispatch_driver, primary, task_id)
+
+
+def _reauthorize_task_locked(
+        dispatch_driver, primary: Path, task_id: str) -> Dict[str, object]:
+    task_id = validate_task_id(task_id)
+    record = next(
+        (state for state in dispatch_driver.latest_states(dispatch_driver.records_root(primary))
+         if state.get("task_id") == task_id),
+        None,
+    )
+    if record is None:
+        raise IsolationError(f"task {task_id} has no recorded activation")
+    if record.get("mode") == "member":
+        raise IsolationError(
+            f"task {task_id} is a member task; reauthorize it with "
+            "activate-member-task --reauthorize")
+    if record.get("mode") != "parallel":
+        raise IsolationError(
+            f"task {task_id} is serial and has no authorization to re-arm; rerun finish")
+    if record.get("outcome") == "landed":
+        raise IsolationError(f"task {task_id} already landed; there is nothing to reauthorize")
+    branch = task_branch_name(task_id)
+    if record.get("task_branch") != branch:
+        raise IsolationError(f"task {task_id} activation names another task branch")
+    recorded_base = require_full_sha(str(record["base"]))
+    task_file = relative_posix(str(record["task_file"]))
+    if not task_file.startswith(".project/tasks/"):
+        raise IsolationError("task activation file must stay under .project/tasks/")
+    sidecar = sidecar_root(primary, "task", task_id)
+    recorded_worktree = Path(str(record.get("worktree", ""))).resolve()
+    if recorded_worktree != sidecar.resolve():
+        raise IsolationError(
+            f"task {task_id} worktree differs from its recorded activation; re-isolate instead")
+    if require_attached(sidecar) != branch:
+        raise IsolationError(f"task worktree is not on its task branch: {sidecar}")
+    task_path = _real_file(sidecar, task_file, "task live copy")
+    copy_text, _ = _read_task_text(task_path)
+    fields, error = task_frontmatter(copy_text)
+    if error or fields is None or fields.get("id") != task_id:
+        raise IsolationError(error or "unreadable task live copy")
+    if fields.get("status") != "in-progress":
+        raise IsolationError(f"task {task_id} live copy is not in-progress")
+    agent = fields.get("agent")
+    if not isinstance(agent, str) or not agent or agent == "null" or "\n" in agent:
+        raise IsolationError(f"task {task_id} live copy lacks its agent")
+    recorded_agent = record.get("agent")
+    if recorded_agent and agent != recorded_agent:
+        raise IsolationError(
+            f"task {task_id} live copy activation fields differ from its "
+            "recorded activation; re-isolate instead")
+    live_worktree = fields.get("worktree")
+    if (fields.get("base") != recorded_base or fields.get("task_branch") != branch
+            or not isinstance(live_worktree, str)
+            or Path(live_worktree).resolve() != sidecar.resolve()):
+        raise IsolationError(
+            f"task {task_id} live copy activation fields differ from its "
+            "recorded activation; re-isolate instead")
+    primary_task = primary / task_file
+    if primary_task.is_symlink() or not primary_task.is_file():
+        raise IsolationError(f"primary task file is missing: {task_file}")
+    primary_fields, primary_error = task_frontmatter(primary_task.read_text(encoding="utf-8"))
+    if primary_error or primary_fields is None:
+        raise IsolationError(primary_error or f"unreadable primary task: {task_file}")
+    if primary_fields.get("status") != "pending":
+        raise IsolationError(
+            f"task {task_id} is {primary_fields.get('status')} in the primary; "
+            "there is nothing to reauthorize")
+    tip = run_git(primary, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").stdout.strip()
+    if tip != recorded_base:
+        raise IsolationError(f"task branch {branch} moved off its base")
+    bound = require_bound(primary)
+    if run_git(primary, "merge-base", "--is-ancestor", recorded_base,
+               f"refs/heads/{bound}").returncode != 0:
+        raise IsolationError("task base is not on the bound branch")
+    resolved_base = require_commit(primary, recorded_base)
+    contract = git_text(primary, "show", f"{resolved_base}:{task_file}")
+    task_log_delta(contract, copy_text)
+    ref = task_authorization_ref(task_id)
+    recorded = run_git(primary, "rev-parse", "--verify", "--quiet", ref).stdout.strip()
+    if recorded and recorded != recorded_base:
+        raise IsolationError("task authorization names another base")
+    if not recorded:
+        created = run_git(primary, "update-ref", ref, recorded_base, "0" * 40)
+        if created.returncode != 0:
+            raise IsolationError("could not record task authorization")
+    return {"agent": agent, "base": resolved_base, "status": "in-progress",
+            "task_branch": branch, "task_file": task_file, "worktree": str(sidecar),
+            "reauthorized": not recorded}
+
+
 def _write_native_member_dispatch_record(coordinator: Path, activation: Dict[str, object]) -> None:
     try:
         if __package__:
@@ -5832,11 +5953,17 @@ def parser() -> argparse.ArgumentParser:
         "activate-task", help="record one helper-owned task dispatch"
     )
     activate_task_parser.add_argument("--repo", type=Path, required=True)
-    activate_task_parser.add_argument("--base", required=True)
+    activate_task_parser.add_argument("--base")
     activate_task_parser.add_argument("--task-id", required=True)
-    activate_task_parser.add_argument("--agent", required=True)
-    activate_task_parser.add_argument("--task-file", required=True)
+    activate_task_parser.add_argument("--agent")
+    activate_task_parser.add_argument("--task-file")
     activate_task_parser.add_argument("--task-branch")
+    activate_task_parser.add_argument(
+        "--reauthorize", action="store_true",
+        help="re-record the authorization a failed finish cleared, for the same "
+             "live copy at the same base, without re-isolating (#572); "
+             "bindings come from the dispatch ledger, which the live copy must match"
+    )
 
     isolate_member_parser = subparsers.add_parser(
         "isolate-member-task", help="create a member task sidecar at the member bound tip"
@@ -5976,6 +6103,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     argument_parser = parser()
     arguments = argument_parser.parse_args(argv)
     try:
+        if arguments.command == "activate-task" and (
+            (arguments.reauthorize and (
+                arguments.agent or arguments.task_file or arguments.base or arguments.task_branch))
+            or (not arguments.reauthorize
+                and not (arguments.agent and arguments.task_file and arguments.base))
+        ):
+            argument_parser.error(
+                "activate-task requires --agent, --task-file, and --base, "
+                "or --reauthorize alone (which uses the recorded activation)"
+            )
         if arguments.command == "activate-member-task" and (
             (arguments.reauthorize and (arguments.agent or arguments.task_file or arguments.base))
             or (not arguments.reauthorize
@@ -5993,14 +6130,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 arguments.round_size,
             )
         elif arguments.command == "activate-task":
-            result = activate_task(
-                arguments.repo,
-                arguments.base,
-                arguments.task_id,
-                arguments.agent,
-                arguments.task_file,
-                arguments.task_branch,
-            )
+            if arguments.reauthorize:
+                result = reauthorize_task(arguments.repo, arguments.task_id)
+            else:
+                result = activate_task(
+                    arguments.repo,
+                    arguments.base,
+                    arguments.task_id,
+                    arguments.agent,
+                    arguments.task_file,
+                    arguments.task_branch,
+                )
         elif arguments.command == "isolate-member-task":
             result = isolate_member_task(arguments.repo, arguments.member, arguments.task_id)
         elif arguments.command == "activate-member-task":
