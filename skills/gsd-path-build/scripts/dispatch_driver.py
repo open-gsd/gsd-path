@@ -692,9 +692,7 @@ def coder_sidecar(primary: Path, state: Dict[str, object]) -> Iterator[Path]:
 
     with pipeline_state._state_lock(worktree):  # it locks the directory, so it leaves no file
         remove()
-        if os.path.lexists(sidecar):
-            raise DriverStop("the verify sidecar path is in use", task=task_id, path=str(sidecar))
-        try:
+        try:  # Git refuses a path that has files, and remove() touches only a registered worktree
             isolation.git_output(primary, "worktree", "add", "--detach", str(sidecar), base)
             fill_verify_sidecar(sidecar, worktree, task_id)
             yield sidecar

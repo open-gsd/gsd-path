@@ -3510,14 +3510,15 @@ class DispatchDriverTests(unittest.TestCase):
         self.assertEqual(self.verify(root)["reason"], "task T001 is not an in-progress task with a recorded base")
 
     def test_a_generated_brief_gives_a_verify_command_that_the_coder_can_run(self) -> None:
-        # Spaces in the project and skill paths, and a pinned runtime that has no driver.
+        # Spaces in the project and skill paths, and a project that the installer gave its guard
+        # and its pinned runtime, which has no driver. The guard checks the project it is in.
         home = self.root.with_name("home with space")
         skill = home / "installed skill"
         shutil.copytree(PROJECT_ROOT / "skills/gsd-path-build", skill)
-        runtime = home / "pinned runtime"
-        runtime.mkdir()
-        for helper in runtime_store.RUNTIME_FILES:
-            shutil.copyfile(PROJECT_ROOT / "scripts" / helper, runtime / helper)
+        patcher = mock.patch.dict(os.environ, {
+            "HOME": str(home), "USERPROFILE": str(home), "CLAUDE_CONFIG_DIR": str(home / "claude config")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         coder = home / "coder.py"
         coder.write_text(textwrap.dedent(
             """
@@ -3544,11 +3545,17 @@ class DispatchDriverTests(unittest.TestCase):
                 root = self.root = home / f"{modes} project"
                 root.mkdir()
                 self.fixture(root, deps_t002=deps)
-                (root / ".gsd-path").mkdir()
-                (root / ".gsd-path/runtime.json").write_text("{}", encoding="utf-8")
-                (root / ".gsd-path/status_runtime.py").write_text(f"print({str(runtime)!r})\n", encoding="utf-8")
-                run_git(root, "add", "-f", ".gsd-path")
-                run_git(root, "commit", "-qm", "fixture: pinned runtime")
+                installed = subprocess.run(
+                    [sys.executable, "-B", str(PROJECT_ROOT / "scripts/install.py"), "--claude", "--hooks-init",
+                     "--project", str(root)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+                digest = json.loads((root / ".gsd-path/runtime.json").read_text(encoding="utf-8"))["digest"]
+                runtime = home / ".gsd-path/runtimes" / digest
+                self.assertTrue((runtime / "isolation.py").is_file())
+                self.assertFalse((runtime / "dispatch_driver.py").exists())
+                run_git(root, "add", "-A")
+                # The installed commit hook allows only landings during a build; this is fixture setup.
+                run_git(root, "commit", "--no-verify", "-qm", "fixture: hooks")
                 out = home / f"{modes} out"
                 out.mkdir()
                 ran = subprocess.run(
@@ -3569,13 +3576,15 @@ class DispatchDriverTests(unittest.TestCase):
                     self.assertTrue(Path(argv[1]).is_absolute() and Path(argv[4]).is_absolute(), argv)
                     self.assertEqual(Path(result["cwd"]) == root.resolve(), modes == "serial")
                     for directory in (root, Path(result["cwd"])):
-                        self.assertEqual(self.guard(directory, result["command"]), 0, result)
-                        self.assertEqual(
-                            self.guard(directory, "git update-ref -d refs/gsd-path/task-authorizations/T001"), 2)
+                        self.assertEqual(self.guard(root, directory, result["command"]), 0, result)
+                        for denied in ("git update-ref -d refs/gsd-path/task-authorizations/T001",
+                                       "git push --force origin main"):
+                            self.assertEqual(self.guard(root, directory, denied), 2, denied)
 
-    def guard(self, directory: Path, command: str) -> int:
+    def guard(self, project: Path, directory: Path, command: str) -> int:
+        """The decision of the guard that the installer put in the project."""
         return subprocess.run(
-            [sys.executable, "-B", str(PROJECT_ROOT / "scripts/guard_hook.py")], capture_output=True,
+            [sys.executable, str(project / ".gsd-path/guard_hook.py")], capture_output=True, cwd=project,
             encoding="utf-8", input=json.dumps(
                 {"tool_name": "Bash", "tool_input": {"command": command, "cwd": str(directory)}})).returncode
 
