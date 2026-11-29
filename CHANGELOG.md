@@ -23,6 +23,7 @@ test-only changes are not listed; the Git history has them.
 - Tell the planner, before it names `files`, to search for the kinds of files that pin or consume a changed behaviour: tests of the old value, mocks and factories, non-code readers, closed vocabularies and build manifests, and shared test seeding helpers.
 
 ### Fixed
+- Install OpenCode skills that the host loads with `@gsd-path` and `@path`. The installer no longer writes `opencode/slash`, which OpenCode does not use to register commands.
 - Check a backticked `path:line`, `path:line-line`, or `path:line:column` citation in a task brief against the path, so a missing file is not skipped when the citation includes a location.
 - Warn, in the brief-lint JSON and without changing the exit code, when a task Verify has more than one command and does not stop at the first failure (`set -e` or steps joined with `&&`). The Verify still runs as written.
 - Let routing continue after a milestone is abandoned when a closed build recovery on the same branch belongs to that milestone.
