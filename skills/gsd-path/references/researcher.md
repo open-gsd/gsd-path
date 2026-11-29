@@ -18,8 +18,16 @@ Give every finding:
 
 - one specific, falsifiable claim;
 - a URL, official document, or repository reference actually opened;
-- `high`, `medium`, or `low` confidence based on source quality; and
+- `high`, `medium`, or `low` confidence based on source quality, as exactly
+  one of those words, with any caveat in Why it matters here; and
 - one direct explanation of why it matters to this intent.
+
+`Questions assigned`, and each answer line, use the question text without the
+`[RESEARCH] ` prefix. A literal `<...>` that belongs in a finding, such as an
+HTML tag or a `` `<type>:<value>` `` token, must be inside backticks. An
+unquoted `<...>` is a template placeholder. The research gate reports every
+format error in the evidence files in one pass; fix all of them before
+returning.
 
 Search broadly, then investigate the most load-bearing threads.
 Prefer primary sources and treat secondary articles as leads. Never cite

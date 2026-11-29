@@ -507,8 +507,8 @@ def _required_hook_runtime(
 
 OPENCODE_NOTE = (
     "note: OpenCode stable discovers the skills but has no documented hard "
-    'explicit-only switch; OpenCode v2 honors opencode/autoinvoke="false" '
-    "and /gsd-path."
+    'explicit-only switch; OpenCode v2 honors opencode/autoinvoke="false". '
+    "Invoke @gsd-path or @path; slash commands are not registered."
 )
 ANTIGRAVITY_NOTE = (
     "note: Antigravity discovers /gsd-path but has no documented hard "
@@ -564,6 +564,40 @@ def _shared_invocations(text: str) -> str:
         r" \((?:other hosts|Antigravity/Zed/Muse)\))?",
         replace,
         text,
+    )
+
+
+def _opencode_invocations(text: str) -> str:
+    def collapse(match: re.Match) -> str:
+        quote = match.group("quote") or ""
+        skill = match.group("skill")[1:]
+        arguments = match.group("arguments") or ""
+        paired_quote = match.group("paired_quote") or ""
+        paired_skill = match.group("paired_skill")
+        paired_arguments = match.group("paired_arguments") or ""
+        if (
+            paired_skill != skill
+            or paired_arguments != arguments
+            or paired_quote != quote
+        ):
+            raise InstallerError("OpenCode invocation pair is inconsistent")
+        return f"{quote}@{skill}{arguments}{quote}"
+
+    collapsed = re.sub(
+        r"(?P<quote>`?)(?P<skill>\$(?:gsd-path(?:-[a-z0-9]+)*|path))"
+        r"(?P<arguments> (?:status|config))?(?P=quote)"
+        r" \(Codex\) (?:and|or) (?P<paired_quote>`?)/"
+        r"(?P<paired_skill>gsd-path(?:-[a-z0-9]+)*|path)"
+        r"(?P<paired_arguments> (?:status|config))?(?P=paired_quote)"
+        r" \((?:other hosts|Antigravity/Zed/Muse)\)",
+        collapse,
+        text,
+    )
+    rewritten = collapsed.replace("$gsd-path", "@gsd-path").replace("$path", "@path")
+    return re.sub(
+        r" \(or `?/(?:gsd-path(?:-[a-z0-9]+)*|path)(?: status| config)?`?\)",
+        "",
+        rewritten,
     )
 
 
@@ -806,7 +840,6 @@ def _augment_frontmatter(text: str, target: str) -> str:
                 [
                     "metadata:",
                     '  opencode/autoinvoke: "false"',
-                    '  opencode/slash: "true"',
                 ]
             )
         else:
@@ -817,7 +850,6 @@ def _augment_frontmatter(text: str, target: str) -> str:
                 section_end += 1
             values = {
                 "opencode/autoinvoke:": '  opencode/autoinvoke: "false"',
-                "opencode/slash:": '  opencode/slash: "true"',
             }
             for key, replacement in values.items():
                 for index in range(metadata + 1, section_end):
@@ -862,8 +894,8 @@ def stage_target(source_root: Path, target: str, staged_root: Path) -> None:
                 metadata = staged_root / name / "agents"
                 if metadata.is_dir():
                     shutil.rmtree(metadata)
-        invocation = "gsd-path" if target == "opencode" else "/gsd-path"
-        path_invocation = "path" if target == "opencode" else "/path"
+        invocation = "/gsd-path"
+        path_invocation = "/path"
         for name in SKILL_NAMES:
             entrypoint = staged_root / name / "SKILL.md"
             entrypoint.write_bytes(
@@ -871,11 +903,14 @@ def stage_target(source_root: Path, target: str, staged_root: Path) -> None:
             )
         for markdown in sorted(staged_root.rglob("*.md")):
             content = markdown.read_text(encoding="utf-8")
-            transformed = (
-                _shared_invocations(content)
-                if target == SHARED_AGENT_PROFILE
-                else content.replace("$gsd-path", invocation).replace("$path", path_invocation)
-            )
+            if target == SHARED_AGENT_PROFILE:
+                transformed = _shared_invocations(content)
+            elif target == "opencode":
+                transformed = _opencode_invocations(content)
+            else:
+                transformed = content.replace("$gsd-path", invocation).replace(
+                    "$path", path_invocation
+                )
             markdown.write_bytes(transformed.encode("utf-8"))
 
 

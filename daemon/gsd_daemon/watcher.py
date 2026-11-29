@@ -5,7 +5,7 @@ import threading
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from . import discovery, flavors, probe, sessions
+from . import discovery, flavors, gitinfo, probe, sessions
 from .config import Config, resolve_config_path
 from .model import PATH_FLAVOR, ProjectStatus
 
@@ -24,7 +24,7 @@ class Watcher:
     def __init__(self, config: Config, probe_hook: Optional[Callable[[str], None]] = None):
         self.config = config
         self.projects: Dict[str, ProjectStatus] = {}
-        self._mtimes: Dict[str, Tuple[Optional[float], ...]] = {}
+        self._mtimes: Dict[str, Tuple[object, ...]] = {}
         self._probe_hook = probe_hook
         self.sessions = sessions.SessionIndex(sessions.expand_session_dirs(config.session_dirs), config.prices,
                                               cache_path=resolve_config_path().parent / "sessions-index.json")
@@ -72,17 +72,19 @@ class Watcher:
         return events
 
     @staticmethod
-    def _cache_key(root: str, flavor: str, status: Optional[ProjectStatus]) -> Tuple[Optional[float], ...]:
+    def _cache_key(root: str, flavor: str, status: Optional[ProjectStatus]) -> Tuple[object, ...]:
         if flavor != PATH_FLAVOR:
             return (probe.tree_mtime(flavors.state_dir(root, flavor), flavors.SKIP[flavor]),)
         # The project install decides the workflow status and changes without
         # touching .project, and ship writes the member-close journal in the Git
-        # common dir, so both are part of the cache key.
+        # common dir, so both are part of the cache key. Commit, dirty state,
+        # and remote refs change the card without writing either (#561).
         journal = status.member_close_journal if status is not None else None
         return (probe.tree_mtime(Path(root) / ".project"),
                 probe.tree_mtime(Path(root) / ".gsd-path" / "status_runtime.py"),
                 probe.tree_mtime(Path(root) / ".gsd-path" / "runtime.json"),
-                probe.tree_mtime(Path(journal)) if journal else None)
+                probe.tree_mtime(Path(journal)) if journal else None,
+                *gitinfo.revision_key(root))
 
     def _attach_spend(self, current: Dict[str, ProjectStatus]) -> None:
         """Usage from host session logs changes without touching .project, so

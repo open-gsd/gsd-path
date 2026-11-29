@@ -425,14 +425,13 @@ entries, or at `define/active` the `active` entry, routes to the bundled
 
 ## Lookahead planning (program flow)
 
-Before creating, reading, routing, or writing `.project/next/`, rerun the
-bundled project classifier and require `verdict: owned`. For a new track,
-require `next/` to be absent under non-following metadata, create it as a real
-directory, then classify again before writing STATE.md. For a resumed track,
-require `next/` to be a real directory and `next/STATE.md` to be a regular
-non-symlink file. A symlink, special file, vanished path, metadata error, or
-non-`owned` verdict blocks as orphan recovery. Repeat this check immediately
-before every lookahead phase dispatch and before promotion.
+Before reading, routing, or writing an existing `.project/next/`, rerun the
+bundled project classifier and require `verdict: owned`. A new track is opened
+only by `open-lookahead` below. For a resumed track, require `next/` to be a
+real directory and `next/STATE.md` to be a regular non-symlink file. A symlink,
+special file, vanished path, metadata error, or non-`owned` verdict blocks as
+orphan recovery. Repeat this check immediately before every lookahead phase
+dispatch and before promotion.
 
 While STATE is `build/active`, run the bundled deterministic selector before
 offering lookahead planning:
@@ -445,14 +444,27 @@ python3 <absolute-bundled-promote-lookahead.py> select-next \
 
 Offer once per milestone only when it returns `status: selected`; its first
 roadmap-ordered `pending` entry has dependencies that are all `shipped` or the
-active milestone. On acceptance, create `.project/next/STATE.md` from the local [state
-template](templates/state.md) with `pipeline: gsd-path/v2`, `phase:
-inspect`, `status: active`, the selector's exact returned `milestone` slug as
-`milestone`, `branch: null`, and `archive: null`. Copy the active project's
-`integration_default` into both integration mode fields and set
-`integration_source: default`. Set `default_branch` to the active project's
-value; when the active STATE.md has no `default_branch` line, delete that line
-from the new file. Then follow the bundled
+active milestone. On acceptance, open the track with the bundled helper. Do not
+create `.project/next` or write its STATE.md directly:
+
+```text
+python3 <absolute-bundled-pipeline_state.py> open-lookahead \
+  --repo <absolute-primary-root> \
+  --milestone <selector milestone slug> \
+  --template <absolute-skill-dir>/templates/state.md
+```
+
+`<absolute-skill-dir>` is the directory of this skill, also when the helper
+runs from a selected runtime: a runtime has no templates. The helper reruns
+classification and requires `next/` to be absent, or to be the real, empty
+directory that an interrupted open leaves. It refuses a symlink, a file, or a
+directory with any content. It creates an absent `next/` as a real directory,
+classifies again, and writes `.project/next/STATE.md` from the local
+[state template](templates/state.md): `phase: inspect`, `status:
+active`, the accepted slug, `branch: null`, `archive: null`, the active
+project's `integration_default` in both integration mode fields, and
+`integration_source: default`. It copies `default_branch` from the active
+STATE.md and omits that line when the active file has none. Then follow the bundled
 phase contracts in their Lookahead mode — inspect, define (milestone +
 brownfield), research (only when the entry lists open questions), decide, and
 plan — rooted at `.project/next/`.
