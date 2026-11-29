@@ -85,11 +85,9 @@ _RUNTIME_ACTIVATION_ORDER = (
     "build_recovery",
     "isolation",
     "pipeline_state",
-    # discussion_validate and archive_milestone import each other. The first
-    # archive_milestone supplies names only an older pair has; the last
-    # discussion_validate binds the reloaded ArchiveError that STOP_ERRORS catches.
+    # discussion_validate and archive_milestone import each other: the second
+    # reload binds the reloaded ArchiveError that STOP_ERRORS catches.
     # state_checkpoint and check_handoffs import archive_milestone names, so they follow it.
-    "archive_milestone",
     "discussion_validate",
     "archive_milestone",
     "discussion_validate",

@@ -93,23 +93,6 @@ class DispatchPinnedRuntimeInProcessTests(PinnedRuntimeCase):
             with self.assertRaises(dispatch_driver.STOP_ERRORS):
                 raise dispatch_driver.discussion_validate.ArchiveError("review cycles are not valid")
 
-    def test_a_name_only_the_older_archive_has_still_reloads(self) -> None:
-        # v1.7.1 discussion_validate imports a name that a later archive_milestone dropped.
-        name = "WAVE_CYCLE_CLAIM_PATTERN"
-        imported = "    from .archive_milestone import (\n"
-        with tempfile.TemporaryDirectory() as temp:
-            repo = Path(temp).resolve()
-            (repo / ".gsd-path").mkdir()
-            (repo / ".gsd-path/runtime.json").write_text('{"digest":"test"}', encoding="utf-8")
-            older = self.activate(repo, "older", runtime_store.RUNTIME_FILES, {
-                "archive_milestone.py": (f"{name} = re.compile(", f"OLDER_ONLY = {{}}\n{name} = re.compile("),
-                "discussion_validate.py": (imported, imported + "        OLDER_ONLY,\n")})
-            archive, discussion = dispatch_driver.archive_milestone, dispatch_driver.discussion_validate
-            self.assertEqual([Path(module.__file__).parent for module in (archive, discussion)], [older] * 2)
-            self.assertIs(discussion.OLDER_ONLY, archive.OLDER_ONLY)
-            self.assertIs(discussion.ArchiveError, archive.ArchiveError)
-            self.assertIn(archive.ArchiveError, dispatch_driver.STOP_ERRORS)
-
 
 class PinnedPlanApprovalTests(PinnedRuntimeCase):
     def test_plan_approval_uses_the_panel_rule_of_the_pinned_runtime(self) -> None:
