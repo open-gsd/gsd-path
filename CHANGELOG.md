@@ -39,6 +39,7 @@ test-only changes are not listed; the Git history has them.
 - Let the pre-commit guard accept commits from a linked worktree after a milestone ships and integrates, instead of refusing every commit with "managed worktree root must be outside this repository's worktrees".
 - Re-arm a host-dispatched coordinator parallel task after a Verify failed in `finish` for a cause outside the product, with `activate-task --reauthorize --reason`. The operator must state the environmental cause and is responsible for the decision; the reason is saved before the authorization is created. The command needs this attempt's saved failed Verify and matching marker, so an earlier failure, a failure from before this update, and a task that `round` dispatched need the full retry. `deactivate-task` now saves its rejection under the driver lock, and the attempt cannot be reauthorized after it. Plain `activate-task` refuses a parallel task whose newest attempt at the same base is blocked, rejected, or has a saved failed Verify, and a full retry keeps the earlier attempt's evidence. A product failure still needs the full retry.
 - Read every origin ref a status check needs with one batched `git ls-remote` instead of six serial round trips, keeping `status` inside the app's probe budget on wide-area origins.
+- Start the dispatch driver in a project that pins an older runtime, such as 1.7.1. The reload stopped with an import error because an older runtime uses a name that the installed archive helper dropped.
 
 ## [1.7.1] - 2026-10-31
 

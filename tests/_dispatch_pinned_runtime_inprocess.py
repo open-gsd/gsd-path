@@ -87,6 +87,34 @@ class DispatchPinnedRuntimeInProcessTests(unittest.TestCase):
             with self.assertRaises(dispatch_driver.STOP_ERRORS):
                 raise dispatch_driver.discussion_validate.ArchiveError("review cycles are not valid")
 
+    def test_a_runtime_with_a_name_only_its_own_archive_has_reloads(self) -> None:
+        # The v1.7.1 discussion_validate imports a name that the installed archive_milestone dropped.
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp).resolve()
+            (repo / ".gsd-path").mkdir()
+            (repo / ".gsd-path/runtime.json").write_text('{"digest":"test"}', encoding="utf-8")
+            older = repo / "older"
+            older.mkdir()
+            for helper in runtime_store.RUNTIME_FILES:
+                shutil.copyfile(PROJECT_ROOT / "scripts" / helper, older / helper)
+            for helper, anchor, changed in (
+                    ("archive_milestone.py", "WAVE_FILE_PATTERN = re.compile(",
+                     "OLDER_ONLY = {}\nWAVE_FILE_PATTERN = re.compile("),
+                    ("discussion_validate.py", "    from .archive_milestone import (\n",
+                     "    from .archive_milestone import (\n        OLDER_ONLY,\n")):
+                source = (older / helper).read_text(encoding="utf-8")
+                self.assertEqual(source.count(anchor), 1)
+                (older / helper).write_bytes(source.replace(anchor, changed).encode("utf-8"))
+            completed = subprocess.CompletedProcess([], 0, stdout=str(older))
+            with mock.patch.object(dispatch_driver.subprocess, "run", return_value=completed):
+                dispatch_driver._activate_pinned_runtime(repo)
+
+            archive, discussion = dispatch_driver.archive_milestone, dispatch_driver.discussion_validate
+            self.assertEqual([Path(module.__file__).parent for module in (archive, discussion)], [older] * 2)
+            self.assertIs(discussion.OLDER_ONLY, archive.OLDER_ONLY)
+            self.assertIs(discussion.ArchiveError, archive.ArchiveError)
+            self.assertIn(archive.ArchiveError, dispatch_driver.STOP_ERRORS)
+
 
 if __name__ == "__main__":
     unittest.main()
