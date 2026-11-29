@@ -3716,6 +3716,267 @@ class GuardHookTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assert_denied(inside(command))
 
+    def test_closed_milestone_read_only_commands_from_issue_560(self):
+        repo = self.make_closed_milestone_repo()
+        (repo / "README.md").write_text("program roadmap\n", encoding="utf-8")
+        subprocess.run(["git", "remote", "add", "origin", str(repo)], cwd=repo, check=True)
+        outside = repo.parent / "outside"
+        outside.mkdir()
+        # Forward slashes: a backslash in a helper command is unproven, and
+        # shlex.quote of a Windows path leaves the redirect target split.
+        def quoted(path):
+            return shlex.quote(Path(path).as_posix())
+
+        helper = quoted(Path(guard_hook.__file__).with_name("status_runtime.py"))
+        quoted_repo = quoted(repo)
+        quoted_outside = quoted(outside)
+        outside_out = quoted(outside / "out")
+        outside_status = quoted(outside / "status.json")
+
+        allowed = (
+            'grep -n "program" README.md',
+            'grep -n -E "program|roadmap" README.md',
+            "grep -c 'zoo|ontology' README.md",
+            'git log -1 --format="%H %s" HEAD',
+            'git log -1 --format="%H | %s" HEAD',
+            'date "+%H:%M:%S"',
+            "date",
+            "ps",
+            "ps -axo pid,command | grep python",
+            "git fetch origin",
+            "git fetch origin --quiet",
+            "git fetch --quiet origin",
+            "git status --short",
+            f"cd {quoted_outside} && grep -n -E 'a|b' /etc/hosts",
+            f'cd {quoted_outside} && FOO="$(whoami)" env',
+            "ls README.md 2>&1",
+            "ls README.md 2>/dev/null",
+            f"ls README.md > {outside_out}",
+            f"python3 -B {helper} --repo {quoted_repo}",
+            f"python3 -B {helper} --repo {quoted_repo} > {outside_status}",
+            f"python3 -B {helper} --repo {quoted_repo} 2>&1",
+        )
+        denied = (
+            "gh issue list --repo open-gsd/gsd-path --limit 1",
+            "date -s now",
+            "date --set now",
+            "ls README.md > notes.txt",
+            "ls README.md >& notes.txt",
+            "echo hello > notes.txt",
+            "git fetch origin main",
+            "git fetch --prune origin",
+            "git commit -m 'a|b'",
+            "ps | tee notes.txt",
+            f"python3 -B {helper} --repo {quoted_repo} > notes.txt",
+            f'cd {quoted_outside} && FOO="$(rm {quoted_repo}/README.md)" env',
+            f'cd {quoted_outside} && FOO="$(git -C {quoted_repo} commit -m x)" env',
+            "python3 -c 'print(1)'",
+        )
+        for command in allowed:
+            with self.subTest(command=command, decision="allow"):
+                self.assert_allowed(self.bash_in(repo, command))
+        for command in denied:
+            with self.subTest(command=command, decision="deny"):
+                self.assert_denied(self.bash_in(repo, command))
+
+    def test_closed_milestone_denies_commands_outside_the_issue_560_shapes(self):
+        # Only the guard's decision runs here; no payload is executed.
+        repo = self.make_closed_milestone_repo()
+        (repo / "README.md").write_text("program roadmap\n", encoding="utf-8")
+        subprocess.run(["git", "remote", "add", "origin", str(repo)], cwd=repo, check=True)
+        outside = repo.parent / "outside"
+        outside.mkdir()
+
+        def quoted(path):
+            return shlex.quote(Path(path).as_posix())
+
+        script = quoted(Path(guard_hook.__file__).with_name("status_runtime.py"))
+        helper = f"python3 -B {script} --repo {quoted(repo)}"
+        out = quoted(outside)
+        groups = {
+            "a second parse still expands double quotes": (
+                "bash -c 'ls \"$(rm -rf .project)\"'",
+                "bash -c 'grep \"$(npm install)\" README.md'",
+                "bash -c 'grep \"`npm install`\" README.md'",
+                "sh -c 'date \"$(git commit -am x)\"'",
+                "env bash -c 'cat \"`git commit -am x`\"'",
+                "eval 'grep \"$(npm install)\" README.md'",
+                "eval 'grep \"a|b\" README.md'",
+                "watch 'grep x|npm install'",
+                'grep "${ npm install; }" README.md',
+                'grep "${| npm install; }" README.md',
+                'grep "a|${x}" README.md',
+            ),
+            "a quoted or escaped > is an argument": (
+                f"{helper} \\> ; git commit -am x",
+                f"{helper} \\> ; npm install",
+                f"{helper} \\>> && npm install",
+                f'{helper} ">""" ; npm install',
+                f"{helper} '>'\"\" && npm install",
+                f"{helper} '>' ; npm install",
+                f"{helper} > {out}/x ; npm install",
+                f"{helper} > {out}/x & npm install",
+                f"{helper} > ';'",
+                f"{helper} \\> {out}/x",
+                f"{helper} '>' {out}/x",
+                f"date '>' {out}/x",
+                f"date \\> {out}/x",
+                f"{helper} > >(npm install)",
+            ),
+            "literal text is not a substitution": (
+                f"echo \"$(git commit -am x)\" ; cd {out} ; echo '${{COMMAND_SUBSTITUTION_0}}'",
+                f"echo \"$(npm install)\" ; cd {out} && echo '${{COMMAND_SUBSTITUTION_0}}'",
+                f"cd {out} && echo '${{COMMAND_SUBSTITUTION_0}}' ; echo \"$(npm install)\"",
+            ),
+            "the cd may not have taken effect": (
+                'cd /nonexistent ; X="$(npm install)" env',
+                'cd /nonexistent && X="$(npm install)" env',
+                f'cd {out} ; X="$(npm install)" env',
+                f'cd {out} || X="$(npm install)" env',
+                f'cd {out} | X="$(npm install)" env',
+                f'cd {out} & X="$(npm install)" env',
+                f'(cd {out}) ; X="$(npm install)" env',
+                f'(cd {out} && true) && X="$(npm install)" env',
+                f'if cd {out}; then :; fi; X="$(npm install)" env',
+                f'cd {out} && true || X="$(npm install)" env',
+                f'cd {out} && cd - && X="$(npm install)" env',
+                f'cd {out} && X="$(cd ~- && npm install)" env',
+                f'cd {out} && X="$(npm --prefix ../repo install)" env',
+                f'cd {out} && X="$(make -C {quoted(repo)})" env',
+                'cd ../outside && X="$(npm install)" env',
+                f'cd {quoted(repo)}/../outside && X="$(npm install)" env',
+            ),
+            "a quoted operator is an argument": (
+                f"cd {out} '&&' X=\"$(whoami)\" env",
+                f"cd {out} \"&&\" X=\"$(whoami)\" env",
+                "git log ';' grep --output=notes.txt 'a|b'",
+                "git log '|' ps --output=notes.txt",
+                "date '|' ps",
+            ),
+            "grouping or a control word is unproven": (
+                "! date",
+                "{ date; }",
+                "(date)",
+                "if date; then ps; fi",
+                "while date; do ps; done",
+                "function ps { date; }; ps",
+            ),
+            "Git metadata is not outside the repository": (
+                f"{helper} > .git/HEAD",
+                f"{helper} > {quoted(repo)}/.git/HEAD",
+                "date > .git/HEAD",
+                "grep 'a|b' README.md > .git/HEAD",
+                f'cd {quoted(repo)}/.git && X="$(whoami)" env',
+            ),
+            "a substitution must only read": (
+                f'cd {out} && X="$(npm install)" env',
+                f'cd {out} && X="$(git commit -am x)" env',
+                f'cd {out} && X="$(eval npm install)" env',
+                f'cd {out} && X="$(tee notes.txt)" env',
+                f'cd {out} && X="`npm install`" env',
+                f'cd {out} && PATH=. X="$(whoami)" env',
+                f'cd {out} && X="$(cat x)" Y="$(whoami)" env',
+                f'cd {out} && X="${{COMMAND_SUBSTITUTION_0}}" PATH=. Y="$(whoami)"',
+                f'cd {out} && PATH="$(whoami)" env',
+                f'cd {out} && path="$(whoami)" env',
+                f'cd {out} && LD_PRELOAD="$(date +x.so)" env',
+                f'cd {out} && DYLD_INSERT_LIBRARIES="$(date +x)" env',
+                f'cd {out} && X="$(whoami)" npm install',
+                f'cd {out} && X="$(whoami)" cd {quoted(repo)}',
+                f'cd {out} && X="$(whoami)" env npm install',
+                f'cd {out} && X="$(whoami)" ./env',
+                'cd /nonexistent && X="$(whoami)" env',
+                f'cd {out} ; X="$(whoami)" env',
+                f'(cd {out}) ; X="$(whoami)" env',
+                f'cd {quoted(repo)} && X="$(whoami)" env',
+                f'cd {out}/../outside && X="$(whoami)" env',
+                f"{helper} > {out}/../outside/x",
+            ),
+            "an option value can be a program": (
+                "git ls-remote --upload-pack='touch notes.txt;x' .",
+                "git ls-remote --upload-pack='touch notes.txt|x' .",
+                "git ls-remote 'ext::sh -c \"touch notes.txt;x\"'",
+                "rg --hostname-bin='touch|x' x",
+                "rg --hostname-bin=touch x 2>&1",
+                "git log --output='a|b'",
+                "git log --outpu='a|b'",
+                "git log --ext-diff 'a|b'",
+            ),
+            "date sets the clock": (
+                "date 010100002026",
+                "date -u 010100002026",
+                "date +%H 010100002026",
+                "date -us now",
+                "date --se now",
+                "date -f %Y 2020",
+                "date >/dev/null -s now",
+                "date 2>&1 -s now",
+            ),
+            "the name runs other code": tuple(
+                form.format(name=name)
+                for name in ("date", "ps")
+                for form in (
+                    "./{name}",
+                    "/tmp/x/{name}",
+                    "PATH=. {name}",
+                    "PATH=.; {name}",
+                    "export PATH=.; {name}",
+                    "function {name} {{ npm install; }}; {name}",
+                    "{name}() {{ npm install; }}; {name}",
+                    "alias {name}='npm install'; {name}",
+                    "hash -p ./x {name}; {name}",
+                    "env PATH=. {name}",
+                    "bash -c {name}",
+                )
+            ) + (
+                "./grep 'a|b' README.md",
+                "PATH=. grep 'a|b' README.md",
+                "./git fetch -q",
+                "function git { npm install; }; git fetch --quiet",
+                "date | sh",
+            ),
+        }
+        for group, commands in groups.items():
+            for command in commands:
+                with self.subTest(group=group, command=command):
+                    self.assert_denied(self.bash_in(repo, command))
+
+    @posix_only
+    def test_closed_milestone_substitution_cd_rejects_symlinked_parents(self):
+        repo = self.make_closed_milestone_repo()
+        sub = repo.parent / "outside" / "sub"
+        sub.mkdir(parents=True)
+        (repo / "link").symlink_to(sub)
+        (repo.parent / "outside" / "back").symlink_to(repo)
+        # By link target, other/link/../back is elsewhere/back; by name it is
+        # other/back, which is the repository.
+        other = repo.parent / "other"
+        (repo.parent / "elsewhere" / "sub").mkdir(parents=True)
+        (repo.parent / "elsewhere" / "back").mkdir()
+        other.mkdir()
+        (other / "link").symlink_to(repo.parent / "elsewhere" / "sub")
+        (other / "back").symlink_to(repo)
+        # The shell resolves link/.. by name, which is the repository.
+        for directory in (
+            f"{repo}/link/..", f"{repo.parent}/outside/back", f"{other}/link/../back",
+        ):
+            with self.subTest(directory=directory):
+                self.assert_denied(
+                    self.bash_in(repo, f'cd {directory} && X="$(whoami)" env')
+                )
+
+    def test_only_a_directly_parsed_word_keeps_its_source(self):
+        self.assertEqual(guard_hook.shell_tokens("grep 'a|b'")[1].source, "'a|b'")
+        self.assertIsNone(guard_hook.shell_tokens("grep 'a|b'", direct=False)[1].source)
+
+    def test_substitution_after_cd_into_a_closed_milestone_keeps_its_decision(self):
+        # The extra directory check can only remove a denial, never add one.
+        closed = self.make_closed_milestone_repo()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        command = f'cd {shlex.quote(closed.as_posix())} && echo "$(npm install)"'
+        self.assert_allowed(self.bash_in(Path(directory.name), command))
+
     def test_git_global_execution_options_deny_everywhere(self):
         # The pre-#468 hole: global options before the subcommand were
         # stripped before the read-only checks, so --upload-pack/--exec
