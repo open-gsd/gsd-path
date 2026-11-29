@@ -218,15 +218,33 @@ dispatch contract and perform steps 1–5 by hand.
    that the live copy's Log stayed append-only and the member base is
    unchanged; it re-arms the authorization the failed finish cleared, and the
    next `finish` runs the full Verify set once and lands (#461). A
-   coordinator parallel task has the same environmental path. A failed
-   finish clears its authorization and leaves the isolate. When the failure
-   was outside the product and the coder fixed the environment inside that
-   isolate, rerun `python3 <absolute isolation.py> activate-task --repo
-   <absolute primary> --task-id <id> --reauthorize`. It reads the agent,
-   base, task file, branch, and worktree from the dispatch ledger, requires
-   the contract at that base with an append-only Log and the task branch
-   still at that base, and re-arms the authorization with a create-only
-   update. A failed finish never calls it. A serial task has no
+   coordinator parallel task that the host dispatched has its own
+   environmental path. When its Verify or a regression Verify fails, `finish`
+   saves `verify.json`, clears the authorization, and keeps the isolate. It
+   then saves `outcome: blocked` and a `failed_finish` marker in the attempt's
+   `state.json`; the marker names the attempt, its base, and the hash of
+   `verify.json`. Choose reauthorize or rejection before step 5's
+   `deactivate-task`. When the cause was outside the product, fix the
+   environment without a product edit, then run, with `isolation.py` from the
+   installed build skill (a pinned runtime does not ship the driver that this
+   command needs), `python3 <absolute isolation.py> activate-task
+   --repo <absolute primary> --task-id <id> --reauthorize --reason
+   "<the environmental cause>"`. The reason is required; a blank or placeholder
+   reason is refused before any change. It is saved in the attempt's
+   `state.json` before the authorization is created. The reason does not prove
+   the cause, and no helper detects the cause: the operator is responsible for
+   this decision. The command takes the agent, base, task file, branch, and
+   worktree from the dispatch ledger, and requires the contract at that base
+   with an append-only Log and the task branch still at that base. The next
+   `finish` runs the full Verify set again and still refuses undeclared files.
+   After an interruption, run the same command again; if it says that the task
+   already has an authorization, run `finish`. A failed finish never calls it.
+   The full retry is required after a product failure, after
+   `deactivate-task`, for a failure from before this marker existed (also one
+   from an older pinned runtime), for a failure without a saved Verify
+   failure, and for a task that `round` dispatched. Plain `activate-task`
+   refuses a parallel task whose newest attempt at the same base is blocked,
+   deactivated, or has a saved failed Verify; the full retry uses a new base. A serial task has no
    authorization ref; rerun `finish` after the environment is fixed. A
    product-failure rejection of that parallel task follows the full retry
    above: copy its Log, checkpoint it, and retire the isolate. A
@@ -395,6 +413,11 @@ dispatch contract and perform steps 1–5 by hand.
      task to `blocked` or `failed`, revoke a parallel isolate's active dispatch
      with `python3 <absolute isolation.py> deactivate-task
      --repo <isolated worktree> --task-id <id> --task-branch <task_branch>`.
+     Choose reauthorize (step 2) or rejection first: this command saves
+     `deactivated_at` in the attempt under the driver lock, then clears the
+     authorization. After it, the attempt cannot be reauthorized, and only the
+     full retry is left. If it reports that the lock is held, or that the
+     rejection was not saved, the authorization did not change; run it again.
      A member task keeps `pending` instead; follow the member retry in step 2.
      Then update and checkpoint the bookkeeping and apply the recovery
      rule. Preserve the isolated worktree unless and until the explicit clean
