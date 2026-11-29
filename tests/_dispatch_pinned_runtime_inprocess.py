@@ -20,7 +20,23 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PINNED_MARKER = "gsd-path-pinned-runtime-marker-209"
 
 
-class DispatchPinnedRuntimeInProcessTests(unittest.TestCase):
+class PinnedRuntimeCase(unittest.TestCase):
+    def activate(self, repo: Path, name: str, files: tuple, changes: dict = {}) -> Path:
+        runtime = repo / name
+        runtime.mkdir()
+        for helper in files:
+            shutil.copyfile(PROJECT_ROOT / "scripts" / helper, runtime / helper)
+        for helper, (old, new) in changes.items():
+            source = (runtime / helper).read_text(encoding="utf-8")
+            self.assertEqual(source.count(old), 1)
+            (runtime / helper).write_bytes(source.replace(old, new).encode("utf-8"))
+        completed = subprocess.CompletedProcess([], 0, stdout=str(runtime))
+        with mock.patch.object(dispatch_driver.subprocess, "run", return_value=completed):
+            dispatch_driver._activate_pinned_runtime(repo)
+        return runtime
+
+
+class DispatchPinnedRuntimeInProcessTests(PinnedRuntimeCase):
     def test_activate_pinned_runtime_reloads_scripts_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             repo = Path(temp)
@@ -49,16 +65,6 @@ class DispatchPinnedRuntimeInProcessTests(unittest.TestCase):
                 runtime / "check_task_briefs.py",
             )
 
-    def activate(self, repo: Path, name: str, files: tuple) -> Path:
-        runtime = repo / name
-        runtime.mkdir()
-        for helper in files:
-            shutil.copyfile(PROJECT_ROOT / "scripts" / helper, runtime / helper)
-        completed = subprocess.CompletedProcess([], 0, stdout=str(runtime))
-        with mock.patch.object(dispatch_driver.subprocess, "run", return_value=completed):
-            dispatch_driver._activate_pinned_runtime(repo)
-        return runtime
-
     def bundle_copies(self, runtime: Path) -> list:
         """Loaded helper modules that the runtime has but that did not come from it."""
         return sorted(
@@ -86,6 +92,49 @@ class DispatchPinnedRuntimeInProcessTests(unittest.TestCase):
                 self.assertEqual(Path(module.__file__).parent, current)
             with self.assertRaises(dispatch_driver.STOP_ERRORS):
                 raise dispatch_driver.discussion_validate.ArchiveError("review cycles are not valid")
+
+    def test_a_name_only_the_older_archive_has_still_reloads(self) -> None:
+        # v1.7.1 discussion_validate imports a name that a later archive_milestone dropped.
+        name = "WAVE_CYCLE_CLAIM_PATTERN"
+        imported = "    from .archive_milestone import (\n"
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp).resolve()
+            (repo / ".gsd-path").mkdir()
+            (repo / ".gsd-path/runtime.json").write_text('{"digest":"test"}', encoding="utf-8")
+            older = self.activate(repo, "older", runtime_store.RUNTIME_FILES, {
+                "archive_milestone.py": (f"{name} = re.compile(", f"OLDER_ONLY = {{}}\n{name} = re.compile("),
+                "discussion_validate.py": (imported, imported + "        OLDER_ONLY,\n")})
+            archive, discussion = dispatch_driver.archive_milestone, dispatch_driver.discussion_validate
+            self.assertEqual([Path(module.__file__).parent for module in (archive, discussion)], [older] * 2)
+            self.assertIs(discussion.OLDER_ONLY, archive.OLDER_ONLY)
+            self.assertIs(discussion.ArchiveError, archive.ArchiveError)
+            self.assertIn(archive.ArchiveError, dispatch_driver.STOP_ERRORS)
+
+
+class PinnedPlanApprovalTests(PinnedRuntimeCase):
+    def test_plan_approval_uses_the_panel_rule_of_the_pinned_runtime(self) -> None:
+        from scripts import state_checkpoint
+        from tests.test_pipeline_state import PipelineStateTests
+
+        with tempfile.TemporaryDirectory() as temp:
+            repo, head = PipelineStateTests()._approval_repo(temp, "plan")
+            state = repo / ".project/STATE.md"
+            before = state.read_bytes()
+            rule = ") -> dict:\n    config = plan_review_panel_config(plan_text)\n"
+            holder = Path(temp).resolve() / "holder"
+            (holder / ".gsd-path").mkdir(parents=True)
+            (holder / ".gsd-path/runtime.json").write_text('{"digest":"test"}', encoding="utf-8")
+            runtime = self.activate(holder, "pinned", runtime_store.RUNTIME_FILES, {
+                "archive_milestone.py": (rule, rule.replace(
+                    "    config", '    raise ArchiveError("pinned version refuses this panel")\n    config'))})
+
+            self.assertEqual(Path(state_checkpoint.__file__).parent, runtime)
+            for approve in (lambda: state_checkpoint.checkpoint_approval(repo, "plan", head),
+                            lambda: state_checkpoint.defer_approval(repo, "plan", patch=True)):
+                with self.assertRaisesRegex(
+                        dispatch_driver.pipeline_state.PipelineStateError, "pinned version refuses this panel"):
+                    approve()
+            self.assertEqual(state.read_bytes(), before)
 
 
 if __name__ == "__main__":
