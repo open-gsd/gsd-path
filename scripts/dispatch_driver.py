@@ -14,6 +14,7 @@ brief on stdin; the owner therefore owns the child's permission posture.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import hashlib
 import importlib
@@ -21,13 +22,14 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO, Callable, Dict, List, Optional, Tuple
+from typing import BinaryIO, Callable, Dict, Iterator, List, Optional, Tuple
 
 try:
     from scripts import (_common, archive_milestone, build_state, discussion_validate, isolation,
@@ -491,7 +493,7 @@ def child_main(state_path: Path) -> int:
     return 0
 
 
-def brief_text(state: Dict[str, object], role_brief: Path, task_template: Path) -> str:
+def brief_text(state: Dict[str, object], role_brief: Path, task_template: Path, primary: Path) -> str:
     worktree = Path(str(state["worktree"]))
     project_root = Path(str(state.get("project_root") or worktree))
     task_id = state["task_id"]
@@ -508,6 +510,10 @@ def brief_text(state: Dict[str, object], role_brief: Path, task_template: Path) 
         f"AGENTS.md: {agents if agents.exists() else 'absent'}",
         f"WORKFLOW.md: {workflow if workflow.exists() else 'absent'}",
         f"Recorded base: {state['base']}",
+        # This driver, never a pinned runtime: a runtime does not ship the driver.
+        *([] if state["mode"] == "member" else ["Verify command: " + shlex.join(
+            [sys.executable, str(Path(__file__).resolve()), "verify",
+             "--repo", str(primary), "--task-id", str(task_id)])]),
         f"Dispatch mode: {state['mode']} ("
         + ("the primary worktree on the bound branch" if state["mode"] == "serial"
            else f"an isolated worktree of member {state['member']}; never touch the member team's "
@@ -665,9 +671,110 @@ def snapshot_tree(primary: Path) -> str:
         return completed.stdout.strip()
 
 
+def fill_verify_sidecar(sidecar: Path, worktree: Path, task_id: str) -> None:
+    """Give the sidecar the files and index that a task's Verify must see, for landing and `verify`."""
+    try:
+        isolation.reproduce_verify_sidecar(sidecar, snapshot_tree(worktree))
+    except isolation.IsolationError as error:
+        raise DriverStop(str(error), task=task_id) from error
+
+
+@contextlib.contextmanager
+def coder_sidecar(primary: Path, state: Dict[str, object]) -> Iterator[Path]:
+    """A temporary detached sidecar with the files and index that landing would verify.
+
+    Landing's own sidecar needs a branch, and a coder's `verify` must not create a ref.
+    A lock file beside the sidecar allows one `verify` of the task at a time, also when its
+    isolate was recreated. The file has content only while a `verify` claims the sidecar, so
+    content without a lock holder means a hard kill: the next `verify` removes what it left.
+    """
+    task_id, base = str(state["task_id"]), str(state["base"])
+    place = isolation.sidecar_root(primary, "verify", f"task-{task_id.lower()}-coder-verify")
+    sidecar = place.parent.resolve() / place.name
+
+    with _common.exclusive_lock(sidecar.with_name(f".{sidecar.name}.lock")) as claim:
+        def remove() -> None:
+            registered = isolation._registered_worktrees(primary)
+            if sidecar in registered and registered[sidecar] is None:  # a landing sidecar or isolate has a branch
+                isolation.run_git(primary, "worktree", "unlock", str(sidecar))  # a killed `worktree add` stays locked
+                isolation._remove_worktree(primary, sidecar, True)
+            elif sidecar.is_dir() and not sidecar.is_symlink():
+                with contextlib.suppress(OSError):  # only an empty directory, from a kill before registration
+                    sidecar.rmdir()
+            claim.truncate(1)
+
+        if claim.seek(0, os.SEEK_END) > 1:
+            remove()
+        if os.path.lexists(sidecar) or sidecar in isolation._registered_worktrees(primary):
+            raise DriverStop("verify did not make what is at its sidecar path", task=task_id, path=str(sidecar))
+        claim.write(b"\0claimed")
+        claim.flush()
+        try:
+            isolation.git_output(primary, "worktree", "add", "--detach", str(sidecar), base)
+            fill_verify_sidecar(sidecar, Path(str(state["worktree"])), task_id)
+            yield sidecar
+            if isolation.current_sha(sidecar) != base:  # landing refuses this too
+                raise DriverStop("verify sidecar HEAD changed", task=task_id)
+        finally:
+            remove()
+
+
 def run_verify(command: str, cwd: Path) -> Dict[str, object]:
     completed = _common.run_command(*_common.bash_argv(command), cwd=cwd)
     return {"exit_code": completed.returncode, "stdout": completed.stdout, "stderr": completed.stderr}
+
+
+def verify_task(primary: Path, task_id: str, *, with_regressions: bool = False) -> Dict[str, object]:
+    """Run a serial or parallel task's Verify for its coder. The result is never landing evidence.
+
+    It runs on the files and index that landing would verify. Its HEAD is
+    detached, with no branch name, and its path differs from landing's sidecar.
+    A member landing verifies the live sidecar, so a copy cannot match it, and
+    a run in it could change it: a member task is refused.
+    """
+    if task_frontmatter(primary, task_id)[1].get("repo"):
+        raise DriverStop(f"task {task_id} is a member task; verify does not run member tasks. "
+                         "Run the task's Verify text by hand", task=task_id)
+    state = state_from_task(primary, task_id)
+    worktree = Path(str(state["worktree"]))
+    try:
+        command = _common.task_verify_command((worktree / str(state["task_file"])).read_text(encoding="utf-8"))
+    except OSError as error:
+        raise DriverStop(f"task {task_id} Verify could not be read: {error}", task=task_id) from error
+    if not command:
+        raise DriverStop("task has no Verify command", task=task_id)
+    regressions = build_state.regression_verifies(primary, task_id, command) if with_regressions else []
+    with ended_by_signals(), coder_sidecar(primary, state) as cwd:
+        execution, reruns = landing_verify(command, regressions, cwd)
+    failed = bool(execution["exit_code"]) or any(item["exit_code"] for item in reruns)
+    result: Dict[str, object] = {
+        "status": "fail" if failed else "pass",
+        "evidence": False,
+        "note": "This output is not evidence. Landing reruns the Verify in an isolated worktree.",
+        "task": task_id,
+        "cwd": str(cwd),
+        "exit_code": execution["exit_code"],
+        "stdout": execution["stdout"],
+        "stderr": execution["stderr"],
+    }
+    if with_regressions:
+        result["regressions"] = reruns
+    return result
+
+
+@contextlib.contextmanager
+def ended_by_signals() -> Iterator[None]:
+    """Turn the signals that end a command, such as a host timeout, into an exit that runs cleanup."""
+    def stop_now(number: int, _frame: object) -> None:
+        raise SystemExit(128 + number)
+
+    numbers = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)]
+    previous = [(number, signal.signal(number, stop_now)) for number in numbers]
+    try:
+        yield
+    finally:
+        for number, handler in previous:
+            signal.signal(number, handler)
 
 
 def landing_verify(command: str, regressions: List[Dict[str, object]],
@@ -679,15 +786,17 @@ def landing_verify(command: str, regressions: List[Dict[str, object]],
     return execution, [{**item, **run_verify(str(item["command"]), cwd)} for item in regressions]
 
 
-def state_from_task(primary: Path, task_id: str) -> Dict[str, object]:
-    """A finish-able state derived from the task frontmatter alone, for coders dispatched by hand."""
-    tasks_dir = primary / ".project/tasks"
-    for task_path in sorted(tasks_dir.glob("*.md")):
+def task_frontmatter(primary: Path, task_id: str) -> Tuple[Path, Dict[str, object]]:
+    for task_path in sorted((primary / ".project/tasks").glob("*.md")):
         fields, _ = isolation.task_frontmatter(task_path.read_text(encoding="utf-8"))
         if fields and str(fields.get("id")) == task_id:
-            break
-    else:
-        raise DriverStop(f"task {task_id} has no task file")
+            return task_path, fields
+    raise DriverStop(f"task {task_id} has no task file")
+
+
+def state_from_task(primary: Path, task_id: str) -> Dict[str, object]:
+    """A finish-able state derived from the task frontmatter alone, for coders dispatched by hand."""
+    task_path, fields = task_frontmatter(primary, task_id)
     member = fields.get("repo")
     if member:
         # A member activation lives in the live copy inside its member sidecar.
@@ -778,11 +887,7 @@ def land_task(primary: Path, state: Dict[str, object]) -> Dict[str, object]:
         sidecar = state["sidecar"]
         ensured = isolation.ensure_verify_sidecar(primary, base, str(sidecar["branch"]))
         sidecar_path = Path(str(ensured["worktree"]))
-        tree = snapshot_tree(primary)
-        try:
-            isolation.reproduce_verify_sidecar(sidecar_path, tree)
-        except isolation.IsolationError as error:
-            raise DriverStop(str(error), task=task_id) from error
+        fill_verify_sidecar(sidecar_path, primary, task_id)
         execution, reruns = landing_verify(command, regressions, sidecar_path)
         # The serial Verify runs in the sidecar, not the task checkout; `cwd` names the
         # directory the command saw, `worktree` the task checkout it will land on.
@@ -809,11 +914,7 @@ def land_task(primary: Path, state: Dict[str, object]) -> Dict[str, object]:
             # not leak into the next attempt's result.
             isolation.git_output(sidecar_path, "restore", "--source=HEAD", "--staged", "--worktree", "--", ".")
             isolation.git_output(sidecar_path, "clean", "-fdx", "--", ".")
-            tree = snapshot_tree(worktree)
-            try:
-                isolation.reproduce_verify_sidecar(sidecar_path, tree)
-            except isolation.IsolationError as error:
-                raise DriverStop(str(error), task=task_id) from error
+            fill_verify_sidecar(sidecar_path, worktree, task_id)
             execution, reruns = landing_verify(command, regressions, sidecar_path)
             if isolation.current_sha(sidecar_path) != base:
                 # The serial cleanup refuses a moved HEAD for the same reason:
@@ -1269,7 +1370,8 @@ class Round:
         if state.get("mode") == "member":
             isolation.ensure_member_hooks(self.primary, str(state["member"]), str(state["task_id"]))
         fresh = spawn(self.root, state, self.options,
-                      lambda fresh: brief_text(fresh, self.options.role_brief, self.options.task_template))
+                      lambda fresh: brief_text(fresh, self.options.role_brief, self.options.task_template,
+                                               self.primary))
         self.receipt["dispatched"].append(self.summary(fresh))
         self.receipt["in_flight"].append(self.summary(fresh))
 
@@ -2597,6 +2699,29 @@ def main(argv=None) -> int:
     finish_parser.add_argument("--repo", type=Path, required=True)
     finish_parser.add_argument("--task-id", required=True)
     finish_parser.add_argument("--project-dir", default=".project")
+    verify_parser = commands.add_parser(
+        "verify",
+        help="run a task Verify on what landing would verify; this output is not landing evidence",
+        description=(
+            "Run the task's Verify, exactly as written. For a serial or parallel "
+            "task, it runs in a temporary detached worktree with the files and "
+            "index that landing would verify, and the task worktree does not "
+            "change. Landing's sidecar has another path and is on a branch; here "
+            "HEAD is detached. So a Verify that reads its path or branch name can "
+            "give another result. A member task is refused before anything runs: "
+            "run its Verify text by hand. After a failed parallel finish, this command is "
+            "unavailable until the operator reauthorizes the task. This output is "
+            "not evidence and is not landing evidence. The orchestrator's rerun at "
+            "landing is the evidence."
+        ),
+    )
+    verify_parser.add_argument("--repo", type=Path, required=True)
+    verify_parser.add_argument("--task-id", required=True)
+    verify_parser.add_argument(
+        "--with-regressions",
+        action="store_true",
+        help="also run the regression Verifies landing would run; this output is not evidence",
+    )
     answer_parser = commands.add_parser("answer", help="record an orchestrator answer for a question")
     answer_parser.add_argument("--repo", type=Path, required=True)
     answer_parser.add_argument("--task-id", required=True)
@@ -2621,7 +2746,7 @@ def main(argv=None) -> int:
     _activate_pinned_runtime(primary)
     lock = None
     try:
-        if arguments.action != "status":
+        if arguments.action not in ("status", "verify"):
             lock = acquire_lock(primary)
         if arguments.action == "panel":
             require_files(parser, arguments, "role_brief", "template")
@@ -2696,6 +2821,9 @@ def main(argv=None) -> int:
                 current.receipt["landed"].append(
                     finish_task(primary, native or state_from_task(primary, arguments.task_id)))
             result = finish_receipt(current.receipt)
+        elif arguments.action == "verify":
+            result = verify_task(
+                primary, arguments.task_id, with_regressions=arguments.with_regressions)
         elif arguments.action == "answer":
             result = answer(primary, arguments.task_id, arguments.answer)
         elif arguments.action == 'reassign-model':
@@ -2713,6 +2841,15 @@ def main(argv=None) -> int:
         if lock is not None:
             lock.close()
     print(json.dumps(result, sort_keys=True, default=str))
+    if result.get("status") == "fail":
+        code = result.get("exit_code")
+        if isinstance(code, int) and code:
+            return code
+        for item in result.get("regressions") or []:
+            regression_code = item.get("exit_code")
+            if isinstance(regression_code, int) and regression_code:
+                return regression_code
+        return 1
     return 0 if result["status"] != "blocked" else 1
 
 

@@ -239,6 +239,11 @@ dispatch contract and perform steps 1–5 by hand.
    `finish` runs the full Verify set again and still refuses undeclared files.
    After an interruption, run the same command again; if it says that the task
    already has an authorization, run `finish`. A failed finish never calls it.
+   From the failed `finish` until reauthorization, the coder's `verify` is
+   unavailable, also when the environment is fixed, so do not tell the coder
+   to run it. After reauthorization it works again; after `deactivate-task` it
+   stays unavailable for that attempt. A coder never reauthorizes a task or
+   decides the cause, and a `verify` result does not decide the cause.
    The full retry is required after a product failure, after
    `deactivate-task`, for a failure from before this marker existed (also one
    from an older pinned runtime), for a failure without a saved Verify
@@ -316,6 +321,14 @@ dispatch contract and perform steps 1–5 by hand.
    Its brief contains the absolute isolated-worktree root, coder role, task
    file, task template, and the absolute INTENT.md path in the coordinator for
    member tasks or in that worktree for coordinator tasks.
+   For a coordinator task, also give it one `Verify command:` line with the
+   exact command `python3 <absolute dispatch_driver.py> verify --repo
+   <absolute primary> --task-id <id>`. Use the driver from the installed
+   build skill, because a pinned runtime does not ship it, and the
+   coordinator's primary, not the isolate. Quote each path that has a space.
+   Never give this line to a member task's coder: the command refuses member
+   tasks, and the coder runs the Verify text by hand. The driver's own briefs
+   follow these rules.
    Generate the coder's intent view with `python3 <absolute task_context.py>
    --repo <absolute coordinator root for member tasks, otherwise isolated-worktree>
    --task <absolute live task copy for member tasks, otherwise isolated task file>` and include

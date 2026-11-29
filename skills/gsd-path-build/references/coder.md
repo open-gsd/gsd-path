@@ -57,10 +57,29 @@ costs the run.
 3. Edit only paths in `files`, plus the task file's Log. A declared
    directory covers the files below it; a declared file covers only itself.
    There is no exception for imports, routes, generated files, or wiring.
-4. Run Verify. Fix failures only within the allowed paths. The orchestrator
-   also runs the Verify of each earlier-wave task that shares a file with
-   yours. A Log entry `orchestrator regression Verify of <task id>` with
-   `fail` names a task you broke; make its Verify pass too.
+4. Run Verify. A member task's brief has no `Verify command:` line: run the
+   Verify text by hand, exactly as written, in your worktree root, and skip
+   the text from here to "Never reauthorize". For another task, use the
+   exact `Verify command:` line from your brief. It runs the Verify text in a
+   temporary worktree with the files and index that landing would verify,
+   including new, changed, deleted, and undeclared files. Your worktree does
+   not change, so files that Verify writes do not appear there. The temporary
+   worktree has another path than landing's and a detached HEAD, so a Verify
+   that reads its path or branch name can give another result. The output is
+   not evidence, and it does not decide the cause of a failure; landing
+   reruns the command. Add
+   `--with-regressions` to also run the regression Verifies that landing
+   would run; that output is not evidence either. After a failed parallel
+   `finish`, this command is unavailable until the operator reauthorizes the
+   task, also when the environment is fixed; after a rejection it stays
+   unavailable. If it reports that the task is not an in-progress task, do
+   not run it again and do not use another way to run it; report the message
+   to the orchestrator. Never reauthorize, activate, or deactivate a task,
+   and never decide whether a failure is environmental. Fix failures
+   only within the allowed paths. The orchestrator also runs the Verify of
+   each earlier-wave task that shares a file with yours. A Log entry
+   `orchestrator regression Verify of <task id>` with `fail` names a task
+   you broke; make its Verify pass too.
 5. Append the implementation and Verify result to Log. On a block, append the
    specific reason. Do not edit frontmatter state.
 
