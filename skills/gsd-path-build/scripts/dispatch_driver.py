@@ -90,8 +90,10 @@ _RUNTIME_ACTIVATION_ORDER = (
     "build_state",
     "check_handoffs",
     "task_context",
-    # discussion_validate and archive_milestone import each other: the second
-    # reload binds the reloaded ArchiveError that STOP_ERRORS catches.
+    # discussion_validate and archive_milestone import each other. The first
+    # archive_milestone supplies names that only an older pair has; the last
+    # discussion_validate binds the reloaded ArchiveError that STOP_ERRORS catches.
+    "archive_milestone",
     "discussion_validate",
     "archive_milestone",
     "discussion_validate",

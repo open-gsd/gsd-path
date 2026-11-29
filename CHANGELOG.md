@@ -37,6 +37,7 @@ test-only changes are not listed; the Git history has them.
 - Let build recovery accept an approved INTENT whose legacy `## Corrections` entries were renumbered as `- C<n> <date>: <ruling>`, so a mid-milestone runtime upgrade no longer wedges the project, and warn during `--runtime-upgrade` and `--runtime-migrate` when the incoming runtime's handoff checks would fail on the open milestone.
 - Let the pre-commit guard accept commits from a linked worktree after a milestone ships and integrates, instead of refusing every commit with "managed worktree root must be outside this repository's worktrees".
 - Read every origin ref a status check needs with one batched `git ls-remote` instead of six serial round trips, keeping `status` inside the app's probe budget on wide-area origins.
+- Start the dispatch driver in a project that pins an older runtime, such as 1.7.1. The reload stopped with an import error because an older runtime uses a name that the installed archive helper dropped.
 
 ## [1.7.1] - 2026-10-31
 
