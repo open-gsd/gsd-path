@@ -23,6 +23,7 @@ test-only changes are not listed; the Git history has them.
 - Tell the planner, before it names `files`, to search for the kinds of files that pin or consume a changed behaviour: tests of the old value, mocks and factories, non-code readers, closed vocabularies and build manifests, and shared test seeding helpers.
 
 ### Fixed
+- On a closed milestone, allow read-only commands the guard was treating as new work: a quoted `|` in a plain read command or `git log`, `date` with at most one `+FORMAT`, `ps`, `2>&1` after these commands, `git fetch --quiet`, a status helper whose output goes outside the repository, and a read-only `$(...)` in exactly `cd DIR && NAME="$(READ)"`, optionally followed by `env`, where DIR is an absolute path outside the repository. Other forms keep their earlier decision.
 - Open a lookahead track with `pipeline_state.py open-lookahead`. The router asked for a direct `.project/next` write, and the guard denies that write, so no helper could create the track. The command also works from a pinned runtime, and a retry adopts the real, empty `.project/next` that an interrupted open leaves.
 - Install OpenCode skills that the host loads with `@gsd-path` and `@path`. The installer no longer writes `opencode/slash`, which OpenCode does not use to register commands.
 - Check a backticked `path:line`, `path:line-line`, or `path:line:column` citation in a task brief against the path, so a missing file is not skipped when the citation includes a location.
@@ -38,7 +39,9 @@ test-only changes are not listed; the Git history has them.
 - Accept a success criterion that quotes a Path marker comment as inline code, such as `<!-- gsd-path:begin -->`, at build completion and archive the same as at the wave gate.
 - Let build recovery accept an approved INTENT whose legacy `## Corrections` entries were renumbered as `- C<n> <date>: <ruling>`, so a mid-milestone runtime upgrade no longer wedges the project, and warn during `--runtime-upgrade` and `--runtime-migrate` when the incoming runtime's handoff checks would fail on the open milestone.
 - Let the pre-commit guard accept commits from a linked worktree after a milestone ships and integrates, instead of refusing every commit with "managed worktree root must be outside this repository's worktrees".
+- Re-arm a host-dispatched coordinator parallel task after a Verify failed in `finish` for a cause outside the product, with `activate-task --reauthorize --reason`. The operator must state the environmental cause and is responsible for the decision; the reason is saved before the authorization is created. The command needs this attempt's saved failed Verify and matching marker, so an earlier failure, a failure from before this update, and a task that `round` dispatched need the full retry. `deactivate-task` now saves its rejection under the driver lock, and the attempt cannot be reauthorized after it. Plain `activate-task` refuses a parallel task whose newest attempt at the same base is blocked, rejected, or has a saved failed Verify, and a full retry keeps the earlier attempt's evidence. A product failure still needs the full retry.
 - Read every origin ref a status check needs with one batched `git ls-remote` instead of six serial round trips, keeping `status` inside the app's probe budget on wide-area origins.
+- Start the dispatch driver in a project that pins an older runtime, such as 1.7.1. The reload stopped with an import error because an older runtime uses a name that the installed archive helper dropped.
 
 ## [1.7.1] - 2026-10-31
 

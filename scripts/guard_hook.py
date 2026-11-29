@@ -2574,12 +2574,14 @@ class ShellToken(str):
     unquoted parts where no unquoted part can expand, and None when the shell
     may build the word in another way (escapes, an expanding unquoted part, a
     line continuation in the word or one that joins it to the next word).
+    `source` is the word as written. It is None when a second shell parses it.
     """
 
     double_quoted = ()
     redirection = False
     descriptor = False
     literal = None
+    source = None
     body = None
 
 
@@ -2806,6 +2808,7 @@ def shell_tokens(command, direct=True):
                 )
                 part.descriptor = descriptor
                 part.literal = literal
+                part.source = word if direct and len(parts) == 1 else None
                 tokens.append(part)
     except ValueError as error:
         raise ValueError(
@@ -2822,12 +2825,12 @@ def shell_tokens(command, direct=True):
     marked = []
     for token in tokens:
         count = sum(character in PARAMETER_MARKERS for character in token)
-        redirection, descriptor, literal = (
-            token.redirection, token.descriptor, token.literal
+        redirection, descriptor, literal, source = (
+            token.redirection, token.descriptor, token.literal, token.source
         )
         token = ShellToken(token)
-        token.redirection, token.descriptor, token.literal = (
-            redirection, descriptor, literal
+        token.redirection, token.descriptor, token.literal, token.source = (
+            redirection, descriptor, literal, source
         )
         token.double_quoted, flags = tuple(flags[:count]), flags[count:]
         marked.append(token)
@@ -5078,6 +5081,133 @@ def _closed_fetch_allowed(git, segment, directories) -> bool:
     )
 
 
+# A word that no shell can expand: unquoted path and option characters, single
+# quotes, and double quotes without an expansion, an escape, or history.
+LITERAL_SHELL_WORD = re.compile(r"""(?:[\w./=:%+,@-]|'[^']*'|"[^"$`\\!]*")+""")
+# No option of these programs writes a file or runs another program.
+CLOSED_PLAIN_READ_COMMANDS = frozenset({"cat", "grep", "head", "ls", "ps", "stat", "tail", "wc"})
+# Not a search path (zsh also reads `path`) and not a loader setting.
+CLOSED_SUBSTITUTION_WORD = re.compile(
+    r'(?!(?i:\w*PATH=|LD_|DYLD_))[A-Za-z_]\w*="\$\{' + SUBSTITUTION_PLACEHOLDER + r'0\}"'
+)
+
+
+def literal_shell_word(token):
+    source = getattr(token, "source", None)
+    return (
+        source is not None
+        and token.literal is not None
+        and not token.redirection
+        and LITERAL_SHELL_WORD.fullmatch(source) is not None
+        and PLAIN_QUOTED_SEGMENT.sub(lambda match: match.group(0)[1:-1], source) == token
+        # A quoted | is data (#560). Other quoted shell syntax stays unproven.
+        and AMBIGUOUS_SHELL_SYNTAX.search(token.replace("|", "")) is None
+    )
+
+
+def closed_external_path(token, working_directories):
+    """Whether a word is a literal absolute path outside all pipeline scope (#468).
+
+    `..` is refused: the shell resolves it by name, the guard by link target.
+    """
+    return (
+        literal_shell_word(token)
+        and is_absolute_path(token)
+        and ".." not in token.split("/")
+        and closed_destructive_scope_reason([str(token)], working_directories) is None
+    )
+
+
+def without_external_redirections(tokens, working_directories):
+    """Drop each final `2>&1`, and each final > or >> to a closed_external_path."""
+    tokens = list(tokens)
+    while len(tokens) > 2 and tokens[-2].redirection:
+        if tokens[-3:] == ["2", ">&", "1"] and tokens[-3].redirection:
+            del tokens[-3:]
+        elif tokens[-2] in {">", ">>"} and closed_external_path(
+            tokens[-1], working_directories
+        ):
+            del tokens[-2:]
+            if tokens[-1].redirection and tokens[-1].isdigit():  # the 2 of 2>file
+                del tokens[-1]
+        else:
+            break
+    return tokens
+
+
+def closed_plain_read(segment, working_directories):
+    """Whether one simple command, in exactly the #560 forms, only reads."""
+    words = without_external_redirections(segment, working_directories)
+    if not words or not all(map(literal_shell_word, words)) or words[0] != words[0].source:
+        return False
+    name, *arguments = words
+    if name == "date":
+        # Any other operand or option can set the clock.
+        return not arguments or (len(arguments) == 1 and arguments[0].startswith("+"))
+    if name != "git":
+        return name in CLOSED_PLAIN_READ_COMMANDS
+    if arguments[:1] == ["log"]:
+        return not any(
+            git_option_in(argument, GIT_READ_WRITE_OPTIONS) for argument in arguments
+        )
+    if arguments[:1] == ["fetch"]:
+        fetch = [word for word in words if word not in {"-q", "--quiet"}]
+        return _closed_fetch_allowed(git_command(fetch), fetch, working_directories)
+    return False
+
+
+def closed_plain_reads(tokens, working_directories):
+    """Whether a whole command line is closed_plain_read commands and nothing else.
+
+    Any other command, assignment, or grouping could change the directory or
+    what a name such as `date` runs, so one of them leaves the line unproven.
+    """
+    operators = [token for token in tokens if token and set(token) <= set("|;&()\n\r")]
+    segments = list(command_segments(tokens))
+    return (
+        # A quoted operator is an argument; its source still has the quotes.
+        {token.source for token in operators} <= {"|", "||", "&&", ";"}
+        # command_segments drops shell control words.
+        and len(operators) + sum(map(len, segments)) == len(tokens)
+        and all(closed_plain_read(segment, working_directories) for segment in segments)
+    )
+
+
+def closed_read_only_line(command, tokens, working_directories):
+    """Whether the line that the host's shell parses is a proven #560 read.
+
+    This only lifts a denial from closed_shell_execution_reason. Never use it
+    for a string that a second shell parses: quotes there prove nothing.
+    """
+    return closed_plain_reads(tokens, working_directories) or bundled_helper_invocation(
+        command, without_external_redirections(tokens, working_directories),
+        working_directories, {"status_runtime.py"},
+    )
+
+
+def closed_substitution_directory(tokens, inner, working_directories):
+    """The directory of `inner`, the READ in `cd DIR && NAME="$(READ)" [env]`, or None.
+
+    `&&` proves that the cd worked. Another substitution, assignment, or
+    command could change what runs or write, so only this form is proven.
+    """
+    if (
+        len(tokens) < 4
+        or [token.source for token in tokens[4:]] not in ([], ["env"])
+        or tokens[0].source != "cd"
+        or tokens[2].source != "&&"
+        or CLOSED_SUBSTITUTION_WORD.fullmatch(tokens[3].source or "") is None
+        or not closed_external_path(tokens[1], working_directories)
+    ):
+        return None
+    directory = native_path_text(str(tokens[1]))
+    if not os.path.isdir(directory):
+        return None
+    if inner == "whoami" or closed_plain_reads(shell_tokens(inner), [directory]):
+        return directory
+    return None
+
+
 def closed_shell_execution_reason(
     command, tokens, working_directories, initial_assignments=None
 ):
@@ -5218,11 +5348,20 @@ def command_denial(command, working_directories, allow_destructive=True):
         expression_reason = powershell_expression_reason(tokens)
         if expression_reason:
             return expression_reason
+        # Only a substitution is checked with allow_destructive False.
+        outermost = allow_destructive
         reason = closed_shell_execution_reason(command, tokens, working_directories)
-        if reason:
+        if reason and not (
+            outermost and closed_read_only_line(command, tokens, working_directories)
+        ):
             return reason
         for inner in substitutions:
             reason = command_denial(inner, working_directories, allow_destructive=False)
+            if reason is not None and outermost:
+                # Only the closed milestone's own denial depends on the directory.
+                directory = closed_substitution_directory(tokens, inner, working_directories)
+                if directory and reason == closed_target_reason([(".", working_directories)]):
+                    reason = command_denial(inner, [directory], allow_destructive=False)
             if reason is not None:
                 return reason
         for segment, directories, assignments, prefix in shell_segment_contexts(
