@@ -166,7 +166,8 @@ State ownership. There is no re-interview of charter or roadmap scope:
    brownfield ground truth when present), link the resolved absolute INTENT.md
    path, and ask approve or adjust. The confirmation lists each proposed edge
    and prohibition ruling for the user to accept or change; it never rules on
-   them silently. A requested change that contradicts the
+   them silently. For a criterion whose evidence the verifier cannot reach, it
+   asks the user to restate the criterion, hold it out, or accept the risk. A requested change that contradicts the
    charter or the resolved roadmap entry is a scope change — this phase never
    edits the roadmap; surface it to the user for a `$gsd-path-roadmap`
    re-slice. Before intent approval, that re-slice keeps `define/active` and
@@ -274,7 +275,9 @@ question. The rules change for every primary mode:
    observable where the user sees the work becomes or amends a success
    criterion; write every ruling into `## Edge coverage` and
    `## Prohibitions`. Bound every absence criterion in the edge round
-   (search space, check, absent result). Program mode skips this step (each milestone runs it
+   (search space, check, absent result). In that same round, name where each
+   criterion's evidence runs; when the verifier cannot reach it, ask the user
+   to restate the criterion, hold it out, or accept the risk. Program mode skips this step (each milestone runs it
    in milestone mode); milestone mode runs it inside its confirmation.
 7. Classify the proposed milestone lane before writing the approval draft.
    Milestone mode keeps `Lane: milestone` and skips this classification.

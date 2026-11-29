@@ -18,6 +18,9 @@ test-only changes are not listed; the Git history has them.
 - Remove a member repository with `members.py remove`, and change a member's integration mode with `members.py set-integration`.
 - Roll back a pull-request milestone that awaits merge when a required forge check fails, with `archive_milestone.py abandon-integration`: it closes the PR unmerged, rewinds the bound branch, and routes the failing check to patch planning so the milestone re-ships.
 
+### Changed
+- At define, ask where each success criterion's evidence runs. When the verifier cannot reach it, the user restates the criterion, holds it out, or accepts the risk. There is no new table and no new gate.
+
 ### Fixed
 - Check a backticked `path:line`, `path:line-line`, or `path:line:column` citation in a task brief against the path, so a missing file is not skipped when the citation includes a location.
 - Warn, in the brief-lint JSON and without changing the exit code, when a task Verify has more than one command and does not stop at the first failure (`set -e` or steps joined with `&&`). The Verify still runs as written.
