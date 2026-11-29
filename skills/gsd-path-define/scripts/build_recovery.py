@@ -79,6 +79,28 @@ def _recovery_base_proves_milestone(before, current, source: str, active: bool =
     return (before.phase, before.status) == ("build", "blocked")
 
 
+def _closed_recovery_belongs_to_abandoned_milestone(recovery, before, current, text: str) -> bool:
+    """A closed recovery of a milestone this branch already abandoned is history.
+
+    Abandon keeps the bound branch and the recovery marker (#576). That marker
+    must not block routing of the post-abandon state, including the next
+    milestone selected on the same branch. A rename that skips the abandon
+    event still fails the milestone proof.
+    """
+    if recovery.get("active"):
+        return False
+    milestone = before.milestone
+    if milestone is None or milestone == current.milestone:
+        return False
+    event = f"milestone abandoned: {milestone};"
+    for line in text.splitlines():
+        if " — " not in line:
+            continue
+        if line.split(" — ", 2)[-1].startswith(event):
+            return True
+    return False
+
+
 def context(repo: Path, text: str | None = None) -> dict | None:
     state = runtime()
     try:
@@ -112,6 +134,8 @@ def context(repo: Path, text: str | None = None) -> dict | None:
         if base_text is None:
             raise state.PipelineStateError("build recovery base has no STATE.md")
         before = state._state_from_text(base_text)
+        if _closed_recovery_belongs_to_abandoned_milestone(recovery, before, current, text):
+            return None
         if not _recovery_base_proves_milestone(
             before, current, recovery.get("source", "build"), recovery["active"]
         ):

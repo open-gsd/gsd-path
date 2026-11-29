@@ -121,6 +121,9 @@
 
       "templates/task.md",
       "templates/wave-review.md",
+      "templates/examples/final-review.md",
+      "templates/examples/gap-review.md",
+      "templates/examples/wave-review.md",
       "templates/wave-panel.md",
       "templates/skeptic.md"
     ],
@@ -217,6 +220,9 @@
       "templates/archive-manifest.md",
       "templates/final-review.md",
       "templates/gap-review.md",
+      "templates/examples/final-review.md",
+      "templates/examples/gap-review.md",
+      "templates/examples/wave-review.md",
       "templates/patch-findings.md",
       "templates/wave-review.md"
     ],

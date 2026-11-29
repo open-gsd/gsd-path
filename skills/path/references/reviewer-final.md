@@ -1,6 +1,9 @@
 ## Final integration mode
 
 Use only final-review.md. Treat INTENT.md success criteria as the rubric.
+A filled-in passing review is
+[final-review.md](../templates/examples/final-review.md): every criterion
+is `met`, and each `Finding` and `Fix direction` is `none`.
 To locate each task's authoritative accepted evidence instead of joining
 task Logs, ledger rows, and gap artifacts by hand, run
 `python3 <absolute build_state.py> evidence-manifest --repo
@@ -44,6 +47,8 @@ the trigger is the INTENT.md tag, never your own doubt.
 
 ## Final gap mode
 
-Use only gap-review.md. Check the one cross-wave risk in the brief against the
+Use only gap-review.md. A filled-in passing gap review is
+[gap-review.md](../templates/examples/gap-review.md). Check the one
+cross-wave risk in the brief against the
 running system in the supplied verify sidecar at the exact reviewed HEAD.
 Record evidence and `pass` or `blocked`; an unverified risk is blocked.
