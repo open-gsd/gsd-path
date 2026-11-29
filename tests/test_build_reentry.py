@@ -1,6 +1,7 @@
 """Behavioral proof for returning a blocked build to its contract owner."""
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -440,6 +441,37 @@ class BuildReentryTests(unittest.TestCase):
         self.name_milestone("demo", "different")
         for command in ("route", "status"):
             self.assertIn("does not prove this blocked milestone", self.cli(command, success=False))
+
+    def rewrite_state(self, **fields):
+        state = self.project / "STATE.md"
+        text = state.read_text(encoding="utf-8")
+        start = text.index("---\n") + 4
+        end = text.index("\n---\n", start)
+        body = text[start:end]
+        for key, value in fields.items():
+            body, count = re.subn(rf"(?m)^{key}:.*$", f"{key}: {value}", body, count=1)
+            self.assertEqual(count, 1, key)
+        state.write_text(text[:start] + body + text[end:], encoding="utf-8")
+
+    def test_closed_recovery_of_an_abandoned_milestone_does_not_block_route(self):
+        self.close_plan_repair()
+        self.move("build", "active", "build started")
+        self.rewrite_state(milestone="null", phase="roadmap")
+        for command in ("route", "status"):
+            self.assertIn("does not prove this blocked milestone", self.cli(command, success=False))
+        state = self.project / "STATE.md"
+        abandoned = (
+            state.read_text(encoding="utf-8")
+            + "- 2026-11-28 — roadmap — milestone abandoned: demo; "
+            "archive: .project/archive/001-demo/; ruling: stop\n"
+        )
+        state.write_text(abandoned, encoding="utf-8")
+        self.assertEqual(self.cli("route")["route"]["phase"], "roadmap")
+        self.assertIsNone(self.cli("status")["state"]["milestone"])
+        self.rewrite_state(milestone="next", phase="inspect")
+        routed = self.cli("route")
+        self.assertEqual(routed["route"]["phase"], "inspect")
+        self.assertEqual(routed["state"]["milestone"], "next")
 
     def test_unsettled_reviewer_blocks_recovery(self):
         from scripts import dispatch_driver

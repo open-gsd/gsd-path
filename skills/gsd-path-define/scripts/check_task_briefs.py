@@ -4,8 +4,10 @@
 
 The check is read-only and idempotent: git queries and file reads, no writes.
 Progress goes to stderr (one line every 20 tasks); stdout is exactly the final
-JSON. A host timeout with no output is not a contract verdict — rerun with a
-larger timeout; the checker never hangs on state it changed itself.
+JSON. A Verify that does not stop at its first failure is a `warnings` entry
+in that JSON and does not change the exit code. A host timeout with no output
+is not a contract verdict — rerun with a larger timeout; the checker never
+hangs on state it changed itself.
 """
 
 import argparse
@@ -59,6 +61,9 @@ LIST_ITEM_PATTERN = _common.LIST_ITEM_PATTERN
 HEADING_PATTERN = re.compile(r"(?m)^## (?P<name>.+?)\s*$")
 BACKTICK_PATTERN = re.compile(r"`([^`\n]+)`")
 PATH_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9._~/-]+")
+# A citation's trailing :line, :line-line, or :line:column is not part of the path (#566).
+LINE_SUFFIX_PATTERN = re.compile(r"(?::\d+(?:-\d+)?)+$")
+VERIFY_STOP_PATTERN = re.compile(r"^set\s+(?:-[A-Za-z]*e[A-Za-z]*|-o\s+errexit)(?:\s|$)")
 VERIFY_BLOCK_PATTERN = re.compile(r"```bash[ \t]*\n(?P<block>.*?)```", re.DOTALL)
 TEXT_TOOL_COMMANDS = frozenset({"awk", "egrep", "fgrep", "gawk", "grep", "gsed", "rg", "sed"})
 REGEX_PATTERN_CHARS = frozenset("|*+?[]()^$.\\")
@@ -235,6 +240,11 @@ def _clean(body: str) -> str:
     return _common.strip_html_comments(body).strip()
 
 
+def _citation_path(token: str) -> str:
+    """Return the path a `file:line` citation names, leaving other tokens unchanged."""
+    return LINE_SUFFIX_PATTERN.sub("", token)
+
+
 def _slash_token_shape(token: str) -> bool:
     return (
         "/" in token
@@ -282,6 +292,28 @@ def _normalize(path: str) -> str:
     return str(PurePosixPath(path))
 
 
+def _verify_command_lines(block: str) -> List[str]:
+    return [
+        stripped
+        for raw in block.splitlines()
+        if (stripped := raw.strip()) and not stripped.startswith("#")
+    ]
+
+
+def _verify_stops_on_failure(block: str) -> bool:
+    """A multi-line Verify must stop at its first failing command (#568).
+
+    Warn-only: some Verifies tolerate a non-zero middle step on purpose, and
+    the runner still executes the block as written.
+    """
+    lines = _verify_command_lines(block)
+    if len(lines) < 2:
+        return True
+    if VERIFY_STOP_PATTERN.match(lines[0]):
+        return True
+    return all(re.search(r"&&\s*\\?$", line) for line in lines[:-1])
+
+
 def _prose_tokens(
     body: str,
     *,
@@ -293,7 +325,7 @@ def _prose_tokens(
     cleaned = _common.strip_html_comments(body)
     tokens: List[str] = []
     for match in BACKTICK_PATTERN.finditer(cleaned):
-        candidate = match.group(1).strip()
+        candidate = _citation_path(match.group(1).strip())
         if _looks_like_path(
             candidate, repo=repo, git_root=git_root, base=base, task=task
         ):
@@ -325,7 +357,7 @@ def _verify_tokens(
         text_tool = _text_tool_command(command)
         for raw in parts[index:]:
             quoted = raw.startswith(("'", '"'))
-            token = raw.strip("\"'")
+            token = _citation_path(raw.strip("\"'"))
             if text_tool and quoted:
                 continue
             if text_tool and command.casefold() == "grep" and extended_grep and _looks_like_regex_pattern(token):
@@ -377,7 +409,7 @@ def _lint_task(
     dependency_files: Optional[Dict[str, Set[str]]] = None,
     landed_bases: Optional[Dict[str, str]] = None,
     member_base=None,
-) -> Tuple[str, List[str], Optional[str], int]:
+) -> Tuple[str, List[str], List[str], Optional[str], int]:
     text = path.read_text(encoding="utf-8")
     fields, error = _frontmatter(text)
     task_id = path.stem
@@ -388,9 +420,10 @@ def _lint_task(
     coordinator_base = base
     base = (landed_bases or {}).get(task_id, base)
     problems: List[str] = []
+    warnings: List[str] = []
     checked = 0
     if fields is None:
-        return task_id, [error or "invalid frontmatter"], None, checked
+        return task_id, [error or "invalid frontmatter"], [], None, checked
     # A member task's paths resolve in the member at its default branch on origin,
     # where the member bound branch starts; `repo:` absent means the coordinator.
     git_root = repo
@@ -398,7 +431,7 @@ def _lint_task(
     if member is not None:
         located = member_base(member) if isinstance(member, str) and member and member_base else None
         if located is None:
-            return task_id, [f"repo: names no member in MEMBERS.md: {member}"], None, checked
+            return task_id, [f"repo: names no member in MEMBERS.md: {member}"], [], None, checked
         git_root, base = located[0], (landed_bases or {}).get(task_id, located[1])
 
     for field in REQUIRED_FIELDS:
@@ -547,6 +580,10 @@ def _lint_task(
                     and not _base_exists(git_root, base, token)
                 ):
                     problems.append(f"## Verify names a path missing at the layer base: {token}")
+            if not _verify_stops_on_failure(block.group("block")):
+                warnings.append(
+                    "## Verify runs more than one command and does not stop at the first failure"
+                )
 
     contract = None
     contract_body = sections.get("Interface contract")
@@ -555,7 +592,7 @@ def _lint_task(
         if normalized and normalized not in {"None", "- None"}:
             contract = _clean(contract_body)
 
-    return task_id, problems, contract, checked
+    return task_id, problems, warnings, contract, checked
 
 
 def validate_task_briefs(
@@ -580,6 +617,7 @@ def validate_task_briefs(
         raise BriefError(f"tasks directory not found: {tasks_dir}")
 
     problems: List[str] = []
+    warnings: List[str] = []
     contracts: Dict[str, Set[str]] = {}
     checked = 0
     task_files = sorted(tasks_path.glob("*.md"))
@@ -592,10 +630,11 @@ def validate_task_briefs(
         if number % 20 == 0:
             print(f"check_task_briefs: {number}/{len(task_files)} tasks",
                   file=sys.stderr, flush=True)
-        task_id, task_problems, contract, task_checked = _lint_task(
+        task_id, task_problems, task_warnings, contract, task_checked = _lint_task(
             root, resolved_base, path, dependency_files, landed_bases, member_base
         )
         problems.extend(f"{task_id}: {problem}" for problem in task_problems)
+        warnings.extend(f"{task_id}: {warning}" for warning in task_warnings)
         if contract is not None:
             for shape in _common.contract_shapes(contract):
                 contracts.setdefault(shape, set()).add(task_id)
@@ -614,7 +653,8 @@ def validate_task_briefs(
     if problems:
         raise BriefError("\n".join(problems))
     return {"base": resolved_base, "checked": checked, "tasks": len(task_files),
-            "elapsed_seconds": round(time.monotonic() - started, 3)}
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "warnings": warnings}
 
 
 def _resolve_landed_task_base(

@@ -14,17 +14,24 @@ test-only changes are not listed; the Git history has them.
 ## [Unreleased]
 
 ### Added
+- Ship a filled-in passing wave review, final review, and gap review under `templates/examples/`, and check them with `check_handoffs`.
 - Remove a member repository with `members.py remove`, and change a member's integration mode with `members.py set-integration`.
 - Roll back a pull-request milestone that awaits merge when a required forge check fails, with `archive_milestone.py abandon-integration`: it closes the PR unmerged, rewinds the bound branch, and routes the failing check to patch planning so the milestone re-ships.
 
+### Changed
+- At define, ask where each success criterion's evidence runs. When the verifier cannot reach it, the user restates the criterion, holds it out, or accepts the risk. There is no new table and no new gate.
+
 ### Fixed
-- Add `dispatch_driver.py verify --task-id` so a coder can run the task's Verify text in its worktree. The command's output is not landing evidence.
+- Check a backticked `path:line`, `path:line-line`, or `path:line:column` citation in a task brief against the path, so a missing file is not skipped when the citation includes a location.
+- Warn, in the brief-lint JSON and without changing the exit code, when a task Verify has more than one command and does not stop at the first failure (`set -e` or steps joined with `&&`). The Verify still runs as written.
+- Let routing continue after a milestone is abandoned when a closed build recovery on the same branch belongs to that milestone.
 - Link the installed `WORKFLOW.md` to GitHub so its links resolve in consuming projects. Existing installs keep their copy; see [UPDATE.md](UPDATE.md) to adopt it.
 - Land and recover tasks that declare non-ASCII paths, such as `docs/4-决策/x.md`, without a `core.quotePath` workaround.
 - Let a parallel task coder delete files in a dispatched task worktree when the hook runs from the primary checkout, and accept non-ASCII literal paths in guarded delete and move commands.
 - Pass a task Verify that reads Git's index, such as `git ls-files` on deleted paths, in a parallel round the same as in a serial one.
 - Accept a success criterion that quotes a Path marker comment as inline code, such as `<!-- gsd-path:begin -->`, at build completion and archive the same as at the wave gate.
 - Let build recovery accept an approved INTENT whose legacy `## Corrections` entries were renumbered as `- C<n> <date>: <ruling>`, so a mid-milestone runtime upgrade no longer wedges the project, and warn during `--runtime-upgrade` and `--runtime-migrate` when the incoming runtime's handoff checks would fail on the open milestone.
+- Add `dispatch_driver.py verify --task-id` so a coder can run the task's Verify text in its worktree. The command's output is not landing evidence.
 - Let the pre-commit guard accept commits from a linked worktree after a milestone ships and integrates, instead of refusing every commit with "managed worktree root must be outside this repository's worktrees".
 - Read every origin ref a status check needs with one batched `git ls-remote` instead of six serial round trips, keeping `status` inside the app's probe budget on wide-area origins.
 

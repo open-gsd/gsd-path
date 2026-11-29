@@ -2734,6 +2734,51 @@ Tasks reviewed: 2
                 with self.assertRaisesRegex(check_handoffs.HandoffError, "must not declare a review lens"):
                     check_handoffs.validate_wave(root, review=relative)
 
+    def test_review_examples_pass_the_handoff_gates(self) -> None:
+        examples = Path(__file__).resolve().parents[1] / "skills/gsd-path/templates/examples"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_plan_handoff(root)
+            self.write_state(root, "build", "active")
+            review = root / ".project/review"
+            review.mkdir()
+            (review / "wave-1.cycle1.md").write_text(
+                (examples / "wave-review.md").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+
+            wave = check_handoffs.validate_wave(root, review=".project/review/wave-1.cycle1.md")
+
+            self.assertEqual(wave["verdict"], "pass")
+            self.assertEqual(wave["owned"], ["SC1", "SC2"])
+
+            (root / "README.md").write_text("demo\n", encoding="utf-8")
+            git(root, "init")
+            git(root, "config", "user.email", "test@example.test")
+            git(root, "config", "user.name", "Test")
+            git(root, "add", "README.md")
+            git(root, "commit", "-m", "init")
+            git(root, "checkout", "-b", "gsd-path/M001")
+            head = git_output(root, "rev-parse", "HEAD")
+            self.write_state(root, "ship", "active")
+            for name in ("final-review.md", "gap-review.md"):
+                text = (examples / name).read_text(encoding="utf-8")
+                self.assertRegex(text, r"(?m)^Reviewed HEAD: [0-9a-f]{40}$")
+                stamped = re.sub(
+                    r"(?m)^Reviewed HEAD: [0-9a-f]{40}$",
+                    f"Reviewed HEAD: {head}",
+                    text,
+                    count=1,
+                )
+                target = "FINAL.md" if name == "final-review.md" else "final-gap-1.md"
+                (review / target).write_text(stamped, encoding="utf-8")
+
+            final = check_handoffs.validate_final(root)
+
+            self.assertEqual(final["verdict"], "pass")
+            self.assertEqual(final["criteria"], ["SC1", "SC2"])
+            self.assertEqual(final["gaps"], [1])
+
     def test_wave_requires_owned_sc_headings(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
