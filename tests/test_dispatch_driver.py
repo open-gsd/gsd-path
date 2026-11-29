@@ -3515,6 +3515,20 @@ class DispatchDriverTests(unittest.TestCase):
                 self.assertEqual(self.live_state(root, worktree), before)
                 self.assertEqual(sidecar.is_dir(), kind != "missing worktree")
 
+    def test_verify_keeps_a_branch_worktree_also_when_a_killed_verify_left_its_claim(self) -> None:
+        root = self.root
+        self.hand_dispatch_parallel(root)
+        sidecar = self.verify_sidecar(root)
+        branch = "gsd-path-verify/task-t001-coder-verify"
+        run_git(root, "worktree", "add", "-q", "-b", branch, str(sidecar), "HEAD")
+        (sidecar / "keep.txt").write_text("keep\n", encoding="utf-8")
+        sidecar.with_name(f".{sidecar.name}.lock").write_bytes(b"\0claimed")
+        receipt = self.verify(root)
+        self.assertEqual(receipt["status"], "blocked", receipt)
+        self.assertIn("did not make", receipt["reason"])
+        self.assertEqual((sidecar / "keep.txt").read_text(encoding="utf-8"), "keep\n")
+        self.assertEqual(run_git(sidecar, "branch", "--show-current").stdout.strip(), branch)
+
     def test_a_verify_and_a_finish_do_not_harm_each_other(self) -> None:
         cases = itertools.product(("serial", "parallel"), ("verify", "finish"))
         for number, (mode, waits) in enumerate(cases):
