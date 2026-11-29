@@ -778,6 +778,45 @@ Intent: `.project/intent/INTENT.md`
             ):
                 check_handoffs.validate_research(root)
 
+    def test_research_evidence_gate_reports_every_format_error(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_dimension_assignment_case(
+                root,
+                ("- `[RESEARCH] Which approach is viable?` → `stack`, `pitfalls`",),
+            )
+            for dimension, confidence in (
+                ("stack", "medium (code read, not executed)"),
+                ("pitfalls", "medium-high"),
+            ):
+                evidence = root / f".project/research/evidence-{dimension}.md"
+                text = evidence.read_text(encoding="utf-8")
+                text = text.replace("**Confidence**: high", f"**Confidence**: {confidence}", 1)
+                text = text.replace(
+                    "Questions assigned: Which approach is viable?",
+                    "Questions assigned: [RESEARCH] Which approach is viable?",
+                    1,
+                )
+                if dimension == "stack":
+                    text = text.replace(
+                        "The stack claim is falsifiable.",
+                        "The token <type>:<value> is not a real claim.",
+                        1,
+                    )
+                evidence.write_text(text, encoding="utf-8")
+
+            with self.assertRaises(check_handoffs.HandoffError) as failure:
+                check_handoffs.validate_research(root)
+            message = str(failure.exception)
+            for fragment in (
+                "evidence-stack.md Questions assigned must be 'Which approach is viable?'",
+                "evidence-pitfalls.md Questions assigned must be 'Which approach is viable?'",
+                "evidence-stack.md finding has invalid Confidence: medium (code read, not executed)",
+                "evidence-pitfalls.md finding has invalid Confidence: medium-high",
+                "evidence-stack.md finding Claim still contains the placeholder <type>",
+            ):
+                self.assertIn(fragment, message)
+
     def test_research_handoff_rejects_an_unassigned_intent_question(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
