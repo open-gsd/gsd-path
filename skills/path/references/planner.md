@@ -85,6 +85,13 @@ plan order above, which still keeps plan-invalidating risk in wave 1.
 - Make `files` exhaustive, including imports, routes, generated artifacts,
   tests, and wiring. Require disjoint files for same-wave tasks that are not
   dependency-ordered. A declared directory overlaps every path below it.
+- Before naming `files`, search for each kind that pins or consumes the
+  behaviour this task changes: tests that assert the old value; test mocks
+  or factories of a changed export; non-code readers, such as compile-time
+  file includes, fixture or golden files, and runtime file reads; closed
+  vocabularies (enums, schema allow-lists) and build manifests; and shared
+  test seeding helpers. List every match this task must change. Strict
+  `files` is unchanged: a coder still may not touch a path the plan omits.
 - Write an Interface contract in every task: `None` for independent tasks;
   for any tasks that exchange a symbol, signature, schema, endpoint, file
   format, or path, the exact shapes both sides code against — identical text
