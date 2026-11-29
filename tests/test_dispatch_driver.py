@@ -3431,7 +3431,9 @@ class DispatchDriverTests(unittest.TestCase):
         started = root.parent / "started"
         process = subprocess.Popen(
             [sys.executable, "-B", str(SCRIPT), "verify", "--repo", str(root), "--task-id", "T001"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            # A shell's background job ignores SIGINT and passes that on, so set the normal action.
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         self.addCleanup(process.wait)
         deadline = time.monotonic() + 30
         while not started.exists():
