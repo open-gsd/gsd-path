@@ -59,7 +59,7 @@ costs the run.
    There is no exception for imports, routes, generated files, or wiring.
 4. Run Verify. A member task's brief has no `Verify command:` line: run the
    Verify text by hand, exactly as written, in your worktree root, and skip
-   the rest of this step up to "Fix failures". For another task, use the
+   the text from here to "Never reauthorize". For another task, use the
    exact `Verify command:` line from your brief. It runs the Verify text in a
    temporary worktree with the files and index that landing would verify,
    including new, changed, deleted, and undeclared files. Your worktree does
