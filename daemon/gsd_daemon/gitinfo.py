@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from typing import Optional, Tuple
@@ -15,6 +16,8 @@ def _git(root: str, *args: str) -> Optional[str]:
             text=True,
             timeout=2,
             check=False,
+            # A background read must not hold index.lock against an agent's Git write.
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
         )
     except (OSError, subprocess.SubprocessError):
         return None

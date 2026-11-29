@@ -225,6 +225,39 @@ class WatcherTests(unittest.TestCase):
         watcher.poll_once(scan_sessions=False)
         self.assertEqual(len(calls), 7)
 
+    def test_poll_does_not_take_the_index_lock(self) -> None:
+        # Git writes a refreshed index only while it holds index.lock, so an
+        # unchanged index shows that the poll cannot block an agent's git add.
+        import os
+        from unittest import mock
+        make_project(self.project)
+        runtime = self.project / ".gsd-path" / "runtime" / "pipeline_state.py"
+        runtime.parent.mkdir(parents=True)
+        runtime.write_text(
+            "import subprocess, sys\n"
+            "subprocess.run(['git', '-C', sys.argv[-1], 'status', '--porcelain'], check=True)\n",
+            encoding="utf-8")
+        self.git("init", "-b", "gsd-path/M001")
+        self.git("config", "user.email", "test@example.test")
+        self.git("config", "user.name", "Test")
+        self.git("add", ".")
+        self.git("commit", "-m", "base")
+        (self.project / "untracked").write_text("x\n", encoding="utf-8")
+        os.utime(runtime, (1_000_000_000, 1_000_000_000))  # stale index stat data, same content
+        index = self.project / ".git" / "index"
+        before = index.read_bytes()
+        inherited = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "status.showUntrackedFiles",
+                     "GIT_CONFIG_VALUE_0": "no"}
+        watcher = self.watcher()
+        with mock.patch.dict(os.environ, inherited):
+            os.environ.pop("GIT_OPTIONAL_LOCKS", None)
+            watcher.poll_once(scan_sessions=False)
+        self.assertEqual(index.read_bytes(), before)
+        # The rest of the environment still reaches Git: it hides the untracked file.
+        self.assertIs(watcher.projects[str(self.project)].git["dirty"], False)
+        self.git("status", "--porcelain")
+        self.assertNotEqual(index.read_bytes(), before)  # a locking status would have written it
+
     def test_reprobes_when_ship_writes_the_member_close_journal(self) -> None:
         # The journal lives in the Git common dir and ship never touches .project for it.
         import json
