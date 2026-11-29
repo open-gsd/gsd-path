@@ -22,7 +22,7 @@ test-only changes are not listed; the Git history has them.
 - At define, ask where each success criterion's evidence runs. When the verifier cannot reach it, the user restates the criterion, holds it out, or accepts the risk. There is no new table and no new gate.
 
 ### Fixed
-- Open a lookahead track with `pipeline_state.py open-lookahead`. The router asked for a direct `.project/next` write, and the guard denies that write, so no helper could create the track.
+- Open a lookahead track with `pipeline_state.py open-lookahead`. The router asked for a direct `.project/next` write, and the guard denies that write, so no helper could create the track. The command also works from a pinned runtime, and a retry adopts the real, empty `.project/next` that an interrupted open leaves.
 - Check a backticked `path:line`, `path:line-line`, or `path:line:column` citation in a task brief against the path, so a missing file is not skipped when the citation includes a location.
 - Warn, in the brief-lint JSON and without changing the exit code, when a task Verify has more than one command and does not stop at the first failure (`set -e` or steps joined with `&&`). The Verify still runs as written.
 - Let routing continue after a milestone is abandoned when a closed build recovery on the same branch belongs to that milestone.

@@ -450,12 +450,17 @@ create `.project/next` or write its STATE.md directly:
 ```text
 python3 <absolute-bundled-pipeline_state.py> open-lookahead \
   --repo <absolute-primary-root> \
-  --milestone <selector milestone slug>
+  --milestone <selector milestone slug> \
+  --template <absolute-skill-dir>/templates/state.md
 ```
 
-The helper reruns classification, requires `next/` to be absent, creates it as
-a real directory, classifies again, and writes `.project/next/STATE.md` from
-the local [state template](templates/state.md): `phase: inspect`, `status:
+`<absolute-skill-dir>` is the directory of this skill, also when the helper
+runs from a selected runtime: a runtime has no templates. The helper reruns
+classification and requires `next/` to be absent, or to be the real, empty
+directory that an interrupted open leaves. It refuses a symlink, a file, or a
+directory with any content. It creates an absent `next/` as a real directory,
+classifies again, and writes `.project/next/STATE.md` from the local
+[state template](templates/state.md): `phase: inspect`, `status:
 active`, the accepted slug, `branch: null`, `archive: null`, the active
 project's `integration_default` in both integration mode fields, and
 `integration_source: default`. It copies `default_branch` from the active

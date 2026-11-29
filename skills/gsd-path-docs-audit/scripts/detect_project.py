@@ -1398,7 +1398,7 @@ def _rollback_lookahead_directory(project_fd: int, next_status: os.stat_result) 
 
 def _publish_new_file(dir_fd: int, directory: Path, payload: bytes) -> None:
     """Publish STATE.md as a new regular file inside the directory held by dir_fd."""
-    create = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_BINARY", 0)
+    create = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_BINARY", 0)
     state_fd = None
     created_status = None
     created_name = STATE_TEMP_NAME
@@ -1479,8 +1479,6 @@ def _publish_lookahead_posix(root: Path, content: str, reclassify: Callable[[], 
     flags = directory_flags()
     project = root / ".project"
     next_path = project / "next"
-    if lstat_evidence(next_path, missing_ok=True) is not None:
-        raise DetectError("lookahead track is not absent: .project/next")
     root_status = lstat_evidence(root, missing_ok=False)
     project_status = lstat_evidence(project, missing_ok=False)
     if project_status is None or is_link_like(project, project_status) or not stat.S_ISDIR(
@@ -1489,6 +1487,7 @@ def _publish_lookahead_posix(root: Path, content: str, reclassify: Callable[[], 
         raise DetectError("cannot create a lookahead track through a non-directory .project")
     root_fd = project_fd = next_fd = None
     next_status = None
+    created = False
     try:
         try:
             root_fd = os.open(root, flags)
@@ -1514,15 +1513,10 @@ def _publish_lookahead_posix(root: Path, content: str, reclassify: Callable[[], 
             raise DetectError(".project changed while opening the lookahead track")
         lock_exclusive(project_fd)
         try:
-            os.stat("next", dir_fd=project_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
-            raise DetectError("lookahead track is not absent: .project/next")
-        try:
             os.mkdir("next", dir_fd=project_fd)
-        except FileExistsError as error:
-            raise DetectError("lookahead track is not absent: .project/next") from error
+            created = True
+        except FileExistsError:
+            pass  # A crash before STATE.md leaves an empty directory to adopt.
         except OSError as error:
             raise DetectError(f"cannot create lookahead track: {error}") from error
         named_next = os.stat("next", dir_fd=project_fd, follow_symlinks=False)
@@ -1537,6 +1531,8 @@ def _publish_lookahead_posix(root: Path, content: str, reclassify: Callable[[], 
         if not stat.S_ISDIR(opened_next.st_mode) or not os.path.samestat(named_next, opened_next):
             raise DetectError("lookahead track changed while opening")
         lock_exclusive(next_fd)
+        if not created and listdir_anchored(next_fd):
+            raise DetectError("lookahead track is not absent or empty: .project/next")
         if reclassify() != "owned":
             raise DetectError("project classifier verdict is not owned")
         current_next = os.stat("next", dir_fd=project_fd, follow_symlinks=False)
@@ -1546,12 +1542,12 @@ def _publish_lookahead_posix(root: Path, content: str, reclassify: Callable[[], 
             or not os.path.samestat(opened_next, current_next)
         ):
             raise DetectError("lookahead track changed after classification")
-        if project_entries(next_fd, next_path) not in (set(), {STATE_TEMP_NAME}):
+        if project_entries(next_fd, next_path):
             raise DetectError("lookahead track is not empty")
         _publish_new_file(next_fd, next_path, payload)
         next_status = None
     except BaseException as error:
-        if project_fd is not None and next_status is not None:
+        if created and project_fd is not None and next_status is not None:
             try:
                 _rollback_lookahead_directory(project_fd, next_status)
             except DetectError as rollback_error:
@@ -1570,10 +1566,9 @@ def _publish_lookahead_windows(root: Path, content: str, reclassify: Callable[[]
     payload = content.encode("utf-8")
     project = root / ".project"
     next_path = project / "next"
-    if lstat_evidence(next_path, missing_ok=True) is not None:
-        raise DetectError("lookahead track is not absent: .project/next")
     root_fd = project_fd = next_fd = state_fd = None
     next_status = None
+    created = False
     delete_state = False
     with _common.directory_mutex(project):
         try:
@@ -1598,13 +1593,23 @@ def _publish_lookahead_windows(root: Path, content: str, reclassify: Callable[[]
                     project_fd, "next", _DIRECTORY_ACCESS, _PIN_SHARE,
                     _FILE_CREATE, _FILE_DIRECTORY_FILE,
                 )
-            except FileExistsError as error:
-                raise DetectError("lookahead track is not absent: .project/next") from error
+                created = True
+            except FileExistsError:
+                # A crash before STATE.md leaves an empty directory to adopt.
+                try:
+                    next_fd = win.open_relative(
+                        project_fd, "next", _DIRECTORY_ACCESS, _PIN_SHARE,
+                        _FILE_OPEN, _FILE_DIRECTORY_FILE,
+                    )
+                except OSError as error:
+                    raise DetectError(f"cannot open lookahead track: {error}") from error
             except OSError as error:
                 raise DetectError(f"cannot create lookahead track: {error}") from error
             next_status = os.fstat(next_fd)
             if is_link_like(next_path, next_status) or not stat.S_ISDIR(next_status.st_mode):
                 raise DetectError("lookahead track is not a real directory")
+            if not created and os.listdir(next_path):
+                raise DetectError("lookahead track is not absent or empty: .project/next")
             if reclassify() != "owned":
                 raise DetectError("project classifier verdict is not owned")
             current_next = lstat_evidence(next_path, missing_ok=False)
@@ -1613,12 +1618,12 @@ def _publish_lookahead_windows(root: Path, content: str, reclassify: Callable[[]
                 or not os.path.samestat(next_status, current_next)
             ):
                 raise DetectError("lookahead track changed after classification")
-            if windows_project_entries(next_path) not in (set(), {STATE_TEMP_NAME}):
+            if windows_project_entries(next_path):
                 raise DetectError("lookahead track is not empty")
             try:
                 state_fd = win.open_relative(
                     next_fd, STATE_TEMP_NAME, _GENERIC_READ | _GENERIC_WRITE | _DELETE,
-                    0, _FILE_OPEN_IF, _FILE_NON_DIRECTORY_FILE,
+                    0, _FILE_CREATE, _FILE_NON_DIRECTORY_FILE,
                 )
             except OSError as error:
                 raise DetectError(f"cannot reserve temporary STATE.md: {error}") from error
@@ -1667,7 +1672,7 @@ def _publish_lookahead_windows(root: Path, content: str, reclassify: Callable[[]
             close_file_descriptors(state_fd, next_fd)
             state_fd = None
             next_fd = None
-            if next_status is not None:
+            if created and next_status is not None:
                 current = lstat_evidence(next_path, missing_ok=True)
                 if (
                     current is not None
@@ -1693,9 +1698,11 @@ def _publish_lookahead_windows(root: Path, content: str, reclassify: Callable[[]
 def publish_lookahead_state(root: Path, content: str, reclassify: Callable[[], str]) -> None:
     """Create a real `.project/next/STATE.md` without following a symlink.
 
-    `reclassify` runs after the directory exists and before STATE.md is
-    published. It must return `owned`. Any other result, or any error, removes
-    the directory this call created.
+    An existing `.project/next` is adopted only when it is a real, empty
+    directory, which a crash before STATE.md leaves behind. `reclassify` runs
+    after the directory exists and before STATE.md is published. It must return
+    `owned`. Any other result, or any error, removes the directory this call
+    created, and leaves an adopted one in place.
     """
     root = root.resolve()
     if ANCHORED_STATE_CREATE_SUPPORTED:

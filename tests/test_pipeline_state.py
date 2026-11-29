@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import shlex
 import subprocess
 import shutil
 import sys
@@ -1003,6 +1004,161 @@ class PipelineStateTests(unittest.TestCase):
                 with self.assertRaisesRegex(pipeline_state.PipelineStateError, "not owned"):
                     pipeline_state.open_lookahead(repo, "second")
             self.assertFalse((project / "next").exists())
+
+    def lookahead_repo(self) -> Path:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        repo = Path(temporary.name).resolve() / "repo"
+        project = repo / ".project"
+        project.mkdir(parents=True)
+        run_git(repo, "init", "-q", "-b", "main")
+        (project / "STATE.md").write_bytes(
+            state_text(
+                milestone="first", phase="build", status="active", branch="gsd-path/M001",
+            ).encode("utf-8"),
+        )
+        (project / "ROADMAP.md").write_bytes(
+            roadmap_text().replace("Status: shipped\n", "Status: active\n", 1).encode("utf-8"),
+        )
+        return repo
+
+    def test_documented_open_lookahead_command_runs_from_a_pinned_runtime(self) -> None:
+        from scripts import runtime_store
+
+        package = Path(__file__).resolve().parents[1]
+        skill = package / "skills" / "gsd-path"
+        prefix = "python3 <absolute-bundled-pipeline_state.py> open-lookahead"
+        command = next(
+            block
+            for section in (skill / "SKILL.md").read_text(encoding="utf-8").split("```text\n")[1:]
+            for block in [section.split("```", 1)[0].strip()]
+            if block.startswith(prefix)
+        )
+        repo = self.lookahead_repo()
+        home = repo.parent / "home"
+        home.mkdir()
+        with mock.patch.dict("os.environ", {"HOME": str(home), "USERPROFILE": str(home)}):
+            pin = runtime_store.publish(package)
+            helper = home / ".gsd-path" / "runtimes" / pin["digest"] / "pipeline_state.py"
+            for placeholder, value in (
+                ("<absolute-bundled-pipeline_state.py>", helper),
+                ("<absolute-primary-root>", repo),
+                ("<absolute-skill-dir>", skill),
+            ):
+                command = command.replace(placeholder, shlex.quote(value.as_posix()))
+            command = command.replace("<selector milestone slug>", "second")
+            arguments = shlex.split(command.replace("\\\n", " "))
+            self.assertFalse([value for value in arguments if "<" in value])
+            result = subprocess.run(
+                [sys.executable, "-B", *arguments[1:]],
+                cwd=repo, capture_output=True, encoding="utf-8", errors="replace",
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        opened = pipeline_state.load_state(repo, ".project/next")[0]
+        self.assertEqual((opened.milestone, opened.phase), ("second", "inspect"))
+
+    def test_open_lookahead_retries_after_a_crash_before_state_is_written(self) -> None:
+        repo = self.lookahead_repo()
+        next_root = repo / ".project" / "next"
+        crash = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "from scripts import detect_project, pipeline_state\n"
+            "real, calls = detect_project.classify, []\n"
+            "def classify(root):\n"
+            "    calls.append(root)\n"
+            "    if len(calls) == 2:\n"
+            "        os._exit(9)\n"
+            "    return real(root)\n"
+            "detect_project.classify = classify\n"
+            "pipeline_state.open_lookahead(Path(sys.argv[1]), 'second')\n"
+        )
+        crashed = subprocess.run(
+            [sys.executable, "-B", "-c", crash, str(repo)],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True, encoding="utf-8", errors="replace",
+        )
+        self.assertEqual(crashed.returncode, 9, crashed.stderr)
+        self.assertEqual(list(next_root.iterdir()), [])
+
+        result = pipeline_state.open_lookahead(repo, "second")
+
+        self.assertEqual(result["status"], "opened")
+        self.assertEqual([path.name for path in next_root.iterdir()], ["STATE.md"])
+
+    def test_open_lookahead_refuses_to_adopt_anything_but_an_empty_directory(self) -> None:
+        for name in ("STATE.md", detect_project.STATE_TEMP_NAME, "notes.md", ".DS_Store"):
+            with self.subTest(content=name):
+                repo = self.lookahead_repo()
+                # Even ignored OS junk counts as content.
+                (repo / ".git" / "info" / "exclude").write_bytes(b".DS_Store\n")
+                content = repo / ".project" / "next" / name
+                content.parent.mkdir()
+                content.write_bytes(b"partial")
+                with self.assertRaises(pipeline_state.PipelineStateError):
+                    pipeline_state.open_lookahead(repo, "second")
+                self.assertEqual(content.read_bytes(), b"partial")
+                self.assertEqual(list(content.parent.iterdir()), [content])
+
+        repo = self.lookahead_repo()
+        next_root = repo / ".project" / "next"
+        next_root.write_bytes(b"file")
+        with self.assertRaises(pipeline_state.PipelineStateError):
+            pipeline_state.open_lookahead(repo, "second")
+        self.assertEqual(next_root.read_bytes(), b"file")
+
+        # The publisher refuses links and files itself, without the classifier.
+        with self.assertRaises(detect_project.DetectError):
+            detect_project.publish_lookahead_state(repo, "text", lambda: "owned")
+        self.assertEqual(next_root.read_bytes(), b"file")
+        next_root.unlink()
+        elsewhere = repo / "elsewhere"
+        elsewhere.mkdir()
+        next_root.symlink_to(elsewhere, target_is_directory=True)
+        with self.assertRaises(detect_project.DetectError):
+            detect_project.publish_lookahead_state(repo, "text", lambda: "owned")
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.assertTrue(next_root.is_symlink())
+
+    def test_open_lookahead_keeps_every_precondition_for_an_empty_directory(self) -> None:
+        for label, old, new, milestone, reason in (
+            ("phase", "phase: build", "phase: plan", "second", "build/active"),
+            ("milestone", "", "", "first", "not the next eligible"),
+        ):
+            with self.subTest(precondition=label):
+                repo = self.lookahead_repo()
+                state = repo / ".project" / "STATE.md"
+                state.write_bytes(state.read_bytes().replace(old.encode(), new.encode(), 1))
+                next_root = repo / ".project" / "next"
+                next_root.mkdir()
+                with self.assertRaisesRegex(pipeline_state.PipelineStateError, reason):
+                    pipeline_state.open_lookahead(repo, milestone)
+                self.assertEqual(list(next_root.iterdir()), [])
+
+    def test_open_lookahead_never_overwrites_content_that_appears_before_the_write(self) -> None:
+        for name in (detect_project.STATE_TEMP_NAME, "STATE.md", "notes.md"):
+            with self.subTest(content=name):
+                repo = self.lookahead_repo()
+                next_root = repo / ".project" / "next"
+                next_root.mkdir()
+
+                def reclassify() -> str:
+                    (next_root / name).write_bytes(b"other writer")
+                    return "owned"
+
+                with self.assertRaisesRegex(detect_project.DetectError, "not empty"):
+                    detect_project.publish_lookahead_state(repo, "text", reclassify)
+                self.assertEqual((next_root / name).read_bytes(), b"other writer")
+                self.assertEqual([path.name for path in next_root.iterdir()], [name])
+
+    def test_open_lookahead_keeps_an_adopted_directory_when_reclassification_fails(self) -> None:
+        repo = self.lookahead_repo()
+        next_root = repo / ".project" / "next"
+        next_root.mkdir()
+        with self.assertRaisesRegex(detect_project.DetectError, "not owned"):
+            detect_project.publish_lookahead_state(repo, "text", lambda: "orphan")
+        self.assertEqual(list(next_root.iterdir()), [])
 
     def test_validate_accepts_initial_lookahead_inspect_state(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
