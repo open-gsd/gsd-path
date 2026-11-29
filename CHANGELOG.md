@@ -14,11 +14,18 @@ test-only changes are not listed; the Git history has them.
 ## [Unreleased]
 
 ### Added
+- Ship a filled-in passing wave review, final review, and gap review under `templates/examples/`, and check them with `check_handoffs`.
 - Remove a member repository with `members.py remove`, and change a member's integration mode with `members.py set-integration`.
 - Roll back a pull-request milestone that awaits merge when a required forge check fails, with `archive_milestone.py abandon-integration`: it closes the PR unmerged, rewinds the bound branch, and routes the failing check to patch planning so the milestone re-ships.
 
+### Changed
+- At define, ask where each success criterion's evidence runs. When the verifier cannot reach it, the user restates the criterion, holds it out, or accepts the risk. There is no new table and no new gate.
+
 ### Fixed
 - On a closed milestone, allow read-only commands the guard was treating as new work: a `|` inside quotes, `date` and `ps`, `2>&1`, `git fetch --quiet`, a redirect whose target is outside the repository, and a `$(...)` that runs after `cd` to a directory outside the repository. Writes into the milestone, `date --set`, and `gh` stay denied.
+- Check a backticked `path:line`, `path:line-line`, or `path:line:column` citation in a task brief against the path, so a missing file is not skipped when the citation includes a location.
+- Warn, in the brief-lint JSON and without changing the exit code, when a task Verify has more than one command and does not stop at the first failure (`set -e` or steps joined with `&&`). The Verify still runs as written.
+- Let routing continue after a milestone is abandoned when a closed build recovery on the same branch belongs to that milestone.
 - Link the installed `WORKFLOW.md` to GitHub so its links resolve in consuming projects. Existing installs keep their copy; see [UPDATE.md](UPDATE.md) to adopt it.
 - Land and recover tasks that declare non-ASCII paths, such as `docs/4-决策/x.md`, without a `core.quotePath` workaround.
 - Let a parallel task coder delete files in a dispatched task worktree when the hook runs from the primary checkout, and accept non-ASCII literal paths in guarded delete and move commands.
