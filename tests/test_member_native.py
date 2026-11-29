@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 import tests.test_member_landing as landing
+from tests.test_dispatch_driver import tree_state
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -163,6 +164,27 @@ class NativeMemberDispatchTests(unittest.TestCase):
         with Path(active["copy"]).open("a", encoding="utf-8") as copy:
             copy.write(f"- coder: wrote {content.strip()}\n")
         return active
+
+    def test_verify_refuses_a_host_dispatched_member_task_before_it_changes_anything(self) -> None:
+        ran = self.coordinator.parent / "verify-ran"
+        task = self.coordinator / landing.TASK_FILE
+        task.write_text(task.read_text(encoding="utf-8").replace(
+            "grep -q v2 app.py", f"touch '{ran.as_posix()}' made.txt\ngrep -q v2 app.py"), encoding="utf-8")
+        git(self.coordinator, "commit", "-qam", "plan: T001 Verify writes files")
+        verify = ("dispatch_driver.py", "verify", "--repo", str(self.coordinator), "--task-id", "T001")
+
+        def refused(*trees: Path) -> None:
+            for extra in ((), ("--with-regressions",)):
+                before = tree_state(*trees)
+                result = call(*verify, *extra)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("is a member task; verify does not run member tasks", json.loads(result.stdout)["reason"])
+                self.assertEqual(tree_state(*trees), before)
+                self.assertFalse(ran.exists())
+
+        refused(self.coordinator, self.member)  # before the activation
+        sidecar = Path(self.attempt("v2\n")["worktree"])
+        refused(self.coordinator, self.member, sidecar)
 
     def retire(self, *extra: str) -> subprocess.CompletedProcess:
         return call("isolation.py", "retire-member-task", "--repo", str(self.coordinator), "--member", "web",

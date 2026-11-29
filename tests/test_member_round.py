@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -285,6 +286,59 @@ class MemberRoundTests(unittest.TestCase):
         self.assertEqual(git(self.root, "show", "HEAD:tests/test_app.py", check=False), "")
         self.assertEqual(git(self.member, "branch", "--show-current"), "main")
         self.assertEqual(git(self.member, "branch", "--list", "gsd-path-task/demo-T002"), "")
+
+    def test_verify_refuses_a_round_dispatched_member_task_and_its_brief_has_no_command(self) -> None:
+        signals = self.root.parent / "signals"
+        signals.mkdir()
+        coder = self.root.parent / "waiting_coder.py"
+        coder.write_text(
+            "import re, subprocess, sys, time\nfrom pathlib import Path\n"
+            "brief = sys.stdin.buffer.read()\n"
+            "task = re.search(rb'GSD Path task (T\\d+)', brief).group(1).decode()\n"
+            f"signals = Path({str(signals)!r})\n"
+            "(signals / task).touch()\n"
+            "while not (signals / 'proceed').exists():\n    time.sleep(0.1)\n"
+            f"raise SystemExit(subprocess.run([sys.executable, {str(self.root / 'fake_coder.py')!r}], input=brief)"
+            ".returncode)\n", encoding="utf-8")
+        self.addCleanup((signals / "proceed").touch)
+        env = dict(os.environ, FAKE_MODE="ready", GSD_PATH_WORKTREE_ROOT=str(self.workspace))
+
+        def run(*arguments: str) -> dict:
+            completed = subprocess.run([sys.executable, "-B", str(SCRIPT), *arguments, "--repo", str(self.root)],
+                                       capture_output=True, encoding="utf-8", errors="replace", env=env,
+                                       stdin=subprocess.DEVNULL)
+            self.assertTrue(completed.stdout.strip(), completed.stderr)
+            return json.loads(completed.stdout)
+
+        round_ = ("round", "--wave", "1", "--child-command", f"{sys.executable} {coder}", "--role-brief",
+                  str(ROLE_BRIEF), "--task-template", str(TASK_TEMPLATE))
+        started = run(*round_)
+        self.assertEqual(len(started["dispatched"]), 2, started)
+        deadline = time.monotonic() + 30
+        while len(list(signals.glob("T*"))) < 2:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        states = {state["task_id"]: state for state in dispatch_driver.latest_states(
+            dispatch_driver.records_root(self.root))}
+        self.assertEqual((states["T001"]["mode"] != "member", states["T002"]["mode"]), (True, "member"))
+        briefs = {task: Path(state["_path"]).with_name("brief.md").read_text(encoding="utf-8")
+                  for task, state in states.items()}
+        self.assertIn("Verify command: ", briefs["T001"])
+        self.assertNotIn("Verify command:", briefs["T002"])
+        self.assertNotIn("dispatch_driver.py", briefs["T002"])
+
+        trees = (self.root, self.member, Path(states["T002"]["worktree"]))
+        before = driver_tests.tree_state(*trees)
+        for extra in ((), ("--with-regressions",)):
+            refused = run("verify", "--task-id", "T002", *extra)
+            self.assertEqual(refused["status"], "blocked", refused)
+            self.assertIn("is a member task; verify does not run member tasks", refused["reason"])
+            self.assertEqual(driver_tests.tree_state(*trees), before)
+
+        (signals / "proceed").touch()
+        finished = run(*round_, "--wait", "60")  # landing does not change
+        self.assertEqual(finished["status"], "done", finished)
+        self.assertEqual(sorted(item["mode"] for item in finished["landed"])[0], "member")
 
     def test_failed_member_verify_clears_authorization_and_lands_nothing(self) -> None:
         env_mode = os.environ.get("FAKE_MODE")

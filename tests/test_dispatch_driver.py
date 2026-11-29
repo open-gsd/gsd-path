@@ -162,6 +162,20 @@ FAKE_PANELIST = textwrap.dedent(
 )
 
 
+def tree_state(*trees: Path) -> list:
+    """Everything that a verify must not change: refs, worktrees, ledgers, live files and live indexes."""
+    states = []
+    for tree in trees:
+        index, common = (Path(run_git(tree, "rev-parse", "--path-format=absolute", *flag).stdout.strip())
+                         for flag in (("--git-path", "index"), ("--git-common-dir",)))
+        files = [*(path for path in (common / "gsd-path").rglob("*") if path.is_file()),
+                 *(path for path in tree.rglob("*")
+                   if path.is_file() and ".git" not in path.relative_to(tree).parts)]
+        states.append((run_git(tree, "for-each-ref").stdout, run_git(tree, "worktree", "list", "--porcelain").stdout,
+                       index.read_bytes(), {str(path): path.read_bytes() for path in files}))
+    return states
+
+
 class DispatchDriverTests(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory()
@@ -3317,15 +3331,11 @@ class DispatchDriverTests(unittest.TestCase):
         return self.driver(root, "verify", "--task-id", "T001", *extra)
 
     def live_state(self, root: Path, worktree: Path) -> tuple:
-        """Everything that a verify must not change: refs, worktrees, ledgers, live files and live index."""
-        ledger = root / ".git/gsd-path"
-        index = Path(run_git(worktree, "rev-parse", "--path-format=absolute", "--git-path", "index").stdout.strip())
-        files = [*(path for path in ledger.rglob("*") if path.is_file()),
-                 *(path for tree in {root, worktree} for path in tree.rglob("*")
-                   if path.is_file() and ".git" not in path.relative_to(tree).parts)]
-        return (run_git(root, "for-each-ref").stdout, run_git(root, "worktree", "list", "--porcelain").stdout,
-                index.read_bytes(), {str(path): path.read_bytes() for path in files},
-                sorted(str(path) for path in self.verify_sidecar(root).parent.glob("*")))
+        sidecar = self.verify_sidecar(root)
+        lock = sidecar.with_name(f".{sidecar.name}.lock")
+        self.assertLessEqual(lock.stat().st_size if lock.exists() else 0, 1)  # it claims no sidecar
+        return tree_state(root, worktree), sorted(
+            str(path) for path in sidecar.parent.glob("*") if path != lock)
 
     def verify_sidecar(self, root: Path) -> Path:
         return dispatch_driver.isolation.sidecar_root(root, "verify", "task-t001-coder-verify")
@@ -3426,15 +3436,21 @@ class DispatchDriverTests(unittest.TestCase):
         self.assertEqual((code, receipt["status"], receipt["stdout"]), (4, "fail", "own\n"), receipt)
         self.assertEqual(receipt["regressions"], [])
 
-    def start_verify(self, root: Path) -> subprocess.Popen:
-        """Start a verify that waits in its Verify text, and return when that text runs."""
-        started = root.parent / "started"
-        process = subprocess.Popen(
-            [sys.executable, "-B", str(SCRIPT), "verify", "--repo", str(root), "--task-id", "T001"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    def start(self, root: Path, action: str = "verify") -> subprocess.Popen:
+        options = {} if os.name == "nt" else {
             # A shell's background job ignores SIGINT and passes that on, so set the normal action.
-            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+            "preexec_fn": lambda: signal.signal(signal.SIGINT, signal.SIG_DFL)}
+        process = subprocess.Popen(
+            [sys.executable, "-B", str(SCRIPT), action, "--repo", str(root), "--task-id", "T001"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options)
         self.addCleanup(process.wait)
+        self.addCleanup((root.parent / "proceed").touch)  # a failed test must not leave it waiting
+        return process
+
+    def start_waiting(self, root: Path, action: str = "verify") -> subprocess.Popen:
+        """Start an action that waits in its Verify text, and return when that text runs."""
+        started = root.parent / "started"
+        process = self.start(root, action)
         deadline = time.monotonic() + 30
         while not started.exists():
             self.assertLess(time.monotonic(), deadline, "the Verify text did not start")
@@ -3442,9 +3458,13 @@ class DispatchDriverTests(unittest.TestCase):
         started.unlink()
         return process
 
-    def waiting_verify(self) -> str:
+    def waiting_verify(self, sidecar: str = "*-coder-verify") -> str:
+        """A Verify that waits for `proceed` in the matching sidecar, and fails if that sidecar is damaged."""
         started, proceed = ((self.root.parent / name).as_posix() for name in ("started", "proceed"))
-        return f"echo part > partial.txt\ntouch '{started}'\ntest -e '{proceed}' || exec sleep 20"
+        return "\n".join((
+            'case "$PWD" in', f"{sidecar})", "  echo part > partial.txt", f"  touch '{started}'",
+            f"  until test -e '{proceed}'; do sleep 0.1; done", "  test -e partial.txt && test -e src/app.py",
+            "  git status --porcelain >/dev/null;;", "esac"))
 
     @unittest.skipIf(os.name == "nt", "Windows ends a process without a signal that it can handle")
     def test_verify_cleans_up_after_a_signal_and_after_a_hard_kill(self) -> None:
@@ -3453,29 +3473,90 @@ class DispatchDriverTests(unittest.TestCase):
         before = self.live_state(root, worktree)
         for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             with self.subTest(signal=number):
-                process = self.start_verify(root)
+                process = self.start_waiting(root)
                 self.assertTrue(self.verify_sidecar(root).is_dir())
                 process.send_signal(number)
                 self.assertNotEqual(process.wait(timeout=30), 0)
                 self.assertEqual(self.live_state(root, worktree), before)
 
-        process = self.start_verify(root)
+        process = self.start_waiting(root)
         process.kill()
         process.wait()
-        self.assertTrue(self.verify_sidecar(root).is_dir())  # nothing can clean up after a hard kill
+        sidecar = self.verify_sidecar(root)
+        self.assertTrue(sidecar.is_dir())  # nothing can clean up after a hard kill
+        self.assertGreater(sidecar.with_name(f".{sidecar.name}.lock").stat().st_size, 1)  # still claimed
         (root.parent / "proceed").touch()
         self.assertEqual(self.verify(root)["status"], "pass")  # the next verify removes what it left
         self.assertEqual(self.live_state(root, worktree), before)
 
-    def test_verify_does_not_delete_a_directory_that_it_does_not_own(self) -> None:
+    def test_verify_never_removes_a_path_or_worktree_that_it_did_not_make(self) -> None:
+        for kind in ("files", "empty directory", "branch worktree", "detached worktree", "missing worktree"):
+            with self.subTest(kind=kind):
+                self.root = self.root.with_name("repo-" + kind.replace(" ", "-"))
+                self.root.mkdir()
+                root = self.root
+                worktree = self.hand_dispatch_parallel(root)
+                sidecar = self.verify_sidecar(root)
+                sidecar.parent.mkdir(parents=True, exist_ok=True)
+                if kind in ("files", "empty directory"):
+                    sidecar.mkdir()
+                    if kind == "files":
+                        (sidecar / "keep.txt").write_text("keep\n", encoding="utf-8")
+                else:
+                    how = (("-b", "gsd-path-verify/task-t001-coder-verify") if kind == "branch worktree"
+                           else ("--detach",))
+                    run_git(root, "worktree", "add", "-q", *how, str(sidecar), "HEAD")
+                    if kind == "missing worktree":
+                        shutil.rmtree(sidecar)
+                before = self.live_state(root, worktree)
+                receipt = self.verify(root)
+                self.assertEqual(receipt["status"], "blocked", receipt)
+                self.assertIn("did not make", receipt["reason"])
+                self.assertEqual(self.live_state(root, worktree), before)
+                self.assertEqual(sidecar.is_dir(), kind != "missing worktree")
+
+    def test_a_verify_and_a_finish_do_not_harm_each_other(self) -> None:
+        cases = itertools.product(("serial", "parallel"), ("verify", "finish"))
+        for number, (mode, waits) in enumerate(cases):
+            with self.subTest(mode=mode, waits=waits):
+                case = self.root.parent / f"case-{number}"
+                case.mkdir()
+                self.root = case / "repo"
+                command = self.waiting_verify("*-coder-verify" if waits == "verify" else "*-t001-verify")
+                root, worktree = self.dispatch_mode(mode, command)
+                self.assertEqual(root.parent, case)
+                process = self.start_waiting(root, waits)
+                if waits == "verify":  # the whole landing runs, and retires its sidecars, during the verify
+                    self.assertTrue(self.verify_sidecar(root).is_dir())
+                    self.assertEqual(self.driver(root, "finish", "--task-id", "T001")["status"], "landed")
+                    self.assertTrue(self.verify_sidecar(root).is_dir())
+                else:  # the whole verify runs, and cleans up, during the landing
+                    self.assertEqual(self.verify(root)["status"], "pass")
+                    self.assertFalse(self.verify_sidecar(root).exists())
+                self.assertIsNone(process.poll())
+                (case / "proceed").touch()
+                self.assertEqual(process.wait(timeout=60), 0)
+                self.assertEqual(run_git(root, "show", "HEAD:src/app.py").stdout, "print('hello')\n")
+                self.assertEqual(run_git(root, "worktree", "list", "--porcelain").stdout.count("worktree "), 1)
+                self.assertFalse(self.verify_sidecar(root).exists())
+
+    def test_a_verify_of_a_recreated_isolate_waits_for_the_running_verify(self) -> None:
         root = self.root
-        self.hand_dispatch_parallel(root)
-        foreign = self.verify_sidecar(root) / "keep.txt"
-        foreign.parent.mkdir(parents=True)
-        foreign.write_text("keep\n", encoding="utf-8")
-        receipt = self.verify(root)
-        self.assertEqual(receipt["status"], "blocked", receipt)
-        self.assertEqual(foreign.read_text(encoding="utf-8"), "keep\n")
+        worktree = self.hand_dispatch_parallel(root, self.waiting_verify())
+        first = self.start_waiting(root)
+        # The same path, but a new directory: a lock on the old directory does not hold here.
+        old = worktree.with_name("old-isolate")
+        worktree.rename(old)
+        shutil.copytree(old, worktree, symlinks=True)
+        shutil.rmtree(old)
+        second = self.start(root)
+        time.sleep(2)
+        self.assertIsNone(first.poll())
+        self.assertIsNone(second.poll())
+        self.assertTrue((self.verify_sidecar(root) / "partial.txt").is_file())
+        (root.parent / "proceed").touch()
+        self.assertEqual((first.wait(timeout=60), second.wait(timeout=60)), (0, 0))
+        self.assertFalse(self.verify_sidecar(root).exists())
 
     def test_two_verifies_of_one_task_do_not_share_a_sidecar(self) -> None:
         root = self.root
@@ -3569,6 +3650,7 @@ class DispatchDriverTests(unittest.TestCase):
                 results = [json.loads(path.read_text()) for path in sorted(out.glob("*.json"))]
                 self.assertEqual(len(results), 2)
                 for task, result in zip(("T001", "T002"), results):
+                    self.assertIn(" ", shlex.split(result["command"])[1])  # the driver path has a space
                     self.assertEqual(result["code"], 0, result)
                     receipt = json.loads(result["out"])
                     self.assertEqual((receipt["task"], receipt["status"]), (task, "pass"))

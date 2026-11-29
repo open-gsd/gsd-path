@@ -510,8 +510,9 @@ def brief_text(state: Dict[str, object], role_brief: Path, task_template: Path, 
         f"WORKFLOW.md: {workflow if workflow.exists() else 'absent'}",
         f"Recorded base: {state['base']}",
         # This driver, never a pinned runtime: a runtime does not ship the driver.
-        "Verify command: " + shlex.join([sys.executable, str(Path(__file__).resolve()), "verify",
-                                         "--repo", str(primary), "--task-id", str(task_id)]),
+        *([] if state["mode"] == "member" else ["Verify command: " + shlex.join(
+            [sys.executable, str(Path(__file__).resolve()), "verify",
+             "--repo", str(primary), "--task-id", str(task_id)])]),
         f"Dispatch mode: {state['mode']} ("
         + ("the primary worktree on the bound branch" if state["mode"] == "serial"
            else f"an isolated worktree of member {state['member']}; never touch the member team's "
@@ -682,21 +683,34 @@ def coder_sidecar(primary: Path, state: Dict[str, object]) -> Iterator[Path]:
     """A temporary detached sidecar with the files and index that landing would verify.
 
     Landing's own sidecar needs a branch, and a coder's `verify` must not create a ref.
-    Only a hard kill can leave this sidecar; the task's next `verify` removes it.
+    A lock file beside the sidecar allows one `verify` of the task at a time, also when its
+    isolate was recreated. The file has content only while a `verify` claims the sidecar, so
+    content without a lock holder means a hard kill: the next `verify` removes what it left.
     """
-    task_id, base, worktree = str(state["task_id"]), str(state["base"]), Path(str(state["worktree"]))
-    sidecar = isolation.sidecar_root(primary, "verify", f"task-{task_id.lower()}-coder-verify").resolve()
+    task_id, base = str(state["task_id"]), str(state["base"])
+    place = isolation.sidecar_root(primary, "verify", f"task-{task_id.lower()}-coder-verify")
+    sidecar = place.parent.resolve() / place.name
 
-    def remove() -> None:
-        if sidecar in isolation._registered_worktrees(primary):
-            isolation.run_git(primary, "worktree", "unlock", str(sidecar))  # a killed `worktree add` stays locked
-            isolation._remove_worktree(primary, sidecar, True)
+    with _common.exclusive_lock(sidecar.with_name(f".{sidecar.name}.lock")) as claim:
+        def remove() -> None:
+            registered = isolation._registered_worktrees(primary)
+            if sidecar in registered and registered[sidecar] is None:  # a landing sidecar or isolate has a branch
+                isolation.run_git(primary, "worktree", "unlock", str(sidecar))  # a killed `worktree add` stays locked
+                isolation._remove_worktree(primary, sidecar, True)
+            elif sidecar.is_dir() and not sidecar.is_symlink():
+                with contextlib.suppress(OSError):  # only an empty directory, from a kill before registration
+                    sidecar.rmdir()
+            claim.truncate(1)
 
-    with pipeline_state._state_lock(worktree):  # it locks the directory, so it leaves no file
-        remove()
-        try:  # Git refuses a path that has files, and remove() touches only a registered worktree
+        if claim.seek(0, os.SEEK_END) > 1:
+            remove()
+        if os.path.lexists(sidecar) or sidecar in isolation._registered_worktrees(primary):
+            raise DriverStop("verify did not make what is at its sidecar path", task=task_id, path=str(sidecar))
+        claim.write(b"\0claimed")
+        claim.flush()
+        try:
             isolation.git_output(primary, "worktree", "add", "--detach", str(sidecar), base)
-            fill_verify_sidecar(sidecar, worktree, task_id)
+            fill_verify_sidecar(sidecar, Path(str(state["worktree"])), task_id)
             yield sidecar
             if isolation.current_sha(sidecar) != base:  # landing refuses this too
                 raise DriverStop("verify sidecar HEAD changed", task=task_id)
@@ -710,11 +724,16 @@ def run_verify(command: str, cwd: Path) -> Dict[str, object]:
 
 
 def verify_task(primary: Path, task_id: str, *, with_regressions: bool = False) -> Dict[str, object]:
-    """Run a task Verify for its coder. The result is never landing evidence.
+    """Run a serial or parallel task's Verify for its coder. The result is never landing evidence.
 
-    A serial or parallel Verify runs on the files and index that landing would
-    verify. Its HEAD is detached and its path differs from landing's sidecar.
+    It runs on the files and index that landing would verify. Its HEAD is
+    detached, with no branch name, and its path differs from landing's sidecar.
+    A member landing verifies the live sidecar, so a copy cannot match it, and
+    a run in it could change it: a member task is refused.
     """
+    if task_frontmatter(primary, task_id)[1].get("repo"):
+        raise DriverStop(f"task {task_id} is a member task; verify does not run member tasks. "
+                         "Run the task's Verify text by hand", task=task_id)
     state = state_from_task(primary, task_id)
     worktree = Path(str(state["worktree"]))
     try:
@@ -724,9 +743,7 @@ def verify_task(primary: Path, task_id: str, *, with_regressions: bool = False) 
     if not command:
         raise DriverStop("task has no Verify command", task=task_id)
     regressions = build_state.regression_verifies(primary, task_id, command) if with_regressions else []
-    # A member landing has no sidecar: its Verify runs in the live member sidecar.
-    place = contextlib.nullcontext(worktree) if state["mode"] == "member" else coder_sidecar(primary, state)
-    with ended_by_signals(), place as cwd:
+    with ended_by_signals(), coder_sidecar(primary, state) as cwd:
         execution, reruns = landing_verify(command, regressions, cwd)
     failed = bool(execution["exit_code"]) or any(item["exit_code"] for item in reruns)
     result: Dict[str, object] = {
@@ -768,15 +785,17 @@ def landing_verify(command: str, regressions: List[Dict[str, object]],
     return execution, [{**item, **run_verify(str(item["command"]), cwd)} for item in regressions]
 
 
-def state_from_task(primary: Path, task_id: str) -> Dict[str, object]:
-    """A finish-able state derived from the task frontmatter alone, for coders dispatched by hand."""
-    tasks_dir = primary / ".project/tasks"
-    for task_path in sorted(tasks_dir.glob("*.md")):
+def task_frontmatter(primary: Path, task_id: str) -> Tuple[Path, Dict[str, object]]:
+    for task_path in sorted((primary / ".project/tasks").glob("*.md")):
         fields, _ = isolation.task_frontmatter(task_path.read_text(encoding="utf-8"))
         if fields and str(fields.get("id")) == task_id:
-            break
-    else:
-        raise DriverStop(f"task {task_id} has no task file")
+            return task_path, fields
+    raise DriverStop(f"task {task_id} has no task file")
+
+
+def state_from_task(primary: Path, task_id: str) -> Dict[str, object]:
+    """A finish-able state derived from the task frontmatter alone, for coders dispatched by hand."""
+    task_path, fields = task_frontmatter(primary, task_id)
     member = fields.get("repo")
     if member:
         # A member activation lives in the live copy inside its member sidecar.
@@ -2659,9 +2678,10 @@ def main(argv=None) -> int:
             "Run the task's Verify, exactly as written. For a serial or parallel "
             "task, it runs in a temporary detached worktree with the files and "
             "index that landing would verify, and the task worktree does not "
-            "change. The path and the detached HEAD differ from landing's sidecar. "
-            "A member task's Verify runs in its live sidecar, as at landing, and "
-            "can change it. After a failed parallel finish, this command is "
+            "change. Landing's sidecar has another path and is on a branch; here "
+            "HEAD is detached. So a Verify that reads its path or branch name can "
+            "give another result. A member task is refused before anything runs: "
+            "run its Verify text by hand. After a failed parallel finish, this command is "
             "unavailable until the operator reauthorizes the task. This output is "
             "not evidence and is not landing evidence. The orchestrator's rerun at "
             "landing is the evidence."

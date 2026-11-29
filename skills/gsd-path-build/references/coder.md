@@ -57,14 +57,17 @@ costs the run.
 3. Edit only paths in `files`, plus the task file's Log. A declared
    directory covers the files below it; a declared file covers only itself.
    There is no exception for imports, routes, generated files, or wiring.
-4. Run Verify with the exact `Verify command:` line from your brief. For a
-   serial or parallel task, it runs the Verify text in a temporary worktree
-   with the files and index that landing would verify, including new,
-   changed, deleted, and undeclared files. Your worktree does not change, so
-   files that Verify writes do not appear there. The temporary worktree has
-   another path and a detached HEAD. A member task's Verify runs in its live
-   sidecar and can change it. The output is not evidence, and it does not
-   decide the cause of a failure; landing reruns the command. Add
+4. Run Verify. A member task's brief has no `Verify command:` line: run the
+   Verify text by hand, exactly as written, in your worktree root, and skip
+   the rest of this step up to "Fix failures". For another task, use the
+   exact `Verify command:` line from your brief. It runs the Verify text in a
+   temporary worktree with the files and index that landing would verify,
+   including new, changed, deleted, and undeclared files. Your worktree does
+   not change, so files that Verify writes do not appear there. The temporary
+   worktree has another path than landing's and a detached HEAD, so a Verify
+   that reads its path or branch name can give another result. The output is
+   not evidence, and it does not decide the cause of a failure; landing
+   reruns the command. Add
    `--with-regressions` to also run the regression Verifies that landing
    would run; that output is not evidence either. After a failed parallel
    `finish`, this command is unavailable until the operator reauthorizes the

@@ -321,12 +321,14 @@ dispatch contract and perform steps 1–5 by hand.
    Its brief contains the absolute isolated-worktree root, coder role, task
    file, task template, and the absolute INTENT.md path in the coordinator for
    member tasks or in that worktree for coordinator tasks.
-   Also give it one `Verify command:` line with the exact command `python3
-   <absolute dispatch_driver.py> verify --repo <absolute primary> --task-id
-   <id>`. Use the driver from the installed build skill, because a pinned
-   runtime does not ship it, and the coordinator's primary, not the isolate.
-   Quote each path that has a space. The driver's own briefs already have
-   this line.
+   For a coordinator task, also give it one `Verify command:` line with the
+   exact command `python3 <absolute dispatch_driver.py> verify --repo
+   <absolute primary> --task-id <id>`. Use the driver from the installed
+   build skill, because a pinned runtime does not ship it, and the
+   coordinator's primary, not the isolate. Quote each path that has a space.
+   Never give this line to a member task's coder: the command refuses member
+   tasks, and the coder runs the Verify text by hand. The driver's own briefs
+   follow these rules.
    Generate the coder's intent view with `python3 <absolute task_context.py>
    --repo <absolute coordinator root for member tasks, otherwise isolated-worktree>
    --task <absolute live task copy for member tasks, otherwise isolated task file>` and include
