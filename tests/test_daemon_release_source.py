@@ -4,17 +4,23 @@ import hashlib
 import http.client
 import io
 import json
+import os
 import shutil
+import ssl
+import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "daemon"))
 
-from gsd_daemon import release_source
+from gsd_daemon import frameworks, release_source
 from gsd_daemon.config import Config
 from gsd_daemon.plugin import PluginManager
 from gsd_daemon.serve import serve_in_thread
@@ -45,6 +51,95 @@ def tarball(version, extra=None, links=()):
 
 def integrity(data):
     return "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode("ascii")
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs the openssl CLI to make a test certificate")
+class TlsTests(unittest.TestCase):
+    """A python.org macOS build without "Install Certificates" has no CA file or path."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        # A throwaway self-signed certificate for 127.0.0.1, made per run so no
+        # key lives in the repo. It plays both the registry's certificate and
+        # the only root in a stand-in macOS system bundle.
+        self.bundle = root / "cert.pem"
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-days", "1", "-subj", "/CN=gsd-path test registry",
+             "-addext", "subjectAltName=IP:127.0.0.1",
+             "-keyout", str(root / "key.pem"), "-out", str(self.bundle)],
+            check=True, capture_output=True)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}')
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.bundle, root / "key.pem")
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.port = server.server_address[1]
+        self.url = f"https://127.0.0.1:{self.port}/"
+
+    @contextmanager
+    def python(self, cafile=None, capath=None, environ=None, platform="darwin"):
+        paths = ssl.DefaultVerifyPaths(cafile, capath, "SSL_CERT_FILE", "", "SSL_CERT_DIR", "")
+        with mock.patch.object(release_source, "SYSTEM_CA_FILE", str(self.bundle)), \
+                mock.patch.object(release_source, "sys", mock.Mock(platform=platform)), \
+                mock.patch("ssl.get_default_verify_paths", return_value=paths), \
+                mock.patch.dict(os.environ):
+            os.environ.pop("SSL_CERT_FILE", None)
+            os.environ.pop("SSL_CERT_DIR", None)
+            os.environ.update(environ or {})
+            yield
+
+    def assert_refused(self, url, reason):
+        for fetch in (release_source.default_fetch, frameworks._fetch):
+            with self.subTest(fetch=fetch.__module__):
+                with self.assertRaises(OSError) as raised:
+                    fetch(url)
+                self.assertIn(reason, str(raised.exception))
+
+    def test_no_ca_certificates_falls_back_to_the_system_bundle(self):
+        with self.python():
+            self.assertEqual(release_source.default_fetch(self.url), b'{"ok": true}')
+            # The framework version check reads the same registry.
+            self.assertEqual(frameworks._fetch(self.url), b'{"ok": true}')
+
+    def test_fallback_still_checks_the_host_name(self):
+        # The certificate is trusted, but it names only 127.0.0.1.
+        with self.python():
+            self.assert_refused(f"https://localhost:{self.port}/", "Hostname mismatch")
+
+    def test_python_with_its_own_ca_file_or_path_does_not_trust_the_system_bundle(self):
+        # Verification stays on: a cert only the fallback bundle trusts is refused.
+        for paths in ({"cafile": "/elsewhere.pem"}, {"capath": "/elsewhere"}):
+            with self.subTest(**paths), self.python(**paths):
+                self.assert_refused(self.url, "CERTIFICATE_VERIFY_FAILED")
+
+    def test_user_ca_setting_is_not_replaced(self):
+        # Python also reports no CA file or path when the user's setting names
+        # something missing, or when SSL_CERT_DIR lists several directories.
+        for name, value in (("SSL_CERT_FILE", "/missing.pem"),
+                            ("SSL_CERT_DIR", os.pathsep.join(["/missing-a", "/missing-b"]))):
+            with self.subTest(name), self.python(environ={name: value}):
+                self.assert_refused(self.url, "CERTIFICATE_VERIFY_FAILED")
+
+    def test_only_macos_uses_the_system_bundle(self):
+        # On Windows the bundle's path would name a folder on the current drive.
+        for platform in ("win32", "linux"):
+            with self.subTest(platform), self.python(platform=platform):
+                self.assert_refused(self.url, "CERTIFICATE_VERIFY_FAILED")
 
 
 class Registry:

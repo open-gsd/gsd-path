@@ -10,6 +10,10 @@ The app has its own version and `app-v<version>` tags, separate from the
 - Re-probe a project after a commit, a worktree edit, a push of its bound branch, or a fetch of origin's default branch. The card cache used to watch only `.project` and `.gsd-path` mtimes, so a shipped milestone stayed on the pre-ship snapshot, including Refresh.
 - Project polling no longer takes Git's optional index lock, so it cannot make an agent's `git add` or `git commit` fail with "index.lock: File exists".
 - Report a runtime status that exceeds the probe timeout as "runtime status timed out after 10 s" instead of the generic unavailable reason, so a verified shipped milestone is no longer indistinguishable from a broken runtime.
+- Release and framework update checks work when the daemon runs under a
+  python.org macOS Python with no CA certificates installed. The daemon then
+  also trusts the macOS system roots (`/etc/ssl/cert.pem`), unless
+  `SSL_CERT_FILE` or `SSL_CERT_DIR` is set; certificate checks stay on.
 
 ## [0.1.3] - 2026-10-31
 
