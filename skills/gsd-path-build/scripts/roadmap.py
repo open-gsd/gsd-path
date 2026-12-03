@@ -257,6 +257,19 @@ def _entry_identity(block: dict) -> tuple:
     return block["id"], block["title"], {name: value for name, (_, value) in block["fields"].items()}
 
 
+def _contract_without_trailing_blanks(value: tuple[str, ...]) -> tuple[str, ...]:
+    """Ignore only trailing blank lines when comparing shipped entries.
+
+    Appending an entry after the final shipped entry moves the blank-line
+    separator into that block's byte range without changing its content
+    (#562). A blank-line-only drift is not an edit.
+    """
+    result = list(value)
+    while result and result[-1] == "":
+        result.pop()
+    return tuple(result)
+
+
 def reslice(before: str, candidate: str, phase: str, selected: str, amend_active: bool = False) -> str:
     old_blocks = roadmap_blocks(before)
     before_lines = before.splitlines(keepends=True)
@@ -268,7 +281,7 @@ def reslice(before: str, candidate: str, phase: str, selected: str, amend_active
         slug = normalized_slug(block["title"])
         new = milestone_block(candidate, slug)
         if status == "shipped":
-            changed = roadmap_contract(before, slug) != roadmap_contract(candidate, slug)
+            changed = _contract_without_trailing_blanks(roadmap_contract(before, slug)) != _contract_without_trailing_blanks(roadmap_contract(candidate, slug))
         elif status == "active" and amend_active:
             # Intent is not approved: the scope may change, the identity may not.
             changed = _entry_identity(block) != _entry_identity(new)
