@@ -508,8 +508,10 @@ python3 <absolute-bundled-promote-lookahead.py> select-base \
   --remote-default origin/<default_branch>
 ```
 
-When the helper returns `status: complete`, report program completion and stop;
-this means every roadmap entry is terminal (`shipped` or `abandoned`). Otherwise
+When the helper returns `status: complete`, the program is terminal: every
+roadmap entry is `shipped` or `abandoned`. Report program completion against
+CHARTER.md's program success criteria and stop — unless the user asks to
+extend the program (see Program extension below). Otherwise
 require `status: selected`, require its returned `base` to equal the exact
 fetched SHA, and use its exact returned `branch`; a mismatch or `status: none`
 blocks before branch mutation. For a single-milestone restart, use one plus the
@@ -592,6 +594,40 @@ approval checkpoint. `changed` and `unverifiable` reopen the promoted state as
 Committed archives are read-only. CHARTER.md, ROADMAP.md, program
 SYNTHESIS.md, and LESSONS.md stay active across milestones; they ship inside
 the ship commit but never archive.
+
+## Program extension
+
+A terminal program — every roadmap entry `shipped` or `abandoned` — can grow
+again through the roadmap gate (#562). Enter this flow only on the user's
+explicit extension request, and only when `select-base` returned
+`status: complete`:
+
+1. Require a recorded CHARTER correction when the requested scope is outside
+   CHARTER.md's `Full scope: in`: record the user's verbatim ruling under
+   `## Corrections` (append-only) before the roadmap gate runs; the roadmap
+   gate requires every new entry to trace to charter scope. Never amend the
+   charter silently. Ask the user for the new milestone's slug (the next
+   unused `M00N` on `.project/ROADMAP.md`).
+2. Compute the next bound branch `gsd-path/M00N` as one plus the maximum
+   milestone id on `.project/ROADMAP.md`, then run `bind-next` with that
+   branch at the exact fetched remote-default SHA (skip `select-base`, which
+   is `complete`). The helper requires the previous branch to stay at the
+   ship SHA and a clean primary worktree, as in the ordinary flow.
+3. Run `pipeline_state.py transition` expecting the complete `shipped/done`
+   state including its previous branch and archive, and set `phase: inspect`,
+   `status: active`, `milestone` to the user-approved slug, `branch:
+   gsd-path/M00N`, and `archive: null`. Record the returned base and
+   integration SHA in the event.
+4. Route to the bundled [roadmap contract](ROADMAP.md) in extension mode,
+   entered at `inspect/active`: the roadmapper appends the new milestone as
+   the single `active` entry; its approval commits ROADMAP.md (and the
+   recorded CHARTER correction) on the newly bound branch and preserves
+   `inspect/active`. A failed extension gate keeps `inspect/active`; rerun
+   the extension mode to revise.
+5. On approval, continue with the bundled [inspect contract](INSPECT.md) on
+   the same milestone — the roadmap entry is already active. The ordinary
+   define → plan → build → ship gates apply; the next ship integrates the
+   extended roadmap into the remote default.
 
 ## Rules
 

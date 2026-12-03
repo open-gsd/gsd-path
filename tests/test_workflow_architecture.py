@@ -74,15 +74,15 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(json.loads(result.stdout)["route"]["action"], "resume-checkpoint")
 
-    def repo(self, directory, phase="inspect", milestone="second"):
+    def repo(self, directory, phase="inspect", milestone="second", branch="gsd-path/M002"):
         repo = Path(directory).resolve()
-        run_git(repo, "init", "-b", "gsd-path/M002")
+        run_git(repo, "init", "-b", branch)
         run_git(repo, "config", "user.name", "Test")
         run_git(repo, "config", "user.email", "test@example.com")
         project = repo / ".project"
         project.mkdir()
         (project / "STATE.md").write_bytes(state_text(
-            phase=phase, status="active", milestone=milestone, branch="gsd-path/M002").encode("utf-8"))
+            phase=phase, status="active", milestone=milestone, branch=branch).encode("utf-8"))
         roadmap = roadmap_text().replace("Status: pending", "Status: active")
         if phase == "roadmap":
             roadmap = roadmap_text().replace("Status: shipped", "Status: abandoned").replace("Depends on: [M001]", "Depends on: []")
@@ -275,4 +275,89 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
             self.assertFalse(baseline.exists())
             self.assertIn("Status: active", (project / "ROADMAP.md").read_text(encoding="utf-8"))
             self.assertEqual(result["state"]["phase"], "inspect")
+            self.assertEqual(run_git(repo, "rev-parse", "HEAD").stdout.strip(), head)
+
+    def _extension_repo(self, directory: str) -> tuple[Path, str]:
+        """The router's extension handoff (#562): inspect/active for the new
+        milestone on the freshly bound next branch, roadmap still terminal."""
+        return self.repo(directory, "inspect", "third", branch="gsd-path/M003")
+
+    def _extend(self, repo: Path, head: str, milestone: str = "third"):
+        return subprocess.run(
+            [sys.executable, "-B", str(Path(pipeline_state.__file__)),
+             "approve", "--repo", str(repo), "--kind", "roadmap-reslice",
+             "--milestone", milestone, "--expected-head", head],
+            capture_output=True, encoding="utf-8", errors="replace",
+        )
+
+    def _extended_roadmap(self, repo: Path) -> tuple[Path, Path, str, str]:
+        """Candidate appends the new milestone as the single active entry;
+        the baseline is the terminal roadmap."""
+        roadmap = repo / ".project/ROADMAP.md"
+        baseline = repo / ".project/ROADMAP.before-reslice.md"
+        terminal = roadmap_text().replace("Status: pending", "Status: shipped")
+        extension = (
+            terminal
+            + "\n\n### M003 — third\n\nGoal: third\nDepends on: [M002]\n"
+            + "Status: active\nArchive: null\nIntegrated: null\n\n"
+            + "Open questions\n- None\n"
+        )
+        roadmap.write_bytes(extension.encode("utf-8"))
+        baseline.write_bytes(terminal.encode("utf-8"))
+        return roadmap, baseline, terminal, extension
+
+    def test_extension_reslice_commits_the_new_active_entry(self):
+        # #562: extending a terminal program appends the next milestone through
+        # the roadmap gate; the entering inspect/active state is preserved and
+        # shipped entries survive the appended block's blank-line drift.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, head = self._extension_repo(tmp)
+            roadmap, baseline, _, extension = self._extended_roadmap(repo)
+            completed = self._extend(repo, head)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            result = json.loads(completed.stdout)
+            self.assertEqual(result["status"], "approved")
+            self.assertEqual(result["kind"], "roadmap-reslice")
+            self.assertEqual(result["state"]["phase"], "inspect")
+            self.assertEqual(result["state"]["status"], "active")
+            self.assertEqual(result["state"]["milestone"], "third")
+            self.assertEqual(roadmap.read_text(encoding="utf-8"), extension)
+            self.assertEqual(extension.count("Status: active"), 1)
+            self.assertFalse(baseline.exists())
+            self.assertEqual(run_git(repo, "rev-list", "--count", head + "..HEAD").stdout.strip(), "1")
+            self.assertEqual(run_git(repo, "log", "-1", "--format=%s").stdout.strip(),
+                             "roadmap: program roadmap approved")
+            self.assertEqual(run_git(repo, "status", "--porcelain").stdout, "")
+
+    def test_extension_reslice_refuses_changed_shipped_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, head = self._extension_repo(tmp)
+            roadmap, baseline, _, extension = self._extended_roadmap(repo)
+            roadmap.write_bytes(extension.replace("Goal: first", "Goal: different").encode("utf-8"))
+            completed = self._extend(repo, head)
+            self.assertNotEqual(completed.returncode, 0)
+            self.assertIn("shipped roadmap entry changed: first", completed.stderr)
+            self.assertTrue(baseline.exists())
+            self.assertEqual(run_git(repo, "rev-parse", "HEAD").stdout.strip(), head)
+
+    def test_extension_reslice_uses_the_selected_active_milestone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, head = self._extension_repo(tmp)
+            roadmap, baseline, _, _ = self._extended_roadmap(repo)
+            completed = self._extend(repo, head, milestone="four")
+            self.assertNotEqual(completed.returncode, 0)
+            self.assertIn("roadmap re-slice must preserve the active milestone or select after abandon", completed.stderr)
+            self.assertTrue(baseline.exists())
+            self.assertEqual(run_git(repo, "rev-parse", "HEAD").stdout.strip(), head)
+
+    def test_extension_reslice_refuses_multiple_active_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, head = self._extension_repo(tmp)
+            roadmap, baseline, _, extension = self._extended_roadmap(repo)
+            second = extension + "\n\n### M004 — fourth\n\nGoal: fourth\nDepends on: [M003]\nStatus: active\nArchive: null\nIntegrated: null\n\nOpen questions\n- None\n"
+            roadmap.write_bytes(second.encode("utf-8"))
+            completed = self._extend(repo, head)
+            self.assertNotEqual(completed.returncode, 0)
+            self.assertIn("roadmap re-slice must retain the active entry", completed.stderr)
+            self.assertTrue(baseline.exists())
             self.assertEqual(run_git(repo, "rev-parse", "HEAD").stdout.strip(), head)
