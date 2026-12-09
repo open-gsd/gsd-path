@@ -717,19 +717,44 @@ def require_pull_request_identity(
     branch: str,
     ship_commit: str,
     base: str = "main",
+    *,
+    project: Optional[Path] = None,
 ) -> None:
     if pull["base"].get("ref") != base:
         raise ArchiveError(f"GitHub pull request base is not {base}")
     if pull["head"].get("ref") != branch:
         raise ArchiveError("GitHub pull request head is not the bound branch")
-    if pull["head"].get("sha") != ship_commit:
+    if pull["head"].get("sha") != ship_commit and not (
+        project is not None and merged_updated_head(project, pull, ship_commit)
+    ):
         raise ArchiveError("GitHub pull request head is not the ship commit")
     if not pull_request_head_matches_repository(pull, repository):
         raise ArchiveError("GitHub pull request head repository is not origin")
 
 
+def merged_updated_head(project: Path, pull: dict, ship_commit: str) -> bool:
+    """A merged PR's head may be the ship commit plus "Update branch" merges (#605).
+
+    Only a merged PR qualifies: a moved head on an open or unmerged PR still
+    blocks. The landing's first parent is the default-branch history the
+    update merges may bring in.
+    """
+    landing = pull.get("merge_commit_sha")
+    if pull.get("merged_at") is None or not isinstance(landing, str):
+        return False
+    default = run_git(project, "rev-parse", "--verify", "--quiet", f"{landing}^1^{{commit}}")
+    return default.returncode == 0 and _common.updated_head_problem(
+        project, ship_commit, pull["head"]["sha"], default.stdout.strip()
+    ) is None
+
+
 def find_pull_request(
-    repository: str, branch: str, ship_commit: str, base: str = "main"
+    repository: str,
+    branch: str,
+    ship_commit: str,
+    base: str = "main",
+    *,
+    project: Optional[Path] = None,
 ) -> Optional[dict]:
     pulls = require_pull_request_pages(
         github_api_json(
@@ -756,6 +781,15 @@ def find_pull_request(
                 and pull["state"] == "open"
                 and pull_request_head_matches_repository(pull, repository)
             )
+            # "Update branch" moved a merged PR's head past the ship (#605).
+            # Only the local merge proof makes it the ship PR, so an earlier
+            # PR merged from the bound branch is never matched.
+            or (
+                project is not None
+                and pull["head"].get("ref") == branch
+                and pull_request_head_matches_repository(pull, repository)
+                and merged_updated_head(project, pull, ship_commit)
+            )
         )
     ]
     if len(pulls) > 1:
@@ -763,7 +797,9 @@ def find_pull_request(
     if not pulls:
         return None
     pull = pulls[0]
-    require_pull_request_identity(repository, pull, branch, ship_commit, base)
+    require_pull_request_identity(
+        repository, pull, branch, ship_commit, base, project=project
+    )
     return pull
 
 
@@ -784,6 +820,8 @@ def update_pull_request_body(
     branch: str,
     expected_body: Optional[str] = None,
     base: str = "main",
+    *,
+    project: Optional[Path] = None,
 ) -> dict:
     expected = (
         expected_body if expected_body is not None
@@ -800,7 +838,9 @@ def update_pull_request_body(
         f"body={expected}",
     )
     updated = require_pull_request_shape(response)
-    require_pull_request_identity(repository, updated, branch, ship_commit, base)
+    require_pull_request_identity(
+        repository, updated, branch, ship_commit, base, project=project
+    )
     if updated.get("body") != expected:
         raise ArchiveError("updated GitHub pull request is missing the credit footer")
     return updated
@@ -908,6 +948,7 @@ def require_pull_request_merge(
     remote_default: str,
     *,
     allow_rebase: bool = False,
+    pull_head: Optional[str] = None,
 ) -> None:
     resolved = optional_ref(project, merge_commit)
     if resolved != merge_commit:
@@ -916,7 +957,10 @@ def require_pull_request_merge(
         run_git(project, "rev-list", "--parents", "-n", "1", merge_commit),
         "inspect pull-request merge parents",
     ).split()
-    if allow_rebase and len(parents) == 2:
+    # A PR head that "Update branch" moved past the ship commit (#605) lands
+    # only as a merge commit of that exact head, never a squash or rebase.
+    updated_head = pull_head if pull_head not in (None, ship_commit) else None
+    if allow_rebase and len(parents) == 2 and updated_head is None:
         problem = _common.rebase_landing_problem(project, ship_commit, merge_commit)
         if problem is not None:
             raise ArchiveError(
@@ -925,7 +969,11 @@ def require_pull_request_merge(
             )
     elif len(parents) != 3:
         raise ArchiveError("pull-request integration must use a two-parent merge commit")
-    elif parents[2] != ship_commit:
+    elif parents[2] != (updated_head or ship_commit) or (
+        updated_head is not None
+        and _common.updated_head_problem(project, ship_commit, updated_head, parents[1])
+        is not None
+    ):
         raise ArchiveError("pull-request merge second parent is not the ship commit")
     first_parent = archive_milestone.require_git_success(
         run_git(project, "rev-list", "--first-parent", remote_default),
@@ -1052,7 +1100,7 @@ def integrate_pull_request(
     require_github_authentication()
     repository = github_repository(project)
     base = state.default_branch
-    pull = find_pull_request(repository, branch, ship_commit, base)
+    pull = find_pull_request(repository, branch, ship_commit, base, project=project)
     if pull is None:
         publish_bound_branch(project, branch, ship_commit)
         pull = create_pull_request(
@@ -1097,7 +1145,12 @@ def integrate_pull_request(
     )
     remote_default = refresh_origin(project)["remote_default"]
     require_pull_request_merge(
-        project, merge_commit, ship_commit, remote_default, allow_rebase=True
+        project,
+        merge_commit,
+        ship_commit,
+        remote_default,
+        allow_rebase=True,
+        pull_head=pull["head"]["sha"],
     )
     pull = update_pull_request_body(
         repository,
@@ -1106,6 +1159,7 @@ def integrate_pull_request(
         ship_commit,
         branch,
         base=base,
+        project=project,
     )
     tag_name = f"milestone/{archive_name}"
     message = pull_request_tag_message(
@@ -2223,6 +2277,7 @@ def validate_integrated(
     tag_name = f"milestone/{archive_name}"
     tag_ref = f"refs/tags/{tag_name}"
     pull_request = None
+    updated_head = None
     if state.integration == "pull-request":
         if run_git(project, "rev-parse", "--verify", "--quiet", tag_ref).returncode != 0:
             raise ArchiveError(f"missing milestone tag: {tag_name}")
@@ -2241,7 +2296,9 @@ def validate_integrated(
         repository = github_repository(project)
         # The PR head is the original ship commit, which the tag names; a
         # rebase-merged landing rewrites it on the default branch (#450).
-        pull = find_pull_request(repository, bound_branch, metadata["Ship"], default_name)
+        pull = find_pull_request(
+            repository, bound_branch, metadata["Ship"], default_name, project=project
+        )
         if pull is None:
             raise ArchiveError("GitHub pull request for the ship commit is missing")
         if pull["html_url"] != pull_request:
@@ -2265,7 +2322,10 @@ def validate_integrated(
             metadata["Ship"],
             remote_default,
             allow_rebase=True,
+            pull_head=pull["head"]["sha"],
         )
+        if pull["head"]["sha"] != metadata["Ship"]:
+            updated_head = pull["head"]["sha"]
         require_annotated_tag(
             project,
             tag_ref,
@@ -2355,6 +2415,7 @@ def validate_integrated(
         or (historical and has_origin),
         retired=historical,
         remote_refs=remote_refs,
+        updated_head=updated_head,
     )
 
     result = {
@@ -2402,6 +2463,7 @@ def require_published_integration(
     retired: bool = False,
     tag_ship: Optional[str] = None,
     remote_refs: Optional[dict] = None,
+    updated_head: Optional[str] = None,
 ) -> None:
     if allow_missing_bound:
         bound_ref_name = f"refs/heads/{bound_branch}"
@@ -2410,8 +2472,13 @@ def require_published_integration(
             else live_remote_ref(project, bound_ref_name)
         )
         # A surviving bound branch stays at the original ship commit, which a
-        # rebase merge rewrote into the landing validated here (#450).
-        expected_ships = {ship_commit} | ({tag_ship} if tag_ship else set())
+        # rebase merge rewrote into the landing validated here (#450), or at
+        # the PR head that "Update branch" moved and the merge proved (#605).
+        expected_ships = (
+            {ship_commit}
+            | ({tag_ship} if tag_ship else set())
+            | ({updated_head} if updated_head else set())
+        )
         if published_ship is not None and published_ship not in expected_ships:
             raise ArchiveError(
                 f"origin/{bound_branch} is {published_ship}, expected ship commit {ship_commit}"

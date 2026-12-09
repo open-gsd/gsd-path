@@ -490,7 +490,15 @@ def _require_tag_integration_proof(
         and len(parents) == 2
         and _common.rebase_landing_problem(repo, ship, landing) is None
     )
-    if not rebased and (len(parents) != 3 or parents[2] != ship):
+    # "Update branch" merged the default branch into the PR head before the
+    # merge (#605); local git objects prove that head carries nothing else.
+    updated = (
+        mode == "pull-request"
+        and len(parents) == 3
+        and parents[2] != ship
+        and _common.updated_head_problem(repo, ship, parents[2], parents[1]) is None
+    )
+    if not rebased and not updated and (len(parents) != 3 or parents[2] != ship):
         raise PipelineGitError(f"{mode} integration proof has invalid merge topology")
     first_parent = _run_git(repo, "rev-list", "--first-parent", base).stdout.splitlines()
     if landing not in first_parent:
@@ -498,6 +506,19 @@ def _require_tag_integration_proof(
             f"{mode} integration landing is not on the default branch first-parent history"
         )
     return landing
+
+
+def _proven_updated_head(
+    repo: Path, ship: str, base: str, previous_branch: str, landing: str, published: str
+) -> bool:
+    """Whether published is the "Update branch" PR head the milestone tag proves (#605)."""
+    try:
+        if _require_tag_integration_proof(repo, ship, base, previous_branch) != landing:
+            return False
+    except PipelineGitError:
+        return False
+    parents = _run_git(repo, "rev-list", "--parents", "-n", "1", landing).stdout.split()
+    return len(parents) == 3 and parents[2] == published
 
 
 def _git_path(repo: Path, name: str) -> Path:
@@ -701,6 +722,7 @@ def retire_previous_branch(
     *,
     allow_remote_absent: bool = False,
     rebased: bool = False,
+    updated_head: Optional[str] = None,
 ) -> None:
     """Delete an integrated previous bound branch, locally and on origin.
 
@@ -708,6 +730,8 @@ def retire_previous_branch(
     an ancestor of the validated remote default first, and the milestone tag
     preserves the integration merge. The live remote branch is deleted first
     with an expected-SHA lease; local cleanup follows only after that proof.
+    The remote branch may instead sit at updated_head, a PR head that "Update
+    branch" moved and the milestone tag proved (#605).
     """
     local_ref = f"refs/heads/{previous_branch}"
     if _ref_exists(repo, local_ref):
@@ -723,14 +747,14 @@ def retire_previous_branch(
         if not allow_remote_absent:
             raise PipelineGitError(f"origin/{previous_branch} is missing before retirement")
     else:
-        if remote_sha != expected_sha:
+        if remote_sha not in (expected_sha, updated_head):
             raise PipelineGitError(
                 f"origin/{previous_branch} moved after ship: {remote_sha} != {expected_sha}"
             )
         push = _run_git(
             repo,
             "push",
-            f"--force-with-lease={remote_ref}:{expected_sha}",
+            f"--force-with-lease={remote_ref}:{remote_sha}",
             "origin",
             "--delete",
             previous_branch,
@@ -982,6 +1006,11 @@ def bind_next_milestone_branch(
             _write_bind_next_journal(journal_path, journal)
 
     remote_previous = _remote_ref_sha(repo, f"refs/heads/{previous_branch}")
+    updated_head = None
+    if remote_previous not in (None, ship_sha) and _proven_updated_head(
+        repo, ship_sha, base_sha, previous_branch, landing_sha, remote_previous
+    ):
+        updated_head = remote_previous
     if remote_previous is None:
         if not allow_remote_absent and (
             current != branch or journal["stage"] not in {"switched", "retired"}
@@ -989,7 +1018,7 @@ def bind_next_milestone_branch(
             raise PipelineGitError(
                 f"origin/{previous_branch} is missing before retirement"
             )
-    elif remote_previous != ship_sha:
+    elif remote_previous not in (ship_sha, updated_head):
         raise PipelineGitError(
             f"origin/{previous_branch} moved after ship: {remote_previous} != {ship_sha}"
         )
@@ -1009,6 +1038,7 @@ def bind_next_milestone_branch(
             allow_remote_absent or journal["stage"] in {"switched", "retired"}
         ),
         rebased=rebased,
+        updated_head=updated_head,
     )
     _retire_members(repo, ship_sha)
     journal["stage"] = "retired"

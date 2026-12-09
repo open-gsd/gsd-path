@@ -71,6 +71,79 @@ def ship_then_forge_deletes_branch(
     return main, primary, ship, landing
 
 
+def forge_merge(repo: Path, first: str, second: str, message: str, tree: str = "") -> str:
+    """A two-parent merge written the way the forge writes it: no checkout, no index."""
+    if not tree:
+        tree = run_git(repo, "merge-tree", "--write-tree", first, second).stdout.splitlines()[0]
+    return run_git(repo, "commit-tree", tree, "-p", first, "-p", second, "-m", message).stdout.strip()
+
+
+def ship_then_update_branch_and_merge(
+    tmp: str, *, hand_edited: bool = False
+) -> tuple[Path, Path, str, str, str]:
+    """Ship M001 in pull-request mode, press "Update branch", then merge the PR (#605).
+
+    Returns (main, primary, ship, head, landing); origin/gsd-path/M001 is at
+    head, the merge of main into the ship commit, and origin/main at landing.
+    """
+    main, primary, ship = ship_pull_request_milestone(tmp)
+    (main / "upstream.txt").write_bytes(b"upstream\n")
+    run_git(main, "add", "upstream.txt")
+    run_git(main, "commit", "-m", "upstream")
+    upstream = run_git(main, "rev-parse", "HEAD").stdout.strip()
+    head = forge_merge(
+        main, ship, upstream, "Merge branch 'main' into gsd-path/M001",
+        tree=f"{ship}^{{tree}}" if hand_edited else "",
+    )
+    landing = forge_merge(
+        main, upstream, head, "Merge pull request #7 from open-gsd/gsd-path/M001"
+    )
+    run_git(main, "merge", "--ff-only", landing)
+    run_git(main, "push", "origin", "main")
+    run_git(main, "push", "--force", "origin", f"{head}:refs/heads/gsd-path/M001")
+    run_git(primary, "fetch", "origin")
+    return main, primary, ship, head, landing
+
+
+def ship_pull_request_milestone(tmp: str) -> tuple[Path, Path, str]:
+    """Ship M001 in pull-request mode and publish the bound branch; nothing merged yet."""
+    origin = Path(tmp) / "origin.git"
+    main = Path(tmp) / "repo"
+    primary = Path(tmp) / "repo-gsd-path"
+    run_git(Path(tmp), "init", "--bare", "-b", "main", str(origin))
+    run_git(Path(tmp), "init", "-b", "main", str(main))
+    run_git(main, "config", "user.name", "GSD Path Test")
+    run_git(main, "config", "user.email", "test@example.com")
+    (main / "product.txt").write_bytes("base\n".encode("utf-8"))
+    run_git(main, "add", "product.txt")
+    run_git(main, "commit", "-m", "base")
+    run_git(main, "remote", "add", "origin", str(origin))
+    run_git(main, "push", "-u", "origin", "main")
+    run_git(main, "worktree", "add", "-b", "gsd-path/M001", str(primary), "main")
+    project = primary / ".project"
+    project.mkdir()
+    (project / "STATE.md").write_bytes(
+        b"---\npipeline: gsd-path/v2\nproject: demo\nmilestone: first\nphase: shipped\n"
+        b"status: done\nbranch: gsd-path/M001\narchive: .project/archive/001-first/\n"
+        b"integration_default: pull-request\nintegration: pull-request\n"
+        b"integration_source: default\n---\n\n# Project State\n\n## Log\n"
+    )
+    run_git(primary, "add", ".project/STATE.md")
+    run_git(primary, "commit", "-m", "ship: M001 — first")
+    ship = run_git(primary, "rev-parse", "HEAD").stdout.strip()
+    run_git(primary, "push", "origin", "gsd-path/M001")
+    return main, primary, ship
+
+
+def bind_next_command(primary: Path, ship: str, landing: str, *extra: str) -> list[str]:
+    return [
+        sys.executable, str(PIPELINE_GIT), "bind-next", "--repo", str(primary),
+        "--branch", "gsd-path/M002", "--previous-branch", "gsd-path/M001",
+        "--ship", ship, "--remote-default", "origin/main",
+        "--base", landing, "--landing", landing, *extra,
+    ]
+
+
 def publish_milestone_tag(main: Path, message: str, landing: str) -> None:
     run_git(main, "tag", "-a", "-m", message, "milestone/001-first", landing)
     run_git(main, "push", "origin", "milestone/001-first")
@@ -1171,6 +1244,160 @@ class PipelineGitTests(unittest.TestCase):
                 pipeline_git._common.rebase_landing_problem(repo, ship, spaced),
                 "rebased tree differs from the ship tree",
             )
+
+    def test_updated_head_accepts_only_mechanical_default_branch_merges(self) -> None:
+        # Issue #605: GitHub "Update branch" merges the default branch into
+        # the PR head; nothing else may ride in on that head.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            run_git(repo, "init", "-b", "main")
+            run_git(repo, "config", "user.name", "GSD Path Test")
+            run_git(repo, "config", "user.email", "test@example.com")
+            (repo / "f.txt").write_bytes(b"base\n")
+            run_git(repo, "add", "f.txt")
+            run_git(repo, "commit", "-m", "base")
+
+            def commit(parent: str, name: str) -> str:
+                run_git(repo, "switch", "-q", "--detach", parent)
+                (repo / f"{name}.txt").write_bytes(f"{name}\n".encode("utf-8"))
+                run_git(repo, "add", f"{name}.txt")
+                run_git(repo, "commit", "-q", "-m", name)
+                return run_git(repo, "rev-parse", "HEAD").stdout.strip()
+
+            ship = commit("main", "ship")
+            upstream = commit("main", "upstream")
+            later = commit(upstream, "later")
+            side = commit("main", "side")
+            update = forge_merge(repo, ship, upstream, "update")
+            twice = forge_merge(repo, update, later, "update again")
+            problem = pipeline_git._common.updated_head_problem
+            self.assertIsNone(problem(repo, ship, ship, later))
+            self.assertIsNone(problem(repo, ship, update, upstream))
+            self.assertIsNone(problem(repo, ship, twice, later))
+            refused = {
+                "merge is not yet on the default branch": problem(repo, ship, twice, upstream),
+                "reversed parents": problem(repo, ship, forge_merge(repo, upstream, ship, "x"), later),
+                "extra commit": problem(repo, ship, forge_merge(repo, commit(ship, "extra"), upstream, "x"), later),
+                "side branch": problem(repo, ship, forge_merge(repo, ship, side, "x"), later),
+                "hand-edited": problem(
+                    repo, ship, forge_merge(repo, ship, upstream, "x", tree=f"{ship}^{{tree}}"), later
+                ),
+                "not after ship": problem(repo, ship, upstream, later),
+                "commit after the update": problem(repo, ship, commit(update, "after"), upstream),
+                "octopus update": problem(
+                    repo,
+                    ship,
+                    run_git(
+                        repo, "commit-tree",
+                        run_git(repo, "merge-tree", "--write-tree", ship, later).stdout.splitlines()[0],
+                        "-p", ship, "-p", upstream, "-p", later, "-m", "octopus",
+                    ).stdout.strip(),
+                    later,
+                ),
+            }
+            # A conflicting update whose resolution kept one side: merge-tree
+            # exits 1, which is refused like any tree it cannot reproduce.
+            run_git(repo, "switch", "-q", "--detach", "main")
+            (repo / "f.txt").write_bytes(b"ship side\n")
+            run_git(repo, "commit", "-q", "-am", "ship side")
+            ship_side = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+            run_git(repo, "switch", "-q", "--detach", "main")
+            (repo / "f.txt").write_bytes(b"main side\n")
+            run_git(repo, "commit", "-q", "-am", "main side")
+            main_side = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+            conflicted = subprocess.run(
+                ["git", "-C", str(repo), "merge-tree", "--write-tree", ship_side, main_side],
+                capture_output=True,
+            )
+            self.assertEqual(conflicted.returncode, 1)
+            resolved = forge_merge(repo, ship_side, main_side, "x", tree=f"{ship_side}^{{tree}}")
+            refused["conflicting merge"] = problem(repo, ship_side, resolved, main_side)
+            for name, found in refused.items():
+                with self.subTest(name):
+                    self.assertIsInstance(found, str)
+
+    def test_bind_next_accepts_updated_branch_landing_after_branch_auto_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            main, primary, ship, head, landing = ship_then_update_branch_and_merge(tmp)
+            run_git(main, "push", "origin", "--delete", "gsd-path/M001")
+            publish_milestone_tag(
+                main,
+                integration.pull_request_tag_message(
+                    "001-first", "https://github.com/open-gsd/demo/pull/7", ship, landing
+                ),
+                landing,
+            )
+
+            result = bind_next_after_missing_previous(primary, ship, landing)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["landing"], landing)
+            self.assertEqual(
+                run_git(primary, "branch", "--show-current").stdout.strip(), "gsd-path/M002"
+            )
+
+    def test_bind_next_retires_bound_branch_left_at_the_updated_head(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            main, primary, ship, head, landing = ship_then_update_branch_and_merge(tmp)
+            origin = Path(tmp) / "origin.git"
+            publish_milestone_tag(
+                main,
+                integration.pull_request_tag_message(
+                    "001-first", "https://github.com/open-gsd/demo/pull/7", ship, landing
+                ),
+                landing,
+            )
+
+            result = subprocess.run(
+                bind_next_command(primary, ship, landing),
+                capture_output=True, encoding="utf-8", errors="replace",
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                run_git(primary, "branch", "--show-current").stdout.strip(), "gsd-path/M002"
+            )
+            for repo in (primary, origin):
+                retired = subprocess.run(
+                    ["git", "-C", str(repo), "show-ref", "--verify", "--quiet",
+                     "refs/heads/gsd-path/M001"],
+                    capture_output=True,
+                )
+                self.assertEqual(retired.returncode, 1, f"gsd-path/M001 not retired in {repo}")
+
+    def test_bind_next_refuses_a_hand_edited_update_merge(self) -> None:
+        for deleted, expected in (
+            (True, "pull-request integration proof has invalid merge topology"),
+            (False, None),
+        ):
+            with self.subTest(deleted=deleted), tempfile.TemporaryDirectory() as tmp:
+                main, primary, ship, head, landing = ship_then_update_branch_and_merge(
+                    tmp, hand_edited=True
+                )
+                if deleted:
+                    run_git(main, "push", "origin", "--delete", "gsd-path/M001")
+                publish_milestone_tag(
+                    main,
+                    integration.pull_request_tag_message(
+                        "001-first", "https://github.com/open-gsd/demo/pull/7", ship, landing
+                    ),
+                    landing,
+                )
+                extra = ("--allow-missing-previous",) if deleted else ()
+
+                result = subprocess.run(
+                    bind_next_command(primary, ship, landing, *extra),
+                    capture_output=True, encoding="utf-8", errors="replace",
+                )
+
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(
+                    expected or f"origin/gsd-path/M001 moved after ship: {head} != {ship}",
+                    result.stderr,
+                )
+                self.assertEqual(
+                    run_git(primary, "branch", "--show-current").stdout.strip(), "gsd-path/M001"
+                )
 
     def test_bind_next_rejects_direct_state_with_forged_pr_tag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

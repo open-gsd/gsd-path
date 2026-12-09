@@ -584,6 +584,48 @@ def rebase_landing_problem(repo: Path, ship: str, landing: str) -> Optional[str]
     return None
 
 
+def updated_head_problem(repo: Path, ship: str, head: str, default: str) -> Optional[str]:
+    """Why head is not ship plus forge "Update branch" merges, or None when it is (#605).
+
+    "Update branch" merges the default branch into the PR head. Proof: head's
+    first-parent chain back to ship holds only two-parent merges whose second
+    parents are ancestors of default (the history the landing merged into),
+    no other commit rides in, and each merge's tree is exactly what
+    `git merge-tree --write-tree` makes of its parents. A missing or
+    conflicting merge-tree is a problem, never acceptance.
+    """
+    if head == ship:
+        return None
+    if run_git(repo, "merge-base", "--is-ancestor", ship, head).returncode != 0:
+        return "the ship commit is not an ancestor of the head"
+    walked = run_git(repo, "rev-list", "--first-parent", "--parents", head, f"^{ship}")
+    rows = [line.split() for line in walked.stdout.splitlines()]
+    if (
+        walked.returncode != 0
+        or not rows
+        or any(len(row) != 3 for row in rows)
+        or any(row[1] != after[0] for row, after in zip(rows, rows[1:]))
+        or rows[-1][1] != ship
+    ):
+        return "the head is not a chain of merges onto the ship commit"
+    for _merge, _first, second in rows:
+        if run_git(repo, "merge-base", "--is-ancestor", second, default).returncode != 0:
+            return "an update merge brings in commits that are not on the default branch"
+    riders = run_git(repo, "rev-list", head, f"^{ship}", f"^{default}")
+    if riders.returncode != 0 or sorted(riders.stdout.split()) != sorted(row[0] for row in rows):
+        return "the head carries commits other than its update merges"
+    for merge, first, second in rows:
+        rebuilt = run_git(repo, "merge-tree", "--write-tree", first, second)
+        tree = run_git(repo, "rev-parse", f"{merge}^{{tree}}")
+        if (
+            rebuilt.returncode != 0
+            or tree.returncode != 0
+            or rebuilt.stdout.split("\n", 1)[0].strip() != tree.stdout.strip()
+        ):
+            return "an update merge is not the mechanical merge of its parents"
+    return None
+
+
 def git_command(repo: Path, *arguments: str) -> tuple[str, ...]:
     """Git argv for repo, including WSL drvfs workarounds when needed.
 

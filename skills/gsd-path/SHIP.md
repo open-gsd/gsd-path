@@ -399,12 +399,20 @@ The persisted `STATE.archive` field is the transaction identity.
      parent, or a rebase merge: the last of a first-parent run of single-parent
      commits whose `git patch-id --stable` values match, in order, the
      non-merge commits from the landing to the ship commit (with equal trees
-     when `main` did not move). It then writes and pushes the annotated
-     milestone tag containing the PR URL, ship SHA, and landing SHA. A
-     milestone that was rebase-merged before this support existed recovers by
-     rerunning ship. A closed unmerged PR, squash, merge queue, moved
-     head, duplicate PR, or non-GitHub.com origin blocks. The remote bound
-     branch may be absent after a valid merge because GitHub may auto-delete it.
+     when `main` did not move). One exception: when GitHub "Update branch"
+     merged `main` into the PR head before the merge, a merged PR's head may
+     be the ship commit followed only by such merges, and the landing must
+     then be a two-parent merge with that head as second parent. Each of
+     those merges must have two parents, bring in only commits from the
+     landing's first parent, and carry exactly the tree that
+     `git merge-tree --write-tree` makes of its parents. It then writes and
+     pushes the annotated milestone tag containing the PR URL, ship SHA, and
+     landing SHA. A milestone that was rebase-merged before this support
+     existed recovers by rerunning ship. A closed unmerged PR, squash, merge
+     queue, any other moved head, a moved head on an open PR, duplicate PR,
+     or non-GitHub.com origin blocks. The remote bound branch may be absent
+     after a valid merge because GitHub may auto-delete it, or at that
+     updated head.
    - `external-landing` is for an origin where Path cannot open the review
      itself, such as GitLab, Gitea, or GitHub Enterprise Server. It needs no
      forge CLI. The helper publishes the bound branch at the exact ship commit,

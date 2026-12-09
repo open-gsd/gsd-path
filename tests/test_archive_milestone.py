@@ -4039,6 +4039,46 @@ Carried forward: 1 DOCS-AUDIT ruling(s)
                     "open-gsd/demo", "gsd-path/M001", "b" * 40
                 )
 
+    def test_pull_request_discovery_skips_an_earlier_merged_pr_from_the_bound_branch(
+        self,
+    ) -> None:
+        # #605: only a merged PR whose head the local "Update branch" proof
+        # accepts may stand in for the ship PR. A PR merged from the bound
+        # branch earlier in the milestone carries no such proof.
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            repo = Path(temporary_directory)
+            self.git(repo, "init", "-q", "-b", "gsd-path/M001")
+            self.git(repo, "config", "user.name", "Validation")
+            self.git(repo, "config", "user.email", "validation@example.invalid")
+            shas = []
+            for subject in ("base", "earlier", "ship"):
+                made = self.git(repo, "commit", "-q", "--allow-empty", "-m", subject)
+                self.assertEqual(made.returncode, 0, made.stderr)
+                shas.append(self.git(repo, "rev-parse", "HEAD").stdout.strip())
+            _base, earlier_sha, ship_sha = shas
+            earlier = {
+                **self.merged_pull_request(earlier_sha, earlier_sha),
+                "number": 5,
+                "html_url": "https://github.com/open-gsd/demo/pull/5",
+            }
+            open_ship = self.abandoned_branch_pull("open", ship_sha)
+            merged_ship = self.merged_pull_request(ship_sha, earlier_sha)
+            cases = {
+                "open ship PR": ([earlier, open_ship], open_ship),
+                "merged ship PR": ([earlier, merged_ship], merged_ship),
+                "only the earlier PR": ([earlier], None),
+            }
+            for name, (pulls, expected) in cases.items():
+                with self.subTest(name), mock.patch.object(
+                    integration, "github_api_json", return_value=[pulls]
+                ):
+                    self.assertEqual(
+                        integration.find_pull_request(
+                            "open-gsd/demo", "gsd-path/M001", ship_sha, project=repo
+                        ),
+                        expected,
+                    )
+
     def github_api(self, pulls, merge_actor: str = "User"):
         def run(*arguments: str) -> subprocess.CompletedProcess[str]:
             if self.is_github_authentication(arguments):
@@ -5925,6 +5965,217 @@ Waves checked: 1
                 self.assertEqual(observed, validated)
                 self.assertEqual(self.git(repo, "show-ref").stdout, refs)
             self.assertEqual(validated["landing"], merge_sha)
+
+    def commit_on(self, repo: Path, parent: str, name: str) -> str:
+        """An ordinary commit on parent that adds name.txt, made in a scratch worktree."""
+        work = repo.parent / f"work-{name}"
+        added = self.git(repo, "worktree", "add", "-q", "--detach", str(work), parent)
+        self.assertEqual(added.returncode, 0, added.stderr)
+        (work / f"{name}.txt").write_bytes(f"{name}\n".encode("utf-8"))
+        self.assertEqual(self.git(work, "add", f"{name}.txt").returncode, 0)
+        committed = self.git(work, "commit", "-q", "-m", name)
+        self.assertEqual(committed.returncode, 0, committed.stderr)
+        commit = self.git(work, "rev-parse", "HEAD").stdout.strip()
+        self.git(repo, "worktree", "remove", "--force", str(work))
+        return commit
+
+    def forge_merge(
+        self,
+        repo: Path,
+        first: str,
+        second: str,
+        tree: Optional[str] = None,
+        message: str = "Merge branch 'main' into gsd-path/M001",
+    ) -> str:
+        """A merge commit written the way the forge writes it: no checkout, no index."""
+        if tree is None:
+            merged = self.git(repo, "merge-tree", "--write-tree", first, second)
+            self.assertEqual(merged.returncode, 0, merged.stderr)
+            tree = merged.stdout.splitlines()[0]
+        made = self.git(repo, "commit-tree", tree, "-p", first, "-p", second, "-m", message)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        return made.stdout.strip()
+
+    def updated_head_fixture(self, root: Path, variant: str = "valid") -> tuple:
+        """Ship M001, press GitHub "Update branch", then merge the PR (#605).
+
+        Returns (repo, remote, archive_name, ship, head, landing): origin's
+        bound branch is at head, the PR head; origin main is at landing.
+        """
+        repo = root / "primary"
+        repo.mkdir()
+        remote = root / "origin.git"
+        self.make_publishable_bound_repo(repo, remote)
+        self.enable_pull_request_integration(repo)
+        archive_name, ship = self.ship_canonical_bound(repo)
+        self.git(repo, "push", "-q", "origin", "gsd-path/M001")
+        upstream = self.commit_on(repo, "origin/main", "upstream")
+        if variant == "extra-commit":
+            head = self.forge_merge(repo, self.commit_on(repo, ship, "extra"), upstream)
+        elif variant == "off-default":
+            head = self.forge_merge(repo, ship, self.commit_on(repo, upstream, "side"))
+        elif variant == "hand-edited":
+            head = self.forge_merge(repo, ship, upstream, tree=f"{ship}^{{tree}}")
+        else:
+            head = self.forge_merge(repo, ship, upstream)
+        if variant == "after-update":
+            head = self.commit_on(repo, head, "after")
+        merged = head
+        if variant == "other-merge":
+            merged = self.forge_merge(repo, ship, upstream, message="Merge main again")
+        if variant == "squash":
+            squashed = self.git(
+                repo, "commit-tree", f"{head}^{{tree}}", "-p", upstream, "-m", "M001 (#7)"
+            )
+            self.assertEqual(squashed.returncode, 0, squashed.stderr)
+            landing = squashed.stdout.strip()
+        elif variant == "rebase":
+            # A forge rebase merge: the ship commits replayed onto main.
+            replayed = self.git(repo, "rev-list", "--reverse", ship, f"^{upstream}").stdout.split()
+            work = repo.parent / "work-rebase"
+            added = self.git(repo, "worktree", "add", "-q", "--detach", str(work), upstream)
+            self.assertEqual(added.returncode, 0, added.stderr)
+            picked = self.git(work, "cherry-pick", *replayed)
+            self.assertEqual(picked.returncode, 0, picked.stderr)
+            landing = self.git(work, "rev-parse", "HEAD").stdout.strip()
+            self.git(repo, "worktree", "remove", "--force", str(work))
+        else:
+            landing = self.forge_merge(
+                repo,
+                upstream,
+                merged,
+                message="Merge pull request #7 from open-gsd/gsd-path/M001",
+            )
+        for ref, sha in (("gsd-path/M001", head), ("main", landing)):
+            pushed = self.git(repo, "push", "-q", "--force", "origin", f"{sha}:refs/heads/{ref}")
+            self.assertEqual(pushed.returncode, 0, pushed.stderr)
+        return repo, remote, archive_name, ship, head, landing
+
+    def with_github(self, pull: dict):
+        return (
+            mock.patch.object(integration, "github_repository", return_value="open-gsd/demo"),
+            mock.patch.object(integration, "run_command", side_effect=self.github_api([pull])),
+        )
+
+    def test_pull_request_integration_accepts_an_updated_branch_head(self) -> None:
+        # Issue #605: "Update branch" merged main into the PR head before a
+        # human merged the PR; the ship commit is still the milestone proof.
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            repo, remote, archive_name, ship, head, landing = self.updated_head_fixture(
+                Path(temporary_directory)
+            )
+            pull = self.merged_pull_request(head, landing)
+            repository, command = self.with_github(pull)
+            with repository, command:
+                result = integration.integrate(repo, "demo")
+            self.assertEqual(result["mode"], "pull-request")
+            self.assertEqual(result["commit"], ship)
+            self.assertEqual(result["landing"], landing)
+            tag = f"refs/tags/milestone/{archive_name}"
+            self.assertEqual(
+                self.git(remote, "rev-parse", f"{tag}^{{commit}}").stdout.strip(), landing
+            )
+            self.assertIn(
+                f"Ship: {ship}\nLanding: {landing}",
+                self.git(remote, "for-each-ref", "--format=%(contents)", tag).stdout,
+            )
+
+            repository, command = self.with_github(pull)
+            with repository, command:
+                validated = integration.validate_integrated(repo, "demo")
+                observed = integration.validate_integrated(repo, "demo", refresh=False)
+            self.assertEqual(observed, validated)
+            self.assertEqual(validated["landing"], landing)
+
+            # The forge may also delete the bound branch after the merge.
+            deleted = self.git(repo, "push", "-q", "origin", "--delete", "gsd-path/M001")
+            self.assertEqual(deleted.returncode, 0, deleted.stderr)
+            repository, command = self.with_github(pull)
+            with repository, command:
+                self.assertEqual(integration.validate_integrated(repo, "demo"), validated)
+
+    def test_merged_pull_request_body_update_accepts_an_updated_branch_head(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            repo, _remote, archive_name, ship, head, landing = self.updated_head_fixture(
+                Path(temporary_directory)
+            )
+            self.assertEqual(self.git(repo, "fetch", "-q", "origin").returncode, 0)
+            pull = {**self.merged_pull_request(head, landing), "body": "no credit"}
+            archive = f".project/archive/{archive_name}"
+            expected = integration.pull_request_body(archive, ship, "gsd-path/M001")
+            with mock.patch.object(
+                integration, "github_api_json", return_value={**pull, "body": expected}
+            ):
+                updated = integration.update_pull_request_body(
+                    "open-gsd/demo", pull, archive, ship, "gsd-path/M001", project=repo
+                )
+                self.assertEqual(updated["body"], expected)
+                # Without the local proof an updated head stays refused.
+                with self.assertRaisesRegex(
+                    archive_milestone.ArchiveError,
+                    "GitHub pull request head is not the ship commit",
+                ):
+                    integration.update_pull_request_body(
+                        "open-gsd/demo", pull, archive, ship, "gsd-path/M001"
+                    )
+
+    def test_pull_request_integration_refuses_updated_heads_it_cannot_prove(self) -> None:
+        # An unproven merged head is not the ship PR, so integration falls
+        # through to publishing the ship commit and meets the moved branch.
+        unproven = "origin/gsd-path/M001 moved or collides"
+        cases = {
+            "extra-commit": unproven,
+            "after-update": unproven,
+            "off-default": unproven,
+            "hand-edited": unproven,
+            "other-merge": "pull-request merge second parent is not the ship commit",
+            "squash": "pull-request integration must use a two-parent merge commit",
+            "rebase": "pull-request integration must use a two-parent merge commit",
+        }
+        for variant, message in cases.items():
+            with self.subTest(variant), tempfile.TemporaryDirectory() as temporary_directory:
+                repo, remote, _archive, _ship, head, landing = self.updated_head_fixture(
+                    Path(temporary_directory), variant
+                )
+                repository, command = self.with_github(self.merged_pull_request(head, landing))
+                with repository, command:
+                    with self.assertRaisesRegex(archive_milestone.ArchiveError, message):
+                        integration.integrate(repo, "demo")
+                self.assertEqual(self.git(remote, "tag", "--list").stdout, "")
+
+    def test_pull_request_integration_refuses_an_open_pr_with_an_updated_head(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            repo, remote, _archive, _ship, head, _landing = self.updated_head_fixture(
+                Path(temporary_directory)
+            )
+            repository, command = self.with_github(self.awaiting_merge_pull(head))
+            with repository, command:
+                with self.assertRaisesRegex(
+                    archive_milestone.ArchiveError,
+                    "GitHub pull request head is not the ship commit",
+                ):
+                    integration.integrate(repo, "demo")
+            self.assertEqual(
+                self.git(remote, "rev-parse", "refs/heads/gsd-path/M001").stdout.strip(), head
+            )
+
+    def test_pull_request_integration_refuses_bound_branch_past_the_updated_head(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            repo, remote, _archive, ship, head, landing = self.updated_head_fixture(
+                Path(temporary_directory)
+            )
+            late = self.git(repo, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "late push")
+            self.assertEqual(late.returncode, 0, late.stderr)
+            third = late.stdout.strip()
+            pushed = self.git(repo, "push", "-q", "origin", f"{third}:refs/heads/gsd-path/M001")
+            self.assertEqual(pushed.returncode, 0, pushed.stderr)
+            repository, command = self.with_github(self.merged_pull_request(head, landing))
+            with repository, command:
+                with self.assertRaisesRegex(
+                    archive_milestone.ArchiveError,
+                    f"origin/gsd-path/M001 is {third}, expected ship commit {ship}",
+                ):
+                    integration.integrate(repo, "demo")
 
     def test_pull_request_integration_validates_a_merge_on_the_default_branch_state_records(
         self,
