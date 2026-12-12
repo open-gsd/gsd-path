@@ -63,7 +63,7 @@ use task T001 without sharing a task branch or its authorization.
 The local queue lives in the opening checkout's Git directory. Each child
 has a pointer to that queue. Keep these directories on one machine and at
 their original paths until all entries land. Cloning does not install local
-Git hooks. Restore the project's [guard wiring](UPDATE.md#update-the-project-runtime-and-guard-hooks)
+Git hooks. Restore the project's [guard wiring](https://github.com/open-gsd/gsd-path/blob/main/UPDATE.md#update-the-project-runtime-and-guard-hooks)
 in each clone before dispatch. Never copy another project's Git configuration.
 
 ### Build and ship
@@ -80,6 +80,8 @@ in each clone before dispatch. Never copy another project's Git configuration.
    the same helper. It checks the fetched default, preserves local task
    ancestry and brings in upstream product changes, archives and shipped
    roadmap fields. Changed owned paths, runtime or scope stop the sync.
+   If sync stops unexpectedly, retry it before making any more commits.
+   A retry checks the recorded merge and stops if the branch moved elsewhere.
    Resolve drift through the planning and review gates. Never force a merge.
 4. Run normal ship on the resulting HEAD, including project Verify, final
    review, archive validation and integration. Then run `program finish
@@ -97,7 +99,7 @@ boundary through charter approval, research and decisions. Existing archives
 keep their numbers.
 
 Use tracker briefs as input. The roadmapper translates them to the
-[roadmap format](skills/gsd-path/templates/roadmap.md) and retains tracker
+[roadmap format](https://github.com/open-gsd/gsd-path/blob/main/skills/gsd-path/templates/roadmap.md) and retains tracker
 IDs in scope. Supply one or more consecutive Markdown entries starting at
 `### M002 — saved-searches` for a project whose M001 has shipped. Leave
 status pending and Archive and Integrated null. Run `program propose --repo

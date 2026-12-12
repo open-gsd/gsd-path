@@ -123,6 +123,14 @@ class ParallelCycleTests(unittest.TestCase):
             self.assertEqual(roadmap.count("Status: shipped"), 2)
             self.assertIn(f"Integrated: {first}", roadmap)
 
+            # A new machine has the shipped log but no local program queue.
+            ship = git(checkout, "rev-parse", f"{second}^2")
+            git(checkout, "switch", "-c", "gsd-path/M002", ship)
+            pipeline_git.bind_next_milestone_branch(
+                checkout, "gsd-path/M003", "gsd-path/M002", ship, "origin/main", second, second)
+            self.assertEqual(git(checkout, "branch", "--show-current"), "gsd-path/M003")
+            self.assertEqual(git(checkout, "rev-parse", "HEAD"), second)
+
     def program(self, repo, action, *args):
         return cycle.FullCycleTests().gate("pipeline_state.py", "program", action, "--repo", str(repo), *args)
 

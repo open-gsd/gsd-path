@@ -72,8 +72,13 @@ def gate(repo, action):
     path = registry(repo)
     if not path.exists():
         state = repo / ".project/STATE.md"
-        if state.is_file() and " — inspect — parallel build opened for " in ps._read_real_file(state, "STATE.md"):
-            raise Error("missing program queue, restore the original checkout")
+        if state.is_file():
+            text = ps._read_real_file(state, "STATE.md")
+            if " — inspect — parallel build opened for " in text:
+                active = ps._state_from_text(text)
+                marker = f" — inspect — parallel build opened for {active.milestone}"
+                if active.phase != "shipped" and any(line.endswith(marker) for line in text.splitlines()):
+                    raise Error("missing program queue, restore the original checkout")
         return
     with ps._state_lock(path.parent):
         queue = ps._read_json(path)
@@ -247,6 +252,12 @@ def synchronize(repo, queue, row, state):
     if state.phase not in {"build", "ship"} or state.archive:
         raise Error("sync requires build or ship before archive preparation")
     head = git(repo, "rev-parse", "HEAD")
+    pending = row.pop("pending_sync", None)
+    if pending and head != pending["head"]:
+        if (head != pending["merge"] or
+                git(repo, "rev-list", "--parents", "-1", head).split() != [head, pending["head"], pending["base"]]):
+            raise Error("milestone moved during sync")
+        row.update(base=pending["base"], synced=True)
     latest = fetch(repo, state)
     if latest == row["base"]:
         git(repo, "merge-base", "--is-ancestor", latest, head)
@@ -321,7 +332,12 @@ def synchronize(repo, queue, row, state):
                        "-m", "router: synchronize parallel milestone " + state.milestone)
     if git(repo, "rev-parse", "HEAD") != head:
         raise Error("milestone moved during sync")
+    # The queue and Git ref cannot move atomically. Record the exact merge
+    # before advancing the branch so a retry can recognize either endpoint.
+    row.update(synced=False, pending_sync=dict(head=head, merge=merge, base=latest))
+    ps._write_json(registry(repo), queue)
     git(repo, "merge", "--ff-only", "--no-overwrite-ignore", merge)
+    del row["pending_sync"]
     row.update(base=latest, synced=True)
     return {"status": "synchronized", "head": merge, "base": latest}
 

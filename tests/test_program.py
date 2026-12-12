@@ -1,4 +1,5 @@
 """Exercise parallel milestones against real, private Git origins."""
+from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -147,7 +148,6 @@ class ProgramTests(unittest.TestCase):
         git(self.repo, "push", "origin", "HEAD:trunk")
         landing = git(self.repo, "rev-parse", "HEAD")
         with mock.patch.object(integration, "validate_integrated", return_value={"landing": landing}):
-            from argparse import Namespace
             program.run(Namespace(repo=self.repo, operation="finish"))
         self.command(self.other, "sync")
         git(self.other, "merge-base", "--is-ancestor", landing, "HEAD")
@@ -287,6 +287,52 @@ class ProgramTests(unittest.TestCase):
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
         with self.assertRaisesRegex(program.Error, "sync"):
             program.gate(self.repo, "ship")
+
+    def interrupt_sync(self, *, after_merge):
+        self.start()
+        writer = self.root / "writer"
+        git(self.root, "clone", "remote", str(writer))
+        git(writer, "config", "user.email", "test@example.org")
+        git(writer, "config", "user.name", "Fixture")
+        (writer / "upstream").write_text("incoming")
+        self.commit(writer)
+        git(writer, "push", "origin", "trunk")
+
+        run_git = program.git
+
+        def interrupt(repo, *args):
+            if args[0] != "merge":
+                return run_git(repo, *args)
+            if after_merge:
+                run_git(repo, *args)
+            raise OSError("interrupted sync")
+
+        with mock.patch.object(program, "git", side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, "interrupted sync"):
+                program.run(Namespace(repo=self.repo, operation="sync"))
+        with self.assertRaisesRegex(program.Error, "sync"):
+            program.gate(self.repo, "ship")
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def test_sync_resumes_after_fast_forward_without_reapplying_product(self):
+        head = self.interrupt_sync(after_merge=True)
+        self.assertEqual((self.repo / "upstream").read_text(), "incoming")
+        self.command(self.repo, "sync")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+        program.gate(self.repo, "ship")
+
+    def test_sync_rechecks_upstream_before_fast_forward(self):
+        self.interrupt_sync(after_merge=False)
+        self.assertFalse((self.repo / "upstream").exists())
+        self.command(self.repo, "sync")
+        self.assertEqual((self.repo / "upstream").read_text(), "incoming")
+        program.gate(self.repo, "ship")
+
+    def test_interrupted_sync_rejects_unexpected_head(self):
+        self.interrupt_sync(after_merge=False)
+        git(self.repo, "commit", "--allow-empty", "-m", "unrelated commit")
+        self.command(self.repo, "sync", error="moved during sync")
+        self.assertFalse((self.repo / "upstream").exists())
 
     def test_sync_rejects_unrelated_program_changes_on_default(self):
         self.start()
