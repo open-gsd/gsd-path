@@ -17,6 +17,8 @@
   },
   "files": [
     "plugin.json",
+    "hooks/hooks.json",
+    "scripts/codex-session.mjs",
     "scripts/install.mjs",
     "scripts/install.py",
     "scripts/runtime_store.py",

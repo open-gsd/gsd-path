@@ -36,6 +36,30 @@ exact proof.
 
 **Docs:** [DOCS.md](DOCS.md) (hub) · [UPDATE.md](UPDATE.md) (refresh hooks) · [QUICK.md](QUICK.md) (first install with `--hooks`)
 
+## Codex marketplace
+
+The package includes an optional session hook. On hosts that load portable
+plugin hooks, to restore a trusted project's
+selected runtime after cloning, start Codex at the project root with
+`GSD_PATH_CODEX_SETUP=1` in the hook environment and approve the session hook.
+Leave the variable unset to keep setup manual. A directory without
+`.gsd-path/runtime.json` is skipped even when setup is enabled.
+
+Codex CLI 0.172.0-alpha.2 discovers skills from the portable manifest but
+skips packaged hooks. With that client, run the same setup explicitly from
+a trusted project root (replace the path with the installed plugin directory):
+
+```sh
+GSD_PATH_CODEX_SETUP=1 node /path/to/gsd-path/scripts/codex-session.mjs
+```
+
+The hook runs the packaged installer with `--runtime-restore`, then
+`--hooks-init --codex`. Use the release matching the project's runtime version
+and digest. A mismatch stops setup without upgrading the project. The installer
+owns the Git hooks and the single project guard in `.codex/hooks.json`. Review
+and trust that guard separately in Codex and restart the session if required
+to load new settings. No milestone is started.
+
 ## When to install
 
 | Situation | Recommendation |
