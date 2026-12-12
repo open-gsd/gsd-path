@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 from pathlib import Path
+
+# Runtime helpers must not modify their immutable installation.
+sys.dont_write_bytecode = True
 
 if __package__:
     from . import _common, pipeline_state as ps, roadmap
@@ -215,10 +219,12 @@ def run(args):
             owner = turn(queue)
             tracks = []
             for row in queue["tracks"]:
+                if row.get("landing"):
+                    tracks.append({**row, "phase": "shipped", "status": "done", "waiting_for": None})
+                    continue
                 state = ps.load_state(Path(row["root"]))[0]
-                waiting = owner and owner != row and not row.get("landing")
                 tracks.append({**row, "phase": state.phase, "status": state.status,
-                               "waiting_for": owner["milestone"] if waiting else None})
+                               "waiting_for": owner["milestone"] if owner and owner != row else None})
             return {"ship_turn": owner and owner["milestone"], "tracks": tracks}
         if args.operation == "open":
             if queue["tracks"] and not turn(queue) and queue["tracks"][-1]["root"] == str(repo):

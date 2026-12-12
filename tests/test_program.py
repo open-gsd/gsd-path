@@ -213,14 +213,19 @@ class ProgramTests(unittest.TestCase):
         repo.mkdir()
         case.make_publishable_bound_repo(repo, self.root / "published.git")
         case.ship_canonical_bound(repo)
+        removed = {"root": str(self.root / "removed"), "milestone": "earlier", "branch": "gsd-path/M000",
+                   "synced": True, "files": [], "landing": {"commit": "1"*40}}
         pipeline_state._write_json(program.registry(repo), {"tracks": [
-            {"root": str(repo), "milestone": "demo", "branch": "gsd-path/M001",
-             "synced": True, "files": []}]})
+            removed, {"root": str(repo), "milestone": "demo", "branch": "gsd-path/M001",
+                      "synced": True, "files": []}]})
         self.command(repo, "finish", error="verified integration")
         result = case.integrate(repo)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.command(repo, "finish")["status"], "integrated")
-        self.assertIsNone(self.command(repo, "list")["ship_turn"])
+        board = self.command(repo, "list")
+        self.assertIsNone(board["ship_turn"])
+        self.assertEqual([(row["milestone"], row["phase"], row["status"]) for row in board["tracks"]],
+                         [("earlier", "shipped", "done"), ("demo", "shipped", "done")])
 
     def test_queue_blocks_serial_restart_and_missing_link_blocks_ship(self):
         from scripts import pipeline_git
