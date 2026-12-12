@@ -783,6 +783,14 @@ def bind_next_milestone_branch(
 ) -> dict[str, str]:
     """Move a clean primary worktree onto a new bound branch after integration."""
     repo = _require_worktree_root(repo)
+    if __package__:
+        from . import program
+    else:
+        import program
+    try:
+        program.gate(repo, "binding another milestone")
+    except program.Error as error:
+        raise PipelineGitError(str(error)) from error
     if not is_bound_branch(branch):
         raise PipelineGitError(f"invalid bound branch: {branch}")
     if not is_bound_branch(previous_branch):

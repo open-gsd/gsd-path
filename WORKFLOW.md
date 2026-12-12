@@ -32,6 +32,81 @@ remaining entries. CHARTER.md, ROADMAP.md, and the program `.project/SYNTHESIS.m
 persist across milestones and never archive. Without CHARTER.md the pipeline
 is the single-milestone flow below.
 
+## Parallel milestones
+
+Use this opt-in workflow when two outcomes can ship independently. For
+example, M001 builds a CSV export and M002 adds saved searches. Both depend
+only on shipped work. M003 needs the export, so it waits for M001 to land.
+The default workflow and planning-only lookahead remain available.
+
+### Start and resume
+
+Ask the Path router to open the next pending milestone by slug in a new
+absolute directory. Start at a clean committed checkpoint in the first
+milestone before ship. For example, with the runtime and installed skill
+directory resolved as described in the router:
+
+```sh
+python3 -B "$runtime/pipeline_state.py" program open --repo "$primary" \
+  --milestone saved-searches --checkout "$HOME/projects/app-search" \
+  --template "$skill/templates/state.md"
+python3 -B "$runtime/pipeline_state.py" program list --repo "$primary"
+```
+
+Run the router separately in each returned checkout. Each has its own
+`.project/`, bound branch, inspection, approval checkpoints, task worktrees
+and review evidence. A clone starts from the fetched default branch with
+the approved charter, synthesis and roadmap. It never inherits the other
+build's unshipped product changes. Separate Git directories let both builds
+use task T001 without sharing a task branch or its authorization.
+
+The local queue lives in the opening checkout's Git directory. Each child
+has a pointer to that queue. Keep these directories on one machine and at
+their original paths until all entries land. Cloning does not install local
+Git hooks. Restore the project's [guard wiring](https://github.com/open-gsd/gsd-path/blob/main/UPDATE.md#update-the-project-runtime-and-guard-hooks)
+in each clone before dispatch. Never copy another project's Git configuration.
+
+### Build and ship
+
+1. Open consecutive independent entries in roadmap order from the original
+   checkout. A saved lookahead or a multi-repository build excludes this mode.
+   Finish a batch before changing the roadmap. Use planning-only lookahead
+   when the next milestone depends on the one still building.
+2. Build entry and readiness reserve declared task paths under a shared lock.
+   A directory claim includes its children. If claims overlap, revise the
+   conflicting plan through the normal gates or wait for the owner to land.
+3. Only the entry named by `ship_turn` can enter final verification.
+   At a clean ship checkpoint run `program sync --repo "$checkout"` through
+   the same helper. It checks the fetched default, preserves local task
+   ancestry and brings in upstream product changes, archives and shipped
+   roadmap fields. Changed owned paths, runtime or scope stop the sync.
+   If sync stops unexpectedly, retry it before making any more commits.
+   A retry checks the recorded merge and stops if the branch moved elsewhere.
+   Resolve drift through the planning and review gates. Never force a merge.
+4. Run normal ship on the resulting HEAD, including project Verify, final
+   review, archive validation and integration. Then run `program finish
+   --repo "$checkout"`. It checks the remote integration proof before
+   handing the turn to the next checkout. Continue from that checkout.
+   After the last turn, use the final checkout for the next normal milestone.
+
+### More work after shipping
+
+For pending work, request a boundary re-slice before approving the next
+intent. After the last entry ships, explicitly request an extension. Path
+validates integration and binds the next unused number, then inspects the
+updated code. A single-milestone project can start a program at this new
+boundary through charter approval, research and decisions. Existing archives
+keep their numbers.
+
+Use tracker briefs as input. The roadmapper translates them to the
+[roadmap format](https://github.com/open-gsd/gsd-path/blob/main/skills/gsd-path/templates/roadmap.md) and retains tracker
+IDs in scope. Supply one or more consecutive Markdown entries starting at
+`### M002 — saved-searches` for a project whose M001 has shipped. Leave
+status pending and Archive and Integrated null. Run `program propose --repo
+"$checkout" --brief "$absolute_file"`. Review the proposed roadmap and
+approve it through the existing roadmap gate. This command never approves
+work or writes back to the tracker.
+
 ## Agent and concurrency contract
 
 Use the host-specific child-agent tool defined by the runtime dispatch contract

@@ -9,6 +9,10 @@ milestone loop. While a milestone builds, the next one can be planned in
 parallel under `.project/next/` (lookahead); a building milestone can also be
 abandoned on an explicit ruling, archiving its partial work for a re-slice.
 
+For independent builds in the same repository, see
+[Parallel milestones](WORKFLOW.md#parallel-milestones). The opt-in workflow
+uses isolated local clones and ships in roadmap order.
+
 **Hosts with a passing full live milestone for release 1.7.1:** Codex, Claude
 Code, Grok, OpenCode, Antigravity CLI, Cursor, and Kimi Code.
 

@@ -30,6 +30,7 @@
     "scripts/worktree_paths.py",
     "scripts/build_recovery.py",
     "scripts/state_checkpoint.py",
+    "scripts/program.py",
     "scripts/roadmap.py",
     "scripts/state_promote.py",
     "scripts/discussion_validate.py",

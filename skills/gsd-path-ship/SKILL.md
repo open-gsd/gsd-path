@@ -50,6 +50,13 @@ exact current branch and archive values: blocking passes `--set-status
 blocked`; the log-only event passes `--set-status active` and the event text,
 so the position is unchanged. Then:
 
+For a parallel checkout check `pipeline_state.py program list --repo <root>`
+before final review. Wait for this milestone's ship turn. On a clean
+checkpoint run `pipeline_state.py program sync --repo <root>` before recording
+reviewed HEAD. On a blocked sync, stop and report the conflicting paths.
+A synchronization commit requires verification and review at its new HEAD.
+On retries preserve evidence when HEAD and the default base are unchanged.
+
 1. Require STATE `ship/active` produced and committed by the build
    orchestrator, `.project/intent/INTENT.md`,
    `.project/plan/PLAN.md`, all task files, all passing wave reviews, the bound
