@@ -69,8 +69,8 @@ def files(repo, *, syncing=False):
 
 def gate(repo, action):
     """Called by the normal build and ship entry points, including retries."""
-    path = registry(repo)
-    if not path.exists():
+    path = registry(repo) if (repo / ".git").exists() else None
+    if path is None or not path.exists():
         state = repo / ".project/STATE.md"
         if state.is_file():
             text = ps._read_real_file(state, "STATE.md")
