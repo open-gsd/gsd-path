@@ -1,0 +1,356 @@
+"""Exercise parallel milestones against real, private Git origins."""
+from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from scripts import build_state, integration, pipeline_state, program
+from tests.test_build_state import run_git as git, task_text
+from tests.test_pipeline_state import PIPELINE_STATE_SCRIPT, state_text
+
+
+def entry(number, slug, dependencies="[]", status="pending"):
+    return (f"### M{number:03d} — {slug}\nGoal: {slug}\nDepends on: {dependencies}\n"
+            f"Status: {status}\nArchive: null\nIntegrated: null\n\n")
+
+
+class ProgramTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.repo = self.root / "primary"
+        self.other = self.root / "second"
+        self.repo.mkdir()
+        git(self.root, "init", "--bare", "-b", "trunk", "remote")
+        git(self.repo, "init", "-b", "trunk")
+        git(self.repo, "config", "user.name", "Fixture")
+        git(self.repo, "config", "user.email", "fixture@example.org")
+        git(self.repo, "remote", "add", "origin", str(self.root / "remote"))
+        git(self.repo, "commit", "--allow-empty", "-m", "base")
+        git(self.repo, "push", "origin", "trunk")
+        git(self.repo, "switch", "-c", "gsd-path/M001")
+        project = self.repo / ".project"
+        project.mkdir()
+        self.plan(self.repo, "first", "src/one")
+        self.map = entry(1, "first", status="active") + entry(2, "second") + entry(3, "third", "[M001]")
+        for name, body in [("ROADMAP", self.map), ("CHARTER", "Approved program"), ("SYNTHESIS", "## Decisions\n- Yes")]:
+            (project / f"{name}.md").write_text(body, encoding="utf-8")
+        (self.repo / "first-only").write_text("in progress")
+        self.commit(self.repo)
+
+    def commit(self, repo):
+        git(repo, "add", ".")
+        git(repo, "commit", "-m", "fixture")
+
+    def plan(self, repo, slug, path):
+        project = repo / ".project"
+        branch = git(repo, "branch", "--show-current")
+        (project / "STATE.md").write_text(state_text(
+            milestone=slug, phase="build", status="active", branch=branch, default_branch="trunk"), encoding="utf-8")
+        for name in ("tasks", "plan"):
+            (project / name).mkdir(exist_ok=True)
+        (project / "plan/PLAN.md").write_text("## Wave 1\n")
+        (project / "tasks/T001-change.md").write_text(task_text("T001", "Change", 1, (), (path,)), encoding="utf-8")
+
+    def command(self, repo, action, *args, error=None):
+        result = subprocess.run([sys.executable, "-B", str(PIPELINE_STATE_SCRIPT),
+                                 "program", action, "--repo", str(repo), *args],
+                                capture_output=True, encoding="utf-8")
+        if error:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr)
+            return
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def start(self):
+        return self.command(self.repo, "open", "--milestone", "second", "--checkout", str(self.other))
+
+    def test_two_builds_with_same_task_id_and_one_ship_turn(self):
+        initial = git(self.repo, "rev-parse", "HEAD")
+        self.start()
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), initial)
+        self.assertFalse((self.other / "first-only").exists())
+        self.assertFalse((self.other / ".project/tasks").exists())
+        state = pipeline_state.load_state(self.other)[0]
+        self.assertEqual((state.branch, state.phase, state.default_branch), ("gsd-path/M002", "inspect", "trunk"))
+        self.assertEqual(pipeline_state.route_state(self.other)["route"]["phase"], "inspect")
+        self.plan(self.other, "second", "src/two")
+        self.commit(self.other)
+        for repo in (self.repo, self.other):
+            self.assertEqual([task["id"] for task in build_state.ready(str(repo))["ready"]], ["T001"])
+        from scripts import isolation
+        with mock.patch.dict(os.environ, {"GSD_PATH_WORKTREE_ROOT": str(self.root / "worktrees")}):
+            isolates = [isolation.isolate_task(r, git(r, "rev-parse", "HEAD"), "T001", 2)
+                        for r in (self.repo, self.other)]
+            self.assertNotEqual(isolates[0]["worktree"], isolates[1]["worktree"])
+            self.assertEqual([i["task_branch"] for i in isolates], ["gsd-path-task/T001"] * 2)
+
+            def land(repo, isolate, path):
+                source = Path(isolate["worktree"])
+                (source / "src").mkdir()
+                (source / path).write_text(path)
+                relative = ".project/tasks/T001-change.md"
+                task = source / relative
+                task.write_text(task.read_text(encoding="utf-8").replace("agent: null", "agent: coder"),
+                                encoding="utf-8")
+                return isolation.land(repo, source, isolate["base"], "T001", "Change", relative, [path])
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(land, (self.repo, self.other), isolates, ("src/one", "src/two")))
+            self.assertEqual([r["bound_branch"] for r in results], ["gsd-path/M001", "gsd-path/M002"])
+            self.assertFalse((self.repo / "src/two").exists())
+            self.assertFalse((self.other / "src/one").exists())
+            self.assertEqual((self.repo / "src/one").read_text(), "src/one")
+            self.assertEqual((self.other / "src/two").read_text(), "src/two")
+        board = self.command(self.other, "list")
+        self.assertEqual([row["phase"] for row in board["tracks"]], ["build", "build"])
+        self.assertEqual(board["ship_turn"], "first")
+        self.command(self.other, "sync", error="waiting for first")
+        self.command(self.repo, "finish", error="verified integration")
+        self.command(self.repo, "open", "--milestone", "second", "--checkout", str(self.root / "extra"),
+                     error="already open")
+
+    def test_dependency_and_ownership_conflicts(self):
+        self.command(self.repo, "open", "--milestone", "third", "--checkout", str(self.other),
+                     error="M001")
+        self.assertFalse(self.other.exists())
+        self.start()
+        self.plan(self.other, "second", "src")
+        self.commit(self.other)
+        with self.assertRaisesRegex(build_state.BuildStateError, "src/one"):
+            build_state.ready(str(self.other))
+
+    def test_ship_waits_for_proof_and_imports_landing_before_review(self):
+        self.start()
+        self.plan(self.other, "second", "src/two")
+        (self.other / "second-only").write_text("local")
+        self.commit(self.other)
+        with self.assertRaisesRegex(pipeline_state.PipelineStateError, "waiting for first"):
+            pipeline_state.record_shipment(self.other, ".project/archive/002-second", "premature")
+        project = self.repo / ".project"
+        archive = ".project/archive/001-first"
+        (self.repo / archive).mkdir(parents=True)
+        (self.repo / archive / "evidence").write_text("preserved")
+        (project / "STATE.md").write_text(state_text(
+            milestone="first", phase="shipped", status="done", archive=archive,
+            branch="gsd-path/M001", default_branch="trunk"), encoding="utf-8")
+        (project / "ROADMAP.md").write_text(
+            self.map.replace("active", "shipped", 1).replace("Archive: null", "Archive: " + archive, 1),
+            encoding="utf-8")
+        self.commit(self.repo)
+        self.command(self.repo, "finish", error="verified integration")
+        git(self.repo, "push", "origin", "HEAD:trunk")
+        landing = git(self.repo, "rev-parse", "HEAD")
+        with mock.patch.object(integration, "validate_integrated", return_value={"landing": landing}):
+            program.run(Namespace(repo=self.repo, operation="finish"))
+        self.command(self.other, "sync")
+        git(self.other, "merge-base", "--is-ancestor", landing, "HEAD")
+        self.assertEqual((self.other / archive / "evidence").read_text(), "preserved")
+        self.assertEqual((self.other / "second-only").read_text(), "local")
+        self.assertEqual((self.other / "first-only").read_text(), "in progress")
+        self.assertEqual(pipeline_state.load_state(self.other)[0].milestone, "second")
+        roadmap = (self.other / ".project/ROADMAP.md").read_text(encoding="utf-8")
+        self.assertIn("Integrated: " + landing, roadmap)
+        self.assertEqual(roadmap.count("Status: active"), 1)
+        self.assertIn("Status: active", roadmap.split("### M002")[1].split("### M003")[0])
+        self.assertEqual(git(self.other, "status", "--porcelain"), "")
+        self.assertEqual(self.command(self.other, "sync")["status"], "current")
+
+    def test_propose_external_brief_at_terminal_boundary_and_after_single(self):
+        from scripts import state_checkpoint
+        project = self.repo / ".project"
+        brief = self.root / "brief.md"
+
+        def block(number, slug):
+            return entry(number, slug).replace("Status:", "Surfaces: none\nStatus:") + (
+                "Scope: in\n- Tracker ABC-17\nScope: out\n- None\nSuccess criteria\n"
+                "1. Export works\nRisks\n- Format drift\nOpen questions\n- None\n")
+
+        history = ("# Roadmap\n\n## Milestones\n\n" + block(1, "first")).replace(
+            "Status: pending", "Status: shipped").replace("Archive: null", "Archive: .project/archive/001-first")
+        git(self.repo, "switch", "-c", "gsd-path/M002")
+        old = project / "archive/001-first"
+        old.mkdir(parents=True)
+        (old / "manifest.md").write_text("immutable")
+        for single in (True, False):
+            with self.subTest(single=single):
+                roadmap = project / "ROADMAP.md"
+                if single:
+                    roadmap.unlink()
+                else:
+                    roadmap.write_text(history, encoding="utf-8")
+                (project / "STATE.md").write_text(state_text(
+                    milestone="null", phase="roadmap" if single else "define", status="active",
+                    branch="gsd-path/M002", default_branch="trunk"), encoding="utf-8")
+                self.commit(self.repo)
+                head = git(self.repo, "rev-parse", "HEAD")
+                brief.write_text(block(2, "second").replace("Status: pending", "Status: shipped"), encoding="utf-8")
+                self.command(self.repo, "propose", "--brief", str(brief), error="pending")
+                self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+                brief.write_text(block(2, "second"), encoding="utf-8")
+                result = self.command(self.repo, "propose", "--brief", str(brief))
+                self.assertEqual(result["status"], "awaiting-approval")
+                self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+                self.assertIsNone(pipeline_state.load_state(self.repo)[0].milestone)
+                if not single:
+                    self.assertTrue(roadmap.read_text(encoding="utf-8").startswith(history))
+                state_checkpoint.checkpoint_approval(self.repo, "roadmap", head, selected_milestone="second")
+                self.assertIn("Status: active", roadmap.read_text(encoding="utf-8"))
+                self.assertEqual((old / "manifest.md").read_text(), "immutable")
+
+    def test_finish_uses_actual_archive_and_remote_tag_proof(self):
+        from tests.test_archive_milestone import ArchiveMilestoneTests
+        case = ArchiveMilestoneTests()
+        repo = self.root / "publisher"
+        repo.mkdir()
+        case.make_publishable_bound_repo(repo, self.root / "published.git")
+        case.ship_canonical_bound(repo)
+        removed = {"root": str(self.root / "removed"), "milestone": "earlier", "branch": "gsd-path/M000",
+                   "synced": True, "files": [], "landing": {"commit": "1"*40}}
+        pipeline_state._write_json(program.registry(repo), {"tracks": [
+            removed, {"root": str(repo), "milestone": "demo", "branch": "gsd-path/M001",
+                      "synced": True, "files": []}]})
+        self.command(repo, "finish", error="verified integration")
+        result = case.integrate(repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.command(repo, "finish")["status"], "integrated")
+        board = self.command(repo, "list")
+        self.assertIsNone(board["ship_turn"])
+        self.assertEqual([(row["milestone"], row["phase"], row["status"]) for row in board["tracks"]],
+                         [("earlier", "shipped", "done"), ("demo", "shipped", "done")])
+
+    def test_queue_blocks_serial_restart_and_missing_link_blocks_ship(self):
+        from scripts import pipeline_git
+        self.start()
+        with self.assertRaisesRegex(pipeline_git.PipelineGitError, "parallel program"):
+            pipeline_git.bind_next_milestone_branch(self.repo, "gsd-path/M002", "gsd-path/M001",
+                                                     "0"*40, "origin/trunk", "0"*40, "0"*40)
+        (self.other / ".git/gsd-path-program-owner.json").unlink()
+        with self.assertRaisesRegex(pipeline_state.PipelineStateError, "missing program"):
+            program.gate(self.other, "ship")
+
+    def test_runtime_and_unsynced_final_are_guarded(self):
+        from scripts import lean_verification, check_handoffs
+        self.start()
+        state = self.other / ".project/STATE.md"
+        state.write_text(state_text(milestone="second", phase="ship", status="active",
+                                    branch="gsd-path/M002", default_branch="trunk"), encoding="utf-8")
+        self.commit(self.other)
+        with self.assertRaisesRegex(check_handoffs.HandoffError, "waiting for first"):
+            lean_verification.prepare_final(self.other, git(self.other, "rev-parse", "HEAD"))
+        self.assertFalse((self.other / ".project/build/verify-ledger.jsonl").exists())
+        self.assertFalse((self.other / ".project/review").exists())
+
+    def test_refuses_an_active_pipeline_on_the_default_branch(self):
+        git(self.repo, "push", "origin", "HEAD:trunk")
+        self.command(self.repo, "open", "--milestone", "second", "--checkout", str(self.other),
+                     error="active pipeline")
+        self.assertFalse(self.other.exists())
+
+    def test_pinned_runtime_opens_three_tracks_and_reports_blockers(self):
+        from scripts import runtime_store
+        package = PIPELINE_STATE_SCRIPT.parents[1]
+        (self.repo / ".project/ROADMAP.md").write_text(self.map.replace("[M001]", "[]"), encoding="utf-8")
+        self.commit(self.repo)
+        home = self.root / "home"
+        home.mkdir()
+        with mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}):
+            pin = runtime_store.publish(package)
+            helper = home / ".gsd-path/runtimes" / pin["digest"] / "pipeline_state.py"
+            for slug in ("second", "third"):
+                opened = subprocess.run([sys.executable, "-B", str(helper), "program", "open",
+                                         "--repo", str(self.repo), "--milestone", slug,
+                                         "--checkout", str(self.root / slug),
+                                         "--template", str(package / "skills/gsd-path/templates/state.md")],
+                                        cwd=self.repo, capture_output=True, encoding="utf-8")
+                self.assertEqual(opened.returncode, 0, opened.stderr)
+        board = self.command(self.root / "third", "list")
+        self.assertEqual([r["milestone"] for r in board["tracks"]], ["first", "second", "third"])
+        self.assertEqual([r["status"] for r in board["tracks"]], ["active"] * 3)
+        self.assertEqual(board["tracks"][2]["waiting_for"], "first")
+
+    def test_sync_rejects_product_drift_without_modifying_either_tree(self):
+        self.start()
+        writer = self.root / "writer"
+        git(self.root, "clone", "remote", str(writer))
+        git(writer, "config", "user.email", "test@example.org")
+        git(writer, "config", "user.name", "Fixture")
+        (writer / "src").mkdir()
+        (writer / "src/one").write_text("conflict")
+        self.commit(writer)
+        git(writer, "push", "origin", "trunk")
+        head = git(self.repo, "rev-parse", "HEAD")
+        self.command(self.repo, "sync", error="src/one")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+        self.assertFalse((self.repo / "src/one").exists())
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        with self.assertRaisesRegex(program.Error, "sync"):
+            program.gate(self.repo, "ship")
+
+    def interrupt_sync(self, *, after_merge):
+        self.start()
+        writer = self.root / "writer"
+        git(self.root, "clone", "remote", str(writer))
+        git(writer, "config", "user.email", "test@example.org")
+        git(writer, "config", "user.name", "Fixture")
+        (writer / "upstream").write_text("incoming")
+        self.commit(writer)
+        git(writer, "push", "origin", "trunk")
+
+        run_git = program.git
+
+        def interrupt(repo, *args):
+            if args[0] != "merge":
+                return run_git(repo, *args)
+            if after_merge:
+                run_git(repo, *args)
+            raise OSError("interrupted sync")
+
+        with mock.patch.object(program, "git", side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, "interrupted sync"):
+                program.run(Namespace(repo=self.repo, operation="sync"))
+        with self.assertRaisesRegex(program.Error, "sync"):
+            program.gate(self.repo, "ship")
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def test_sync_resumes_after_fast_forward_without_reapplying_product(self):
+        head = self.interrupt_sync(after_merge=True)
+        self.assertEqual((self.repo / "upstream").read_text(), "incoming")
+        self.command(self.repo, "sync")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+        program.gate(self.repo, "ship")
+
+    def test_sync_rechecks_upstream_before_fast_forward(self):
+        self.interrupt_sync(after_merge=False)
+        self.assertFalse((self.repo / "upstream").exists())
+        self.command(self.repo, "sync")
+        self.assertEqual((self.repo / "upstream").read_text(), "incoming")
+        program.gate(self.repo, "ship")
+
+    def test_interrupted_sync_rejects_unexpected_head(self):
+        self.interrupt_sync(after_merge=False)
+        git(self.repo, "commit", "--allow-empty", "-m", "unrelated commit")
+        self.command(self.repo, "sync", error="moved during sync")
+        self.assertFalse((self.repo / "upstream").exists())
+
+    def test_sync_rejects_unrelated_program_changes_on_default(self):
+        self.start()
+        writer = self.root / "writer"
+        git(self.root, "clone", "remote", str(writer))
+        git(writer, "config", "user.email", "test@example.org")
+        git(writer, "config", "user.name", "Fixture")
+        (writer / ".project").mkdir()
+        (writer / ".project/CHARTER.md").write_text("another program")
+        self.commit(writer)
+        git(writer, "push", "origin", "trunk")
+        head = git(self.repo, "rev-parse", "HEAD")
+        self.command(self.repo, "sync", error="program files changed")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)

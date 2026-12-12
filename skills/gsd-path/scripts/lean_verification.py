@@ -13,12 +13,13 @@ from pathlib import Path
 if __package__:
     from scripts import _common
     from scripts import check_handoffs as contracts
-    from scripts import build_state, isolation
+    from scripts import build_state, isolation, program
 else:
     import _common
     import check_handoffs as contracts
     import build_state
     import isolation
+    import program
 
 
 def _git(repo, *arguments):
@@ -206,6 +207,10 @@ def _require_ship_inputs(repo, expected_head):
     contracts._require_state(repo, "ship", "active", ".project")
     if _git(repo, "rev-parse", "HEAD") != expected_head:
         raise contracts.HandoffError("primary HEAD changed")
+    try:
+        program.gate(repo, "ship")
+    except program.Error as error:
+        raise contracts.HandoffError(str(error)) from error
     isolation.prune_host_scratch(repo / ".project")
     # Ignored, untracked entries (.DS_Store) never ship, so they are not artifacts.
     visible = _common.git_visible_entries(repo / ".project")

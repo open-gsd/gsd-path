@@ -18,7 +18,7 @@ except ImportError:
     import status_runtime
 
 RUNTIME_FILES = (
-    "pipeline_state.py", "roadmap.py", "check_handoffs.py", "check_task_briefs.py",
+    "pipeline_state.py", "program.py", "roadmap.py", "check_handoffs.py", "check_task_briefs.py",
     "isolation.py", "discussion_records.py", "pipeline_git.py", "promote_lookahead.py",
     "detect_project.py", "pipeline_diagnose.py", "pipeline_undo.py", "archive_milestone.py",
     "review_panel.py", "_common.py", "worktree_paths.py", "build_recovery.py",

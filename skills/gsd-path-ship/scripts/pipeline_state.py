@@ -1847,6 +1847,7 @@ def transition_state(
                 raise PipelineStateError(f"{state.phase} handoff failed: {error}") from error
         if (project_dir == ".project" and (state.phase, state.status) == ("plan", "done")
                 and (after.phase, after.status) == ("build", "active")):
+            _program().gate(resolved, "build")
             _lock_build_members(resolved)
         if state.phase == "build" and after.phase in {"define", "plan"}:
             recovery = _build_recovery().begin(resolved, state, after, event)
@@ -2026,6 +2027,7 @@ def record_shipment(repo: Path, archive: str, event: str) -> dict[str, object]:
     """Journal and atomically replace ROADMAP and STATE shipment metadata."""
     resolved = _repo_root(repo)
     project = _track_root(resolved, ".project")
+    _program().gate(resolved, "ship")
     journal_path = _git_path(resolved, SHIPMENT_JOURNAL_NAME)
     with _state_lock(project):
         state, state_text, state_path = load_state(resolved)
@@ -2388,6 +2390,14 @@ def _lookahead_state_text(
     return text
 
 
+def _program():
+    if __package__:
+        from . import program
+    else:
+        import program
+    return program
+
+
 def open_lookahead(
     repo: Path,
     milestone: str,
@@ -2398,6 +2408,7 @@ def open_lookahead(
         raise PipelineStateError(f"lookahead milestone must be a slug: {milestone}")
     resolved = _repo_root(repo)
     _require_owned(resolved)
+    _program().gate(resolved, "opening lookahead")
     active, active_text, _ = load_state(resolved)
     if (active.phase, active.status) != ("build", "active"):
         raise PipelineStateError("lookahead opens only while the active track is build/active")
@@ -2480,6 +2491,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     approve.add_argument("--patch", action="store_true")
     resume = subparsers.add_parser("resume-checkpoint")
     resume.add_argument("--repo", required=True, type=Path)
+    program = subparsers.add_parser("program")
+    program.add_argument("operation", choices=("open", "list", "sync", "finish", "propose"))
+    program.add_argument("--repo", type=Path, required=True)
+    program.add_argument("--milestone")
+    program.add_argument("--checkout", type=Path)
+    program.add_argument("--brief", type=Path)
+    program.add_argument("--template", type=Path)
     lookahead = subparsers.add_parser("open-lookahead")
     lookahead.add_argument("--repo", required=True, type=Path)
     lookahead.add_argument("--milestone", required=True)
@@ -2567,6 +2585,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         elif args.command == "resume-checkpoint":
             result = state_checkpoint.resume_checkpoint(args.repo)
+        elif args.command == "program":
+            try:
+                result = _program().run(args)
+            except (OSError, ValueError, KeyError, roadmap.RoadmapError, _program().Error) as error:
+                raise PipelineStateError(str(error)) from error
         elif args.command == "open-lookahead":
             result = open_lookahead(args.repo, args.milestone, args.template)
         elif args.command == "promote-next":

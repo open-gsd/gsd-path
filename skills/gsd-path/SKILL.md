@@ -423,6 +423,26 @@ the next milestone — a user request to re-scope the remaining `pending`
 entries, or at `define/active` the `active` entry, routes to the bundled
 [roadmap contract](ROADMAP.md) in re-slice mode.
 
+## Parallel programs (explicit only)
+
+On a parallel build request, run the selected runtime's
+`pipeline_state.py program list --repo <root>`. From the original clean
+program checkout run `pipeline_state.py program open --repo <root>
+--milestone <pending-slug> --checkout <new-absolute-path> --template
+<absolute-skill-dir>/templates/state.md` for each requested consecutive
+dependency-ready entry. Check pending discussion before opening. Return each
+checkout and its branch. Verify the selected runtime and restore the same
+host guard wiring in every clone before running its router starting at
+inspect. Keep one session per checkout. Never share approvals or dispatch
+records across roots. While queued, skip lookahead, re-slicing and ordinary
+next-branch binding.
+
+For a queued milestone after validate-integrated passes, run
+`pipeline_state.py program finish --repo <root>`. When it returns a next
+checkout, hand off to that checkout and stop in this one. Only the last
+checkout continues normal next-milestone routing. Never delete a live queue
+or recreate a missing checkout from unverified state.
+
 ## Lookahead planning (program flow)
 
 Before reading, routing, or writing an existing `.project/next/`, rerun the
@@ -508,8 +528,15 @@ python3 <absolute-bundled-promote-lookahead.py> select-base \
   --remote-default origin/<default_branch>
 ```
 
-When the helper returns `status: complete`, report program completion and stop;
-this means every roadmap entry is terminal (`shipped` or `abandoned`). Otherwise
+When the helper returns `status: complete`, normally report program completion and stop;
+this means every roadmap entry is terminal (`shipped` or `abandoned`).
+On an explicit extension request only, use the verified base and the next
+unused number above both the last roadmap ID and the largest archive prefix.
+Run the normal bind-next below, then the null-milestone inspect transition
+used by single-milestone restart. At define/active before intent approval,
+route to the roadmap contract's extension procedure. For conversion from a
+single milestone, finish integration first, restart normally and request
+program mode at define. Never convert a live ship transaction. Otherwise
 require `status: selected`, require its returned `base` to equal the exact
 fetched SHA, and use its exact returned `branch`; a mismatch or `status: none`
 blocks before branch mutation. For a single-milestone restart, use one plus the

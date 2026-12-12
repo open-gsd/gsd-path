@@ -18,6 +18,7 @@ test-only changes are not listed; the Git history has them.
 - Remove a member repository with `members.py remove`, and change a member's integration mode with `members.py set-integration`.
 - Stop a build round before entry, and a task before isolation, when the host refuses to create a Git worktree, such as the Claude Code sandbox from 2.1.325, with a message that names the likely cause, the installed Claude Code version, and the workaround. `isolation.py probe-worktree` runs the same check on its own.
 - Roll back a pull-request milestone that awaits merge when a required forge check fails, with `archive_milestone.py abandon-integration`: it closes the PR unmerged, rewinds the bound branch, and routes the failing check to patch planning so the milestone re-ships.
+- Build independent milestones in parallel in isolated local clones with `pipeline_state.py program open|list|sync|finish`. Task paths are claimed across clones and milestones ship one at a time in roadmap order. Extend a finished roadmap, or propose new entries from tracker briefs, with `program propose`. See [Parallel milestones](WORKFLOW.md#parallel-milestones).
 
 ### Changed
 - At define, ask where each success criterion's evidence runs. When the verifier cannot reach it, the user restates the criterion, holds it out, or accepts the risk. There is no new table and no new gate.
