@@ -1994,7 +1994,7 @@ def _without_roadmap_mutable_fields(block: str) -> str:
 
 
 def validate_roadmap(
-    root: Path, project_dir: str = DEFAULT_PROJECT_DIR
+    root: Path, project_dir: str = DEFAULT_PROJECT_DIR, *, candidate: Optional[str] = None
 ) -> Dict[str, object]:
     """Validate roadmap structure and dependency ordering."""
 
@@ -2017,7 +2017,7 @@ def validate_roadmap(
         if reopened:
             raise HandoffError("roadmap re-slice is not legal after intent approval")
     relative = f"{project_dir}/ROADMAP.md"
-    text = _read(root, relative)
+    text = _read(root, relative) if candidate is None else candidate
     if re.search(r"(?m)^## Wave |^\|\s*Task\s*\||^Files:\s*", text):
         raise HandoffError("ROADMAP.md must not contain waves, tasks, or file lists")
     # A backticked marker mention is text, not a placeholder (#548).
@@ -2026,7 +2026,21 @@ def validate_roadmap(
 
     blocks = _milestone_blocks(text)
     ids = [milestone for milestone, _, _, _ in blocks]
-    expected = [f"M{number:03d}" for number in range(1, len(ids) + 1)]
+    previous = _head_file(root, relative)
+    first = 1
+    if previous:
+        first = int(_milestone_blocks(previous)[0][0][1:])
+    elif project_dir == ".project" and (root / ".project/archive").is_dir():
+        # Converting a single-milestone history must never reuse an archive ID.
+        if __package__:
+            from .archive_milestone import archive_sequence_entries
+        else:
+            from archive_milestone import archive_sequence_entries
+        try:
+            first = max(archive_sequence_entries(root), default=0) + 1
+        except ArchiveError as error:
+            raise HandoffError(str(error)) from error
+    expected = [f"M{number:03d}" for number in range(first, first + len(ids))]
     if ids != expected:
         raise HandoffError("ROADMAP.md milestone ids must be unique, ordered, and contiguous")
 
@@ -2080,7 +2094,6 @@ def validate_roadmap(
             allow_none=True,
         )
 
-    previous = _head_file(root, relative)
     if previous and previous != text:
         previous_blocks = {
             milestone: raw
