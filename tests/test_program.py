@@ -53,16 +53,16 @@ class ProgramTests(unittest.TestCase):
         project = repo / ".project"
         branch = git(repo, "branch", "--show-current")
         (project / "STATE.md").write_text(state_text(
-            milestone=slug, phase="build", status="active", branch=branch, default_branch="trunk"))
+            milestone=slug, phase="build", status="active", branch=branch, default_branch="trunk"), encoding="utf-8")
         for name in ("tasks", "plan"):
             (project / name).mkdir(exist_ok=True)
         (project / "plan/PLAN.md").write_text("## Wave 1\n")
-        (project / "tasks/T001-change.md").write_text(task_text("T001", "Change", 1, (), (path,)))
+        (project / "tasks/T001-change.md").write_text(task_text("T001", "Change", 1, (), (path,)), encoding="utf-8")
 
     def command(self, repo, action, *args, error=None):
         result = subprocess.run([sys.executable, "-B", str(PIPELINE_STATE_SCRIPT),
                                  "program", action, "--repo", str(repo), *args],
-                                capture_output=True, text=True)
+                                capture_output=True, encoding="utf-8")
         if error:
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(error, result.stderr)
@@ -99,7 +99,8 @@ class ProgramTests(unittest.TestCase):
                 (source / path).write_text(path)
                 relative = ".project/tasks/T001-change.md"
                 task = source / relative
-                task.write_text(task.read_text().replace("agent: null", "agent: coder"))
+                task.write_text(task.read_text(encoding="utf-8").replace("agent: null", "agent: coder"),
+                                encoding="utf-8")
                 return isolation.land(repo, source, isolate["base"], "T001", "Change", relative, [path])
 
             with ThreadPoolExecutor(max_workers=2) as pool:
@@ -140,9 +141,10 @@ class ProgramTests(unittest.TestCase):
         (self.repo / archive / "evidence").write_text("preserved")
         (project / "STATE.md").write_text(state_text(
             milestone="first", phase="shipped", status="done", archive=archive,
-            branch="gsd-path/M001", default_branch="trunk"))
+            branch="gsd-path/M001", default_branch="trunk"), encoding="utf-8")
         (project / "ROADMAP.md").write_text(
-            self.map.replace("active", "shipped", 1).replace("Archive: null", "Archive: " + archive, 1))
+            self.map.replace("active", "shipped", 1).replace("Archive: null", "Archive: " + archive, 1),
+            encoding="utf-8")
         self.commit(self.repo)
         self.command(self.repo, "finish", error="verified integration")
         git(self.repo, "push", "origin", "HEAD:trunk")
@@ -155,7 +157,7 @@ class ProgramTests(unittest.TestCase):
         self.assertEqual((self.other / "second-only").read_text(), "local")
         self.assertEqual((self.other / "first-only").read_text(), "in progress")
         self.assertEqual(pipeline_state.load_state(self.other)[0].milestone, "second")
-        roadmap = (self.other / ".project/ROADMAP.md").read_text()
+        roadmap = (self.other / ".project/ROADMAP.md").read_text(encoding="utf-8")
         self.assertIn("Integrated: " + landing, roadmap)
         self.assertEqual(roadmap.count("Status: active"), 1)
         self.assertIn("Status: active", roadmap.split("### M002")[1].split("### M003")[0])
@@ -187,7 +189,7 @@ class ProgramTests(unittest.TestCase):
                     roadmap.write_text(history, encoding="utf-8")
                 (project / "STATE.md").write_text(state_text(
                     milestone="null", phase="roadmap" if single else "define", status="active",
-                    branch="gsd-path/M002", default_branch="trunk"))
+                    branch="gsd-path/M002", default_branch="trunk"), encoding="utf-8")
                 self.commit(self.repo)
                 head = git(self.repo, "rev-parse", "HEAD")
                 brief.write_text(block(2, "second").replace("Status: pending", "Status: shipped"), encoding="utf-8")
@@ -235,7 +237,7 @@ class ProgramTests(unittest.TestCase):
         self.start()
         state = self.other / ".project/STATE.md"
         state.write_text(state_text(milestone="second", phase="ship", status="active",
-                                    branch="gsd-path/M002", default_branch="trunk"))
+                                    branch="gsd-path/M002", default_branch="trunk"), encoding="utf-8")
         self.commit(self.other)
         with self.assertRaisesRegex(check_handoffs.HandoffError, "waiting for first"):
             lean_verification.prepare_final(self.other, git(self.other, "rev-parse", "HEAD"))
@@ -263,7 +265,7 @@ class ProgramTests(unittest.TestCase):
                                          "--repo", str(self.repo), "--milestone", slug,
                                          "--checkout", str(self.root / slug),
                                          "--template", str(package / "skills/gsd-path/templates/state.md")],
-                                        cwd=self.repo, capture_output=True, text=True)
+                                        cwd=self.repo, capture_output=True, encoding="utf-8")
                 self.assertEqual(opened.returncode, 0, opened.stderr)
         board = self.command(self.root / "third", "list")
         self.assertEqual([r["milestone"] for r in board["tracks"]], ["first", "second", "third"])
