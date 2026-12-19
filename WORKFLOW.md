@@ -871,6 +871,38 @@ Artifact formats are bundled with the installed `gsd-path` skill. Each phase
 resolves and passes their absolute paths. A missing or malformed artifact
 fails its phase gate.
 
+## Factory mode (external orchestrators)
+
+For unattended runs that stop at a **merge-ready pull request** (for example
+`gsd-factory`), enable the user preset:
+
+```sh
+python3 -B "$runtime/path_config.py" apply-preset factory-pull-request --scope user
+```
+
+Poll control-plane JSON from the project runtime:
+
+```sh
+python3 -B "$runtime/pipeline_state.py" factory-snapshot --repo "$root"
+```
+
+The nested `factory_snapshot` object (schema `gsd-path/factory-snapshot/v1`)
+reports the routed phase, active task slice, pull-request URL/state when `gh`
+is available, blockers, and whether the verified-pr stop is satisfied
+(`milestone_terminal`). Regular `status` includes the same block when factory
+mode is enabled. Factory mode keeps integration, isolation, and verify
+contracts unchanged; it only replaces interactive ship/merge prompts with an
+orchestrator handoff at `awaiting-merge`.
+
+### Program extension after a terminal roadmap
+
+When every roadmap entry is `shipped` or `abandoned` and STATE is
+`shipped/done`, `program-extension` reports `extendable: true`. The router
+then follows the program-extension flow in the bundled router skill: bind the
+next `gsd-path/M00N` branch, transition to `inspect/active`, and approve a
+roadmap extension re-slice that appends the new milestone as the only `active`
+entry without mutating settled rows (#562).
+
 ## Error handling
 
 - Missing precondition: route to the phase that produces it.
