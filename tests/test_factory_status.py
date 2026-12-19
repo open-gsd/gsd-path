@@ -19,7 +19,9 @@ class FactoryStatusTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name) / "home"
         self.home.mkdir()
-        self.env = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        self.env = mock.patch.dict(
+            os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home)}
+        )
         self.env.start()
         self.addCleanup(self.env.stop)
 
