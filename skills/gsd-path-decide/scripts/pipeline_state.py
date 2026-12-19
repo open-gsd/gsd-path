@@ -731,6 +731,26 @@ def status_state(repo: Path, project_dir: str = ".project") -> dict[str, object]
     }
     completion = _completion_status(resolved, state, project_dir)
     member_rows = _member_status(resolved, state) if has_git and project_dir == ".project" else None
+    factory_snapshot = None
+    if project_dir == ".project":
+        if __package__:
+            from . import factory_status
+        else:
+            import factory_status
+        profile = factory_status.resolve_factory(resolved)
+        if profile["enabled"]:
+            factory_snapshot = factory_status.enrich_status(
+                resolved,
+                {
+                    "state": state,
+                    "route": route,
+                    "pending_answers": pending,
+                    "pending_error": pending_error,
+                },
+            )
+    handoff = phase_handoff(
+        state, route, _track_root(resolved, project_dir) / "STATE.md", completion, factory_snapshot
+    )
     result = {
         "schema": STATUS_SCHEMA,
         "advance": False,
@@ -760,15 +780,18 @@ def status_state(repo: Path, project_dir: str = ".project") -> dict[str, object]
         "lookahead": lookahead.exists() or lookahead.is_symlink(),
         "journals": journals,
         "next_skill": _next_skill(route if isinstance(route, dict) else {}),
-        "handoff": phase_handoff(state, route, _track_root(resolved, project_dir) / "STATE.md", completion),
+        "handoff": handoff,
     }
+    if factory_snapshot is not None:
+        result["factory_snapshot"] = factory_snapshot
     if member_rows is not None:
         result["members"] = member_rows
     return result
 
 
 def phase_handoff(state: Mapping[str, object], route: Mapping[str, object], path: Path,
-                  completion: Mapping[str, object]) -> dict[str, str]:
+                  completion: Mapping[str, object],
+                  factory_snapshot: Optional[Mapping[str, object]] = None) -> dict[str, str]:
     """Present the authoritative route without granting continuation authority."""
     action = route["action"]
     if action == "run-phase":
@@ -779,13 +802,28 @@ def phase_handoff(state: Mapping[str, object], route: Mapping[str, object], path
     outcome = f"{state['phase']}/{state['status']}"
     if completion["status"] == "unverified":
         outcome = f"Unverified: {outcome}"
-    return {
+    handoff = {
         "outcome": outcome,
         "review": str(path),
         "next": next_action,
         "phase_next": next_action,
         "router_next": router_next,
     }
+    if isinstance(factory_snapshot, Mapping) and factory_snapshot.get("milestone_terminal"):
+        pr = factory_snapshot.get("pull_request")
+        url = pr.get("url") if isinstance(pr, Mapping) else None
+        detail = f" Factory stop reached; pull request {url} is merge-ready." if url else (
+            " Factory verified-pr stop reached; hand off to the control plane for merge."
+        )
+        handoff["factory_next"] = (
+            "Halt unattended execution for human or control-plane merge; do not run interactive ship prompts."
+            + detail
+        )
+    elif isinstance(factory_snapshot, Mapping) and factory_snapshot.get("factory", {}).get("enabled"):
+        handoff["factory_next"] = (
+            "Continue the routed phase under factory mode; poll factory-snapshot or status for blockers."
+        )
+    return handoff
 
 
 def _current_branch(repo: Path) -> Optional[str]:
@@ -2475,6 +2513,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         subparser = subparsers.add_parser(command)
         subparser.add_argument("--repo", required=True, type=Path)
         subparser.add_argument("--project-dir", default=".project")
+    factory = subparsers.add_parser("factory-snapshot")
+    factory.add_argument("--repo", required=True, type=Path)
+    factory.add_argument("--project-dir", default=".project")
+    extension = subparsers.add_parser("program-extension")
+    extension.add_argument("--repo", required=True, type=Path)
     transition = subparsers.add_parser("transition")
     transition.add_argument("--repo", required=True, type=Path)
     transition.add_argument("--project-dir", default=".project")
@@ -2545,6 +2588,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             result = route_state(args.repo, args.project_dir)
         elif args.command == "status":
             result = status_state(args.repo, args.project_dir)
+        elif args.command == "factory-snapshot":
+            if __package__:
+                from . import factory_status
+            else:
+                import factory_status
+            result = factory_status.snapshot(args.repo, args.project_dir)
+        elif args.command == "program-extension":
+            if __package__:
+                from . import factory_status, roadmap
+            else:
+                import factory_status
+                import roadmap
+            resolved = _repo_root(args.repo)
+            state, _, _ = load_state(resolved)
+            path = _track_root(resolved, ".project") / "ROADMAP.md"
+            if not path.is_file():
+                raise PipelineStateError("program extension requires ROADMAP.md")
+            text = _read_real_file(path, "ROADMAP.md")
+            terminal = roadmap.program_terminal(text)
+            shipped = state.phase == "shipped" and state.status == "done" and state.archive
+            result = {
+                "roadmap_terminal": terminal,
+                "extendable": bool(terminal and shipped),
+                "select_base_status": "complete" if terminal else roadmap.select_lookahead(text).get("status"),
+                "state": state.json(),
+            }
         elif args.command == "prepare-build-recovery":
             if args.project_dir != ".project":
                 raise PipelineStateError("build recovery requires the active track")

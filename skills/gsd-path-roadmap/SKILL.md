@@ -46,12 +46,18 @@ approved INTENT.md for the next milestone and a user request to re-scope the
 remaining `pending` entries or, at `define/active` only, to change the scope
 of the `active` entry,
 or `roadmap/active` with STATE.milestone null and an `abandoned` entry in
-ROADMAP.md (the post-abandon re-slice the build orchestrator hands off).
+ROADMAP.md (the post-abandon re-slice the build orchestrator hands off),
+or a program-extension re-slice: `inspect/active` with every roadmap entry
+terminal (`shipped` or `abandoned`) and the user's extension request; when the
+new scope is outside the charter's `Full scope: in`, a CHARTER correction is
+recorded first, and the router has already bound the next `gsd-path/M00N`
+branch with STATE.milestone set to the new slug.
 Enter from `decide/done` only with `pipeline_state.py transition`, exact
 expected phase/status/milestone/branch/archive fields, event `roadmap started`,
 and `--set-phase roadmap --set-status active`; never edit STATE directly. In a
 milestone-boundary re-slice, preserve the entering `inspect/active` or
-`define/active` state throughout the re-slice.
+`define/active` state throughout the re-slice; a program-extension re-slice
+also preserves its entering `inspect/active` state.
 A `define/active` state that the router reports in `corrections` mode already
 has an approved INTENT.md; it blocks.
 Any later phase blocks; mid-milestone
@@ -94,7 +100,10 @@ precondition fails.
    entry byte-for-byte; only `pending` entries are in scope. Entered at
    `define/active`, the `active` entry may also change as the user ruled, but
    its heading (id and slug) and its Status, Depends on, Archive, and
-   Integrated fields stay unchanged.
+   Integrated fields stay unchanged. For a program-extension re-slice the
+   roadmap has no prior `active` entry: append the new milestone as the single
+   `active` entry, using STATE.milestone's slug, with the same preservation
+   rules for `shipped` and `abandoned` entries.
    The output is exactly `.project/ROADMAP.md` — no other location is
    canonical.
 3. Gate ROADMAP.md:
@@ -161,20 +170,24 @@ precondition fails.
    transition below. A `status: none` result blocks without mutation.
    Show every milestone id, goal, and dependency summary as the outcome. Link
    the resolved absolute `.project/ROADMAP.md` path, then ask one explicit next
-   question. For a milestone-boundary re-slice, list `Approve roadmap and
-   resume the active milestone (recommended)` first. For a post-abandon
+   question. For a milestone-boundary or program-extension re-slice, list
+   `Approve roadmap and resume the active milestone (recommended)` first. For
+   a post-abandon
    re-slice, list
    `Approve roadmap and inspect <selected-milestone> (recommended)` first.
    Otherwise list `Approve roadmap and start the first
    pending milestone (recommended)` first. In every case, list `Request
    changes` as the alternative. If the user requests changes,
-   retain the entering state for a milestone-boundary re-slice; otherwise keep
+   retain the entering state for a milestone-boundary or program-extension
+   re-slice; otherwise keep
    `phase: roadmap`, `status: active`. Retain the baseline, revise, and re-gate
    against that same baseline.
 7. On approval, record the full current HEAD and use the bundled approval
    module. For a first roadmap approval use `--kind roadmap`; for either
    re-slice use `--kind roadmap-reslice`. In a milestone-boundary re-slice,
-   `--milestone` is the unchanged active milestone; after abandon, it is the
+   `--milestone` is the unchanged active milestone; in a program-extension
+   re-slice, `--milestone` is STATE.milestone (the new active entry); after
+   abandon, it is the
    helper-selected pending milestone reviewed by the user.
 
    ```text

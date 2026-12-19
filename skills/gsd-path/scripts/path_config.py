@@ -72,7 +72,9 @@ def flatten(data, prefix=''):
 def validate_value(key, value):
     if not isinstance(value, str) or not value or value != value.strip():
         raise ValueError(f'{key} requires a nonempty string')
-    if key == 'integration':
+    if key == 'factory':
+        sibling('factory_status').validate_factory_mode(value)
+    elif key == 'integration':
         if value not in ('direct', 'pull-request', 'external-landing'):
             raise ValueError('integration must be direct, pull-request, or external-landing')
     elif key == 'review_panel':
@@ -103,7 +105,7 @@ def validate_models(data):
 
 def preferences(path, user=False):
     data = read_object(path)
-    allowed = {'integration', 'review_panel', 'models'} if user else {'review_panel'}
+    allowed = {'integration', 'factory', 'review_panel', 'models'} if user else {'review_panel', 'factory'}
     if set(data) - allowed:
         raise ValueError(f'{path}: unknown setting')
     for key, value in data.items():
@@ -118,6 +120,10 @@ def user_defaults():
     return preferences(user_path(), user=True)
 
 
+def apply_preset(name):
+    return sibling('factory_status').apply_preset(name)
+
+
 def initial_state(text):
     mode = user_defaults().get('integration', 'direct')
     for key in ('integration_default', 'integration'):
@@ -129,6 +135,8 @@ def show(repo, scope='project'):
     defaults = user_defaults()
     values = {'integration': {'value': defaults.get('integration', 'direct'),
                               'source': str(user_path()) if 'integration' in defaults else 'built-in'},
+              'factory': {'value': defaults.get('factory', 'off'),
+                          'source': str(user_path()) if 'factory' in defaults else 'built-in'},
               'review_panel': {'value': defaults.get('review_panel', 'off'),
                                'source': str(user_path()) if 'review_panel' in defaults else 'built-in'}}
     models = {key: {'value': value, 'source': str(user_path())}
@@ -143,6 +151,8 @@ def show(repo, scope='project'):
         local = preferences(config)
         if 'review_panel' in local:
             values['review_panel'] = {'value': local['review_panel'], 'source': str(config)}
+        if 'factory' in local:
+            values['factory'] = {'value': local['factory'], 'source': str(config)}
         policy_path = repo / '.project/model-policy.json'
         policy = validate_models(read_object(policy_path))
         models.update({key: {'value': value, 'source': str(policy_path)}
@@ -216,7 +226,7 @@ def set_value(repo, scope, key, value, reset=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('show', 'validate', 'set', 'reset'))
+    parser.add_argument('action', choices=('show', 'validate', 'set', 'reset', 'apply-preset'))
     parser.add_argument('key', nargs='?')
     parser.add_argument('value', nargs='?')
     parser.add_argument('--scope', choices=('user', 'project'), default='project')
@@ -231,9 +241,19 @@ def main():
                 raise ValueError('Update the selected project runtime to use Path settings.')
             if helper.resolve() != Path(__file__).resolve():
                 return subprocess.call([sys.executable, '-B', str(helper), *sys.argv[1:]])
-        if args.action in ('set', 'reset'):
+        if args.action == 'apply-preset':
+            if args.scope != 'user':
+                raise ValueError('apply-preset is user-scoped only')
+            if not args.key:
+                raise ValueError('apply-preset requires PRESET')
+            result = apply_preset(args.key)
+        elif args.action in ('set', 'reset'):
             if not args.key or (args.action == 'set' and args.value is None):
                 raise ValueError('set requires KEY VALUE; reset requires KEY')
+            if args.key == 'factory' and args.action == 'set' and args.value == 'verified-pr':
+                mode = user_defaults().get('integration', 'direct')
+                if mode != 'pull-request':
+                    raise ValueError('factory verified-pr requires user integration pull-request (run apply-preset factory-pull-request)')
             result = set_value(args.repo, args.scope, args.key, args.value, args.action == 'reset')
         else:
             result = show(args.repo, args.scope)
