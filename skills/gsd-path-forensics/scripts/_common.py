@@ -554,6 +554,42 @@ def _patch_ids(repo: Path, commits: Sequence[str]) -> list[Optional[str]]:
     return [by_commit.get(commit) for commit in commits]
 
 
+ADOPTED_LANDING_MODE = "adopted-landing"
+
+
+def adopted_landing_problem(repo: Path, ship: str, landing: str) -> Optional[str]:
+    """Why ``landing`` is not a user-adopted landing of ``ship`` (#617), else None.
+
+    A squash landing cannot be proven by ancestry, so the proof is the annotated
+    milestone tag the approved adoption wrote, plus a ``.project`` tree on the
+    landing identical to the one the ship commit recorded.
+    """
+
+    def git(*arguments: str) -> Optional[str]:
+        result = run_git(repo, *arguments)
+        return result.stdout.strip() if result.returncode == 0 else None
+
+    body = git("show", "-s", "--format=%B", ship) or ""
+    archive = re.search(r"(?m)^Archive: (\.project/archive/[0-9a-z-]+)$", body)
+    if archive is None:
+        return "the ship commit does not name its archive"
+    tag = f"refs/tags/milestone/{archive.group(1).rsplit('/', 1)[1]}"
+    if git("cat-file", "-t", tag) != "tag":
+        return "there is no annotated milestone tag"
+    lines = (git("for-each-ref", "--format=%(contents)", tag) or "").splitlines()
+    for line in (f"Mode: {ADOPTED_LANDING_MODE}", f"Ship: {ship}", f"Landing: {landing}"):
+        if line not in lines:
+            return f"the milestone tag does not record '{line}'"
+    if git("rev-parse", f"{tag}^{{commit}}") != landing:
+        return "the milestone tag does not point at the landing"
+    if run_git(repo, "merge-base", "--is-ancestor", ship, landing).returncode != 1:
+        return "the landing contains the ship commit, so it is not an adopted landing"
+    shipped_tree = git("rev-parse", f"{ship}:.project")
+    if shipped_tree is None or git("rev-parse", f"{landing}:.project") != shipped_tree:
+        return "the landing does not hold .project as shipped"
+    return None
+
+
 def rebase_landing_problem(repo: Path, ship: str, landing: str) -> Optional[str]:
     """Why landing is not a forge rebase merge of ship, or None when it is (#418).
 

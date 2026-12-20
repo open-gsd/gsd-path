@@ -1948,6 +1948,10 @@ def find_ship_commit(project: Path, archive_name: str, *, historical: bool = Fal
         commit, subject = record.split("\x00", 1)
         if subject == expected_subject:
             matches.append(commit)
+    if not matches and historical:
+        adopted = adopted_ship_commit(project, archive_name)
+        if adopted is not None:
+            matches.append(adopted)
     if not matches:
         raise ArchiveError(f"no commit with exact subject {expected_subject!r} in HEAD history")
     if len(matches) != 1:
@@ -1955,6 +1959,26 @@ def find_ship_commit(project: Path, archive_name: str, *, historical: bool = Fal
             f"multiple commits with exact subject {expected_subject!r} in HEAD history"
         )
     return matches[0]
+
+
+def adopted_ship_commit(project: Path, archive_name: str) -> Optional[str]:
+    """The ship commit of an adopted landing that HEAD contains (#617).
+
+    The landing is a squash, so the ship commit is not in HEAD history; the
+    published tag names it and the bound branch keeps it.
+    """
+    tag_ref = f"refs/tags/milestone/{archive_name}"
+    if run_git(project, "rev-parse", "--verify", "--quiet", tag_ref).returncode != 0:
+        return None
+    fields = tag_metadata_fields(project, tag_ref)
+    ship, landing = fields.get("Ship"), fields.get("Landing")
+    if fields.get("Mode") != _common.ADOPTED_LANDING_MODE or not ship or not landing:
+        return None
+    if (run_git(project, "merge-base", "--is-ancestor", landing, "HEAD").returncode != 0
+            or _common.adopted_landing_problem(project, ship, landing) is not None):
+        return None
+    subject = run_git(project, "log", "-1", "--format=%s", ship)
+    return ship if subject.stdout.strip() == ship_subject(archive_name) else None
 
 
 def validate_shipped_roadmap(text: str, state: PipelineState, archive: str) -> None:
@@ -2297,6 +2321,17 @@ def parser() -> argparse.ArgumentParser:
         ),
     )
 
+    integrate_parser.add_argument(
+        "--adopt-landed",
+        metavar="SHA",
+        help=(
+            "user-approved recovery when the milestone's work reached the default "
+            "branch outside Path (for example as squash merges, with the milestone "
+            "pull request closed): record that exact live default-branch tip as the "
+            "landing. Makes no merge. Pull-request integration only"
+        ),
+    )
+
     abandon_parser = subparsers.add_parser(
         "abandon",
         help="abandon the active build milestone and archive its partial artifacts",
@@ -2376,7 +2411,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     file=sys.stderr,
                 )
                 return 2
-            result = integration.integrate(arguments.repo, arguments.slug, adopt_bound)
+            adopt_landed = arguments.adopt_landed
+            if adopt_landed is not None:
+                adopt_landed = adopt_landed.lower()
+                if not re.fullmatch(r"[0-9a-f]{40}", adopt_landed):
+                    raise ArchiveError(f"--adopt-landed expects a 40-hex SHA, got {adopt_landed!r}")
+            result = integration.integrate(arguments.repo, arguments.slug, adopt_bound, adopt_landed)
         else:
             result = validate(arguments.repo)
     except (ArchiveError, OSError) as error:
