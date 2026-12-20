@@ -14,6 +14,7 @@ test-only changes are not listed; the Git history has them.
 ## [Unreleased]
 
 ### Added
+- `integrate --adopt-landed <SHA>`: on the user's ruling, record a `pull-request` milestone whose work reached the default branch outside Path, such as squash merges with the milestone PR closed, so the next milestone can bind (#617).
 - Ship a filled-in passing wave review, final review, and gap review under `templates/examples/`, and check them with `check_handoffs`.
 - Remove a member repository with `members.py remove`, and change a member's integration mode with `members.py set-integration`.
 - Stop a build round before entry, and a task before isolation, when the host refuses to create a Git worktree, such as the Claude Code sandbox from 2.1.325, with a message that names the likely cause, the installed Claude Code version, and the workaround. `isolation.py probe-worktree` runs the same check on its own.

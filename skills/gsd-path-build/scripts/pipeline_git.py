@@ -442,11 +442,13 @@ def _require_tag_integration_proof(
         raise PipelineGitError("shipped archive does not match the previous branch")
     ref = f"refs/tags/milestone/{match.group(1)}"
     fields = _milestone_tag_fields(repo, ref)
-    if set(fields) != TAG_PROOF_FIELDS[mode]:
+    adopted = mode == "pull-request" and fields.get("Mode") == _common.ADOPTED_LANDING_MODE
+    expected = {"Mode", "Ship", "Landing"} if adopted else TAG_PROOF_FIELDS[mode]
+    if set(fields) != expected:
         raise PipelineGitError(f"{mode} integration proof is incomplete")
-    if fields["Mode"] != mode or fields["Ship"] != ship:
+    if (not adopted and fields["Mode"] != mode) or fields["Ship"] != ship:
         raise PipelineGitError(f"{mode} integration proof does not match shipped state")
-    if mode == "pull-request" and re.fullmatch(
+    if mode == "pull-request" and not adopted and re.fullmatch(
         r"https://github\.com/[^/]+/[^/]+/pull/[1-9][0-9]*",
         fields["Pull-Request"],
     ) is None:
@@ -487,10 +489,15 @@ def _require_tag_integration_proof(
     ).stdout.split()
     rebased = (
         mode == "pull-request"
+        and not adopted
         and len(parents) == 2
         and _common.rebase_landing_problem(repo, ship, landing) is None
     )
-    if not rebased and (len(parents) != 3 or parents[2] != ship):
+    if adopted:
+        problem = _common.adopted_landing_problem(repo, ship, landing)
+        if problem is not None:
+            raise PipelineGitError(f"adopted landing is not proven: {problem}")
+    elif not rebased and (len(parents) != 3 or parents[2] != ship):
         raise PipelineGitError(f"{mode} integration proof has invalid merge topology")
     first_parent = _run_git(repo, "rev-list", "--first-parent", base).stdout.splitlines()
     if landing not in first_parent:
@@ -857,12 +864,19 @@ def bind_next_milestone_branch(
         check=False,
     )
     # A forge rebase merge lands copies of the ship commits (#418); the
-    # pull-request milestone tag must then prove the landing.
+    # pull-request milestone tag must then prove the landing. An adopted tag
+    # is read first: a replayed landing must not be taken for a rebase merge,
+    # which would retire the only ref that keeps the ship commit.
+    adopted = (
+        integrated.returncode == 1
+        and _common.adopted_landing_problem(repo, ship_sha, landing_sha) is None
+    )
     rebased = (
         integrated.returncode == 1
+        and not adopted
         and _common.rebase_landing_problem(repo, ship_sha, landing_sha) is None
     )
-    if integrated.returncode == 1 and not rebased:
+    if integrated.returncode == 1 and not rebased and not adopted:
         raise PipelineGitError("milestone landing does not contain the ship commit")
     if integrated.returncode not in (0, 1):
         detail = integrated.stderr.strip() or integrated.stdout.strip()
@@ -880,7 +894,7 @@ def bind_next_milestone_branch(
     if landing_integrated.returncode != 0:
         detail = landing_integrated.stderr.strip() or landing_integrated.stdout.strip()
         raise PipelineGitError(f"could not verify integrated branch: {detail}")
-    if allow_remote_absent or rebased:
+    if allow_remote_absent or rebased or adopted:
         proven_landing = _require_tag_integration_proof(
             repo,
             ship_sha,
@@ -991,6 +1005,10 @@ def bind_next_milestone_branch(
 
     remote_previous = _remote_ref_sha(repo, f"refs/heads/{previous_branch}")
     if remote_previous is None:
+        if adopted:
+            raise PipelineGitError(
+                f"origin/{previous_branch} is missing; an adopted landing keeps the ship commit only there"
+            )
         if not allow_remote_absent and (
             current != branch or journal["stage"] not in {"switched", "retired"}
         ):
@@ -1009,15 +1027,18 @@ def bind_next_milestone_branch(
         journal["stage"] = "switched"
         _write_bind_next_journal(journal_path, journal)
 
-    retire_previous_branch(
-        repo,
-        previous_branch,
-        ship_sha,
-        allow_remote_absent=(
-            allow_remote_absent or journal["stage"] in {"switched", "retired"}
-        ),
-        rebased=rebased,
-    )
+    # An adopted landing does not contain the ship commit, so the bound branch is
+    # the only ref that keeps it reachable: it is not retired.
+    if not adopted:
+        retire_previous_branch(
+            repo,
+            previous_branch,
+            ship_sha,
+            allow_remote_absent=(
+                allow_remote_absent or journal["stage"] in {"switched", "retired"}
+            ),
+            rebased=rebased,
+        )
     _retire_members(repo, ship_sha)
     journal["stage"] = "retired"
     _write_bind_next_journal(journal_path, journal)
