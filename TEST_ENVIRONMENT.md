@@ -15,15 +15,21 @@ the default offline suite.
 | **git** | any recent | ubuntu-latest and windows-latest defaults | worktree/isolation tests need git 2.31+ |
 | **bash** (Windows only) | Git for Windows | windows-latest default | Verify commands run in Git for Windows' `bash.exe`, never the System32 WSL launcher (`GSD_PATH_BASH` overrides) |
 
+CI runs the suites of `npm run verify` with several test processes at a time:
+`node scripts/dev/py.mjs -m tests.ci_shard INDEX TOTAL [--node]` runs one shard
+(`0 1` is the whole suite) and prints each test module's time. The tests spend
+their time in git and helper processes, so one test at a time leaves most of a
+machine idle. A module slower than `PART_SECONDS` in `tests/ci_shard.py` is
+dealt out, test by test, over several processes.
+
 The `windows` CI job runs the same gate natively on `windows-latest` with
 Python 3.9 and 3.12, and blocks like the POSIX jobs. Each Python version runs
-as seven shards; `node scripts/dev/py.mjs -m tests.ci_shard INDEX TOTAL` runs
-one shard locally and prints each test module's time. Allocation uses measured
-Windows timings in `tests/windows_ci_seconds.json` from
-[CI run 40084295374](https://github.com/open-gsd/gsd-path/actions/runs/40084295374).
-Refresh those timings when the workload changes. Seven shards follow from
-135.5 minutes of Python work divided by the longest module (19.6 minutes),
-rounded up. More shards increase runner demand; queue time can offset savings.
+as seven shards, balanced with the measured Windows timings in
+`tests/windows_ci_seconds.json` from
+[CI run 51811316185](https://github.com/open-gsd/gsd-path/actions/runs/51811316185).
+Refresh those timings when the workload changes. A pull request that changes
+only text that no test reads (the list is in `ci.yml`) skips the Windows tests;
+Linux still runs them all.
 
 On Windows, fixture projects' Verify commands call `python3`, as POSIX projects
 do, so the test run needs a real `python3` on PATH. CI copies `python.exe` to
