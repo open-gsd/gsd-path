@@ -1,3 +1,5 @@
+@AGENTS.md
+
 ## Agent skills
 
 Repository-only: `docs/agents/` configures this source repository and is not installed into consumer projects.

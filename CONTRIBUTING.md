@@ -39,6 +39,9 @@ make verify
 `make verify` is the same offline gate that CI runs. It needs no API key and
 no coding-agent host.
 
+Repo-only agent config (issue triage labels, domain docs) lives in
+`docs/agents/`. Agents that read no `CLAUDE.md` should read it too.
+
 ## Rules for a change
 
 - **Edit the canonical file.** Helper scripts live in `scripts/`. Shared
