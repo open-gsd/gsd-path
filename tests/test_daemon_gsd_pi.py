@@ -109,6 +109,37 @@ class GsdPiReaderTests(unittest.TestCase):
         lock.unlink()
         self.assertEqual(self.probe()["workflow"]["label"], "In research")
 
+    def external_gsd_fixture(self) -> Path:
+        external = Path(self.tmp.name) / "projects" / "project-id"
+        external.parent.mkdir()
+        self.base.rename(external)
+        state = STATE.format(phase="pre-planning", blocker="None")
+        write(external / "STATE.md", state.replace("Execute T01 in S02.", "Plan milestone M002."))
+        write(external / "auto.lock", json.dumps({"pid": os.getpid(), "unitType": "research-milestone"}))
+        external.with_name(external.name + ".lock").mkdir()
+        return external
+
+    def test_symlinked_gsd_reads_heartbeat_beside_target(self) -> None:
+        external = self.external_gsd_fixture()
+        try:
+            self.base.symlink_to(external, target_is_directory=True)
+        except (NotImplementedError, OSError) as exc:
+            self.skipTest(f"cannot create a directory symlink: {exc}")
+        self.addCleanup(self.base.unlink)
+        self.assertEqual(self.probe()["workflow"]["label"], "In research")
+
+    @unittest.skipUnless(os.name == "nt", "Windows junctions require Windows")
+    def test_junction_gsd_reads_heartbeat_beside_target(self) -> None:
+        import _winapi
+
+        external = self.external_gsd_fixture()
+        try:
+            _winapi.CreateJunction(str(external), str(self.base))
+        except (AttributeError, OSError) as exc:
+            self.skipTest(f"cannot create a directory junction: {exc}")
+        self.addCleanup(self.base.rmdir)
+        self.assertEqual(self.probe()["workflow"]["label"], "In research")
+
     def test_metrics_are_counted_once_and_folder_usage_stays_unassigned(self) -> None:
         host_dir = Path(self.tmp.name) / "sessions"
         for name, timestamp, prompt in (
@@ -144,9 +175,15 @@ class GsdPiReaderTests(unittest.TestCase):
         legacy = watcher.sessions.spend_for(str(self.root), [], "M002")
         self.assertEqual(legacy["milestones"]["M002"]["tokens"], 300)
 
-    def write_claude(self, name, tokens, prompt=ADAPTER_PROMPT, *, cwd=True):
-        messages = [{"type": "assistant", "timestamp": "2026-12-20T00:00:01Z", "uuid": name,
-                     "message": {"model": "claude-sonnet-4-6", "usage": {"input_tokens": tokens}}}]
+    def write_claude(self, name, tokens, prompt=ADAPTER_PROMPT, *, cwd=True, message_id=None, prior_usage=()):
+        messages = []
+        for index, count in enumerate((*prior_usage, tokens)):
+            message = {"model": "claude-sonnet-4-6", "usage": {"input_tokens": count},
+                       "content": [{"type": "text", "text": f"Block {index}"}]}
+            if message_id is not None:
+                message["id"] = message_id
+            messages.append({"type": "assistant", "timestamp": "2026-12-20T00:00:01Z",
+                             "uuid": f"{name}-{index}", "message": message})
         if prompt is not None:
             messages.insert(0, {"type": "user", "message": {"content": prompt}})
         if cwd:
@@ -158,12 +195,14 @@ class GsdPiReaderTests(unittest.TestCase):
                 "startedAt": 1797724800000, "finishedAt": 1797724802000,
                 "tokens": {"input": tokens}, "cost": cost}
 
-    def spend(self, *units):
+    def spend(self, *units, legacy=False):
         write(self.base / "metrics.json", json.dumps({"units": units}))
         with patch.dict(os.environ, {"GSD_DAEMON_CONFIG": str(Path(self.tmp.name) / "config.json")}):
             watcher = Watcher(Config(parents=[self.tmp.name], session_dirs=[str(Path(self.tmp.name) / "sessions")],
                                      prices={"claude-sonnet-4-6": {"input": 2000}}))
         watcher.poll_once()
+        if legacy:
+            return watcher.sessions.spend_for(str(self.root), [], "M002")
         return next(iter(watcher.projects.values())).spend
 
     def test_zero_usage_unit_does_not_hide_transcript(self):
@@ -188,6 +227,22 @@ class GsdPiReaderTests(unittest.TestCase):
 
     def test_adapter_prompt_with_image_can_be_matched(self):
         self.write_claude("image", 100, [{"type": "image"}, {"type": "text", "text": ADAPTER_PROMPT}])
+        self.assertEqual(self.spend(self.unit(100))["tokens_in"], 100)
+
+    def test_two_content_blocks_count_as_one_message_for_covering_unit(self):
+        self.write_claude("two", 400, message_id="msg_two", prior_usage=(400,))
+        self.assertEqual(self.spend(self.unit(400), legacy=True)["tokens_in"], 800)
+        self.assertEqual(self.spend(self.unit(400))["tokens_in"], 400)
+
+    def test_last_of_three_message_lines_supplies_usage_for_matching(self):
+        self.write_claude("three", 100, message_id="msg_three", prior_usage=(75, 125))
+        self.assertEqual(self.spend(self.unit(100), legacy=True)["tokens_in"], 300)
+        self.assertEqual(self.spend(self.unit(100))["tokens_in"], 100)
+
+    def test_repeated_subagent_message_is_matched_with_parent(self):
+        self.write_claude("parent", 50)
+        self.write_claude("parent/subagents/agent-child", 50, None, cwd=False,
+                          message_id="msg_child", prior_usage=(50,))
         self.assertEqual(self.spend(self.unit(100))["tokens_in"], 100)
 
     def test_reused_pid_with_old_heartbeat_leaves_card_phase_and_blocked_status(self):

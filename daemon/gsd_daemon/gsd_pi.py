@@ -89,13 +89,14 @@ def _pid_alive(pid: int) -> bool:
 
 def live_unit_step(base: Path) -> Optional[str]:
     try:
+        base = base.resolve()
         lock = json.loads(_text(base / "auto.lock"))
         pid = lock.get("pid")
         step = _unit_step(lock.get("unitType"))
         # proper-lockfile refreshes this mtime every ten seconds. A PID alone
         # can belong to a different process since the metadata was written.
         heartbeat_age = time.time() - base.with_name(base.name + ".lock").stat().st_mtime
-    except (ValueError, AttributeError, OSError, RecursionError):
+    except (ValueError, AttributeError, OSError, RuntimeError):
         return None
     if (step and abs(heartbeat_age) <= LOCK_FRESH_SECONDS
             and type(pid) is int and 0 < pid <= 2**31 - 1 and _pid_alive(pid)):

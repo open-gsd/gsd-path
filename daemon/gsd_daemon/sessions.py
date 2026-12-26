@@ -90,7 +90,8 @@ def cost_for(prices: dict, model: Optional[str], tokens_in: int, cached: int, to
             + tokens_out * float(price.get("output", 0))) / 1e6
 
 
-def parse_session(path: Path, *, mark_adapters: bool = False) -> Tuple[Optional[str], List[dict]]:
+def parse_session(path: Path, *, mark_adapters: bool = False,
+                  message_ids: Optional[Dict[int, str]] = None) -> Tuple[Optional[str], List[dict]]:
     """Return (cwd, records) for one Codex rollout or Claude transcript."""
     cwd: Optional[str] = None
     records: List[dict] = []
@@ -133,6 +134,9 @@ def parse_session(path: Path, *, mark_adapters: bool = False) -> Tuple[Optional[
                         "tokens_out": _num(usage.get("output_tokens")), "duration_s": None,
                         "subagent": bool(record.get("isSidechain")),
                     })
+                    message_id = message.get("id")
+                    if message_ids is not None and isinstance(message_id, str) and message_id:
+                        message_ids[id(records[-1])] = message_id
                     continue
                 if not isinstance(payload, dict):
                     continue
@@ -242,7 +246,8 @@ def _model_name(record: dict) -> str:
     return model.rsplit("/", 1)[-1] if isinstance(model, str) else ""
 
 
-def _covered_transcripts(groups: Dict[str, List[dict]], units: List[dict]) -> set:
+def _covered_transcripts(groups: Dict[str, List[dict]], units: List[dict],
+                         message_ids: Dict[int, str]) -> set:
     """Match whole sessions to units without relying on a time window alone."""
     windows = []
     for index, unit in enumerate(units):
@@ -254,6 +259,10 @@ def _covered_transcripts(groups: Dict[str, List[dict]], units: List[dict]) -> se
     matches: Dict[str, List[int]] = {}
     counts = {}
     for name, records in groups.items():
+        # Claude repeats usage on each content block. Only the last line per
+        # message participates in matching, leaving the displayed logs intact.
+        messages = {message_ids.get(id(record), id(record)): record for record in records}
+        records = list(messages.values())
         usage = counts[name] = _token_counts(records)
         timestamps = [_epoch(record.get("at")) for record in records]
         if not any(usage) or any(at is None for at in timestamps):
@@ -334,7 +343,7 @@ class SessionIndex:
         # does not re-read the head of every session file on the machine.
         self._cwd: Dict[str, Optional[str]] = self._load_cache()
         self._unresolved: Dict[str, Tuple[int, int]] = {}
-        self._parsed: Dict[str, Tuple[Tuple[int, float], List[dict]]] = {}
+        self._parsed: Dict[str, Tuple[Tuple[int, float], List[dict], Dict[int, str]]] = {}
 
     def set_dirs(self, patterns: Iterable[str]) -> None:
         """Use new session folders and forget records parsed from folders no longer listed."""
@@ -424,10 +433,11 @@ class SessionIndex:
             cached = self._parsed.get(key)
             if cached is not None and cached[0] == stamp:
                 continue
-            cwd, records = parse_session(path, mark_adapters=True)
+            message_ids: Dict[int, str] = {}
+            cwd, records = parse_session(path, mark_adapters=True, message_ids=message_ids)
             if cwd and self._cwd[key] is None:
                 self._cwd[key] = cwd
-            self._parsed[key] = (stamp, records)
+            self._parsed[key] = (stamp, records, message_ids)
         if new_heads:
             self._save_cache()
 
@@ -438,19 +448,21 @@ class SessionIndex:
         root = os.path.abspath(root)
         out: List[dict] = []
         groups: Dict[str, List[dict]] = {}
-        for key, (_stamp, records) in self._parsed.items():
+        group_message_ids: Dict[int, str] = {}
+        for key, (_stamp, records, message_ids) in self._parsed.items():
             parent = _parent_transcript(Path(key)) if units is not None else None
             parent_key = str(parent) if parent is not None else key
             cwd = self._cwd.get(key) or self._cwd.get(parent_key)
             if self._owner(cwd, [root]) != root:
                 continue
-            parent_records = self._parsed.get(parent_key, (None, []))[1]
+            parent_records = self._parsed.get(parent_key, (None, [], {}))[1]
             if units is not None and records and any(entry.get("_gsd_pi_adapter") for entry in parent_records):
                 groups.setdefault(parent_key, []).extend(records)
+                group_message_ids.update(message_ids)
             elif self._cwd.get(key):
                 out.extend(records)
         if units is not None:
-            covered = _covered_transcripts(groups, units)
+            covered = _covered_transcripts(groups, units, group_message_ids)
             for name, records in groups.items():
                 if name not in covered:
                     out.extend(records)
