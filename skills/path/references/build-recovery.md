@@ -1,14 +1,32 @@
 # Return a blocked build to its contract owner
 
-Use this contract only for an active milestone at `build/blocked`: a documented
-structural plan defect, or an explicit user ruling that changes approved intent.
-It does not reopen ship, archived milestones, or lookahead. Build owns entry;
+Use this contract for a documented structural plan defect at `build/blocked`,
+or an explicit user ruling that changes approved intent during Plan or a blocked
+build. It does not reopen ship, archived milestones, or lookahead.
+The phase holding the work owns entry.
 Define owns intent corrections; Plan owns the replacement task inventory and
 approval. Routing remains a caller handoff under AGENTS.md.
+
+## Plan: preserve a draft before correcting intent
+
+At `plan/active` or `plan/blocked` on the active track, keep the draft
+`plan/PLAN.md` and settle task ownership. Require the existing approved
+intent. Run `pipeline_state.py transition` with all current fields expected,
+`--set-phase define --set-status active` and the exact event
+`plan intent corrections requested`. The helper checkpoints pending STATE,
+intent, research, PLAN.md, task briefs and plan panel records before entry.
+Product edits, archives and other paths block the checkpoint. Preserve
+unrelated changes and resolve them separately.
+
+An interrupted `plan-draft` journal routes to `resume-checkpoint`. Require
+`checkpointed` and its current commit, then retry the correction transition.
+The checkpoint leaves the plan unapproved. Follow Define preparation below.
 
 ## Build: checkpoint and enter
 
 1. Record the finding or verbatim user ruling in STATE through its helper.
+   For plan defects use the event `build blocked: wave <N>: <cause>` with
+   the same short cause on recurrence. Keep changing details in the task log.
    Stop dispatch. Use the normal recovery and retirement procedures until
    every task is either unstarted `pending` with null dispatch metadata or
    proven `done`. Preserve owned uncommitted work before any retirement.
@@ -20,7 +38,22 @@ approval. Routing remains a caller handoff under AGENTS.md.
    recovery does not retire sidecars itself. Never infer that a timed-out child
    stopped. Checkpoint the blocked state and artifacts using the Build
    bookkeeping contract; the primary must be clean.
-2. Run `pipeline_state.py transition` with the complete current state expected,
+2. Check `route` again. Before a third or later plan repair of the same wave
+   and cause in this milestone, stop. Show the owner the cause, blocked bases
+   and changed planning files from the handoff. Ask whether to try one more
+   repair. Only the owner can authorize it in their own terminal.
+
+   ```sh
+   python3 <absolute-path-to-pipeline_state.py> renew-repair --repo <absolute-root>
+   ```
+
+   The owner types the exact confirmation shown for the blocked commit.
+   The command records that approval and enters Plan once. Agents must never
+   run it, send input to it or change the cause to restart the count.
+   Pre-approval and factory mode cannot authorize this step. After renewal
+   resume at step 3. Normal plan approval is still required.
+
+   Otherwise run `pipeline_state.py transition` with the complete current state expected,
    `--set-status active`, and the matching target and event:
 
    | Cause | Target | Exact event |

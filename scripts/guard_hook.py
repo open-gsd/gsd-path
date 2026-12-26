@@ -5273,11 +5273,11 @@ def closed_shell_execution_reason(
     return None
 
 
-def runtime_hotfix_invocation(tokens):
-    """True when any simple command, prefixed or wrapped, names isolation.py then runtime-hotfix."""
+def owner_invocation(tokens, script, action):
+    """Match a helper's operator-only action in simple, prefixed and wrapped commands."""
     for segment in command_segments(tokens):
         for index, (token, following) in enumerate(zip(segment, [*segment[1:], ""])):
-            if following != "runtime-hotfix":
+            if following != action:
                 continue
             clustered = re.fullmatch(r"-[A-Za-ln-z]*m(.+)", token)
             if clustered:
@@ -5289,15 +5289,15 @@ def runtime_hotfix_invocation(tokens):
                 module = token
             else:
                 module = None
-            if token == "-" or token.replace("\\", "/").rsplit("/", 1)[-1] == "isolation.py" or (
-                module is not None and module.rsplit(".", 1)[-1] == "isolation"
+            if token == "-" or token.replace("\\", "/").rsplit("/", 1)[-1].casefold() == script + ".py" or (
+                module is not None and module.rsplit(".", 1)[-1] == script
             ):
                 return True
         try:
             wrapped = wrapped_command_tokens(segment, expand_parameters=False)
         except ValueError:  # the shape checks below refuse what cannot be unwrapped
             continue
-        if wrapped is not None and runtime_hotfix_invocation(wrapped):
+        if wrapped is not None and owner_invocation(wrapped, script, action):
             return True
     return False
 
@@ -5319,7 +5319,9 @@ def command_denial(command, working_directories, allow_destructive=True):
         # the owner authorization a landing later trusts, so an agent running
         # the command self-authorizes. Deny by subcommand name regardless of
         # the script's path.
-        if runtime_hotfix_invocation(tokens):
+        if owner_invocation(tokens, "pipeline_state", "renew-repair"):
+            return "pipeline_state.py renew-repair is operator-only. Stop and ask the owner."
+        if owner_invocation(tokens, "isolation", "runtime-hotfix"):
             return (
                 "isolation.py runtime-hotfix records the owner authorization a "
                 "landing trusts; it is operator-only — request the hotfix from "

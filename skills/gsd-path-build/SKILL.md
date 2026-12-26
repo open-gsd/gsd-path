@@ -87,7 +87,9 @@ rule; never invoke an explicit-only sibling skill yourself.
   For manual dispatch, on entry from `plan/done`, run the bundled
   `pipeline_state.py transition` helper with the loaded state's full field
   set expected. Set `phase: build` and `status: active`, and use event `build
-  started`. Recover `build/blocked` the same way with all old values expected.
+  started`. At `build/blocked` check `route` before retrying. On a repeated
+  repair stop, follow the [owner renewal gate](references/build-recovery.md).
+  Otherwise recover the same way with all old values expected.
   Checkpoint that transition with the expected initial `.project/` artifacts
   before dispatch. Never edit or append STATE.md through model-side text
   transforms. From then on, every

@@ -39,7 +39,7 @@ ROADMAP.md exists), `roadmap/done`
 lookahead track at `define/active|blocked` also requires both current-track
 inspection artifacts and a Log entry proving `inspect/done` for the same
 milestone after its latest activation; otherwise route to inspect.
-The sole later-phase exception is a blocked build entered through the
+For an intent correction from Plan or a blocked build, use the
 [build recovery contract](references/build-recovery.md). Follow its preparation
 and corrections procedure when the runtime returns mode `corrections`; keep
 the existing milestone identity and approval gate. Otherwise

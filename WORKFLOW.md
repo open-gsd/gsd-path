@@ -489,6 +489,15 @@ A blocked build returns through the guarded
 approved intent must change or the remaining task inventory needs repair.
 It preserves landed work, re-gates changed contracts, and returns through a new
 plan approval checkpoint. Ship and archived milestones cannot use this path.
+Plan can also return a draft to Define for an explicit intent correction.
+The helper journals a planning-only checkpoint before that transition.
+Two repairs for the same wave and cause in one milestone trigger an owner
+decision before another repair. Only the owner may run `renew-repair`.
+
+After a PR rebase merge, the next milestone transition can prove a closed
+recovery against the original ship commit only at the journaled target base.
+It checks the published tag, the ordered replay and the shipped state.
+Active recoveries still require the recovery base on HEAD.
 
 The build contract is not restated here. Branch binding, the wave loop, task
 isolation and landing, wave review, fix batching, completion, and milestone

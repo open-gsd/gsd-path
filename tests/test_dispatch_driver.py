@@ -1102,6 +1102,8 @@ class DispatchDriverTests(DispatchDriverCase):
         self.assertEqual(receipt["blocked"][0]["reason"], "recovery blocked")
         self.assertEqual(self.state(root), "build/blocked")
         self.assertEqual(self.subjects(root)[0], "build: record blocked recovery")
+        self.assertIn("build blocked: wave 1: blocked recovery",
+                      (root / ".project/STATE.md").read_text(encoding="utf-8"))
         self.assertEqual(run_git(root, "status", "--porcelain").stdout, "")
         again = self.round(root, "--wait", "60")  # recovery re-enters build/active, then blocks again
         self.assertEqual(again["status"], "blocked", again)

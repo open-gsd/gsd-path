@@ -1122,6 +1122,7 @@ def _bind_next_journal_recovery(
         {
             "previous_branch": previous,
             "branch": branch,
+            "stage": stage,
             "ship": ship,
             "remote_default": transaction["remote_default"],
             "base": base,
@@ -1212,7 +1213,7 @@ def route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]:
 def _route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]:
     """Return the next deterministic pipeline action for one state track."""
     resolved = _repo_root(repo)
-    state, _, _ = load_state(resolved, project_dir)
+    state, state_text, _ = load_state(resolved, project_dir)
     track = _track_root(resolved, project_dir)
     project = _track_root(resolved, ".project")
     lookahead = PurePosixPath(project_dir) == PurePosixPath(".project/next")
@@ -1266,7 +1267,8 @@ def _route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]
                 result = _route_result(
                     state,
                     "resume-checkpoint",
-                    reason="a journaled plan or roadmap approval is incomplete",
+                    reason=("a planning draft checkpoint is incomplete" if transaction["kind"] == "plan-draft"
+                            else "a journaled plan or roadmap approval is incomplete"),
                 )
                 result["route"].update(
                     {
@@ -1469,6 +1471,10 @@ def _route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]
             reason="approved plan and branch binding are ready",
         )
     if phase == "build":
+        if status == "blocked" and not lookahead:
+            stop = _build_recovery().repair_stop(resolved, state, state_text)
+            if stop:
+                return _route_result(state, "block", reason=stop)
         return _route_result(
             state,
             "run-phase",
@@ -1824,8 +1830,12 @@ def transition_state(
     changes: Mapping[str, Optional[str]],
     event: str,
     project_dir: str = ".project",
+    *,
+    renew: bool = False,
 ) -> dict[str, object]:
     """Atomically apply a state change only when expected fields still match."""
+    if " ".join(event.split()).startswith(("owner renewed plan repair:", "build recovery:")):
+        raise PipelineStateError("recovery records are written only by the recovery helper")
     resolved = _repo_root(repo)
     project = _track_root(resolved, project_dir)
     unsupported = (set(expected) | set(changes)) - set(STATE_FIELDS)
@@ -1852,7 +1862,9 @@ def transition_state(
             event,
             project_dir,
         )
-        recovery_context = _build_recovery().context(resolved, text) if project_dir == ".project" else None
+        target = after.branch if state.phase == "shipped" and after.phase in {"inspect", "define"} else None
+        recovery_context = _build_recovery().context(
+            resolved, text, next_branch=target) if project_dir == ".project" else None
         if recovery_context and recovery_context["active"]:
             if (state.milestone, state.branch, state.archive) != (after.milestone, after.branch, after.archive):
                 raise PipelineStateError("build recovery must preserve milestone identity")
@@ -1887,8 +1899,16 @@ def transition_state(
                 and (after.phase, after.status) == ("build", "active")):
             _program().gate(resolved, "build")
             _lock_build_members(resolved)
+        if ((state.phase, state.status) == ("build", "blocked")
+                and (after.phase, after.status) == ("build", "active")):
+            stop = _build_recovery().repair_stop(resolved, state, text)
+            if stop:
+                raise PipelineStateError(stop)
         if state.phase == "build" and after.phase in {"define", "plan"}:
-            recovery = _build_recovery().begin(resolved, state, after, event)
+            recovery = _build_recovery().begin(resolved, state, after, event, renew=renew)
+            if renew:
+                rendered = _append_event(
+                    rendered, "plan", f"owner renewed plan repair: approve repair {recovery['base'][:12]}")
             rendered = _append_event(
                 rendered, after.phase,
                 _build_recovery().MARKER + json.dumps(recovery, sort_keys=True),
@@ -1898,6 +1918,8 @@ def transition_state(
             and state.status in {"active", "blocked"}
             and (after.phase, after.status) == ("define", "active")
         ):
+            if project_dir != ".project":
+                raise PipelineStateError("intent correction requires the active track")
             recovery = _build_recovery().begin(resolved, state, after, event)
             rendered = _append_event(
                 rendered, after.phase,
@@ -2519,6 +2541,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     extension = subparsers.add_parser("program-extension")
     extension.add_argument("--repo", required=True, type=Path)
     transition = subparsers.add_parser("transition")
+    renewal = subparsers.add_parser("renew-repair", help="owner-only interactive approval for one more plan repair")
+    renewal.add_argument("--repo", required=True, type=Path)
     transition.add_argument("--repo", required=True, type=Path)
     transition.add_argument("--project-dir", default=".project")
     transition.add_argument("--event", required=True)
@@ -2618,6 +2642,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.project_dir != ".project":
                 raise PipelineStateError("build recovery requires the active track")
             result = _build_recovery().prepare(args.repo)
+        elif args.command == "renew-repair":
+            current, _, _ = load_state(args.repo)
+            result = transition_state(
+                args.repo, {"phase": "build", "status": "blocked", "branch": current.branch, "archive": None},
+                {"phase": "plan", "status": "active"}, _build_recovery().EVENTS["plan"], renew=True)
         elif args.command == "transition":
             result = transition_state(
                 args.repo,

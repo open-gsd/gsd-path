@@ -17,6 +17,80 @@ from tests.test_task_briefs import PLAN_WAVE, TASK_TEMPLATE, git
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "pipeline_state.py"
 
 
+class RecoveryHandoffTests(unittest.TestCase):
+    def test_closed_recovery_survives_verified_rebase_handoff(self):
+        from scripts import integration, pipeline_git
+        from tests.test_archive_milestone import ArchiveMilestoneTests
+
+        fixture = ArchiveMilestoneTests()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "primary"
+            repo.mkdir()
+            fixture.make_publishable_bound_repo(repo, root / "origin.git")
+            fixture.enable_pull_request_integration(repo)
+            path = repo / ".project/STATE.md"
+            shipping = path.read_text(encoding="utf-8")
+            blocked = shipping.replace("phase: ship\n", "phase: build\n").replace(
+                "status: active\n", "status: blocked\n")
+            path.write_bytes(blocked.encode())
+            git(repo, "add", ".project/STATE.md")
+            git(repo, "commit", "-qm", "build: checkpoint blocked build")
+            base = git(repo, "rev-parse", "HEAD")
+            marker = json.dumps({"branch": "gsd-path/M001", "base": base, "kind": "plan"})
+            path.write_bytes((shipping.rstrip() + f"\n- 2026-01-01 — plan — build recovery: {marker}"
+                              "\n- 2026-01-02 — build — build started\n").encode())
+            fixture.restamp_final_review(repo)
+            _, ship = fixture.ship_canonical_bound(repo)
+            git(repo, "push", "-q", "origin", "gsd-path/M001")
+            landing = fixture.rebase_merge(repo, ship, moved=True)
+            pull = fixture.merged_pull_request(ship, landing)
+            with mock.patch.object(integration, "github_repository", return_value="open-gsd/demo"), \
+                    mock.patch.object(integration, "run_command", side_effect=fixture.github_api([pull])):
+                result = integration.integrate(repo, "demo")
+            pipeline_git.bind_next_milestone_branch(
+                repo, "gsd-path/M002", "gsd-path/M001", ship, "origin/main", landing, landing,
+                allow_remote_absent=True)
+
+            def transition():
+                return fixture.run_command(
+                    sys.executable, "-B", str(SCRIPT), "transition", "--repo", str(repo),
+                    "--expect-phase", "shipped", "--expect-status", "done",
+                    "--expect-branch", "gsd-path/M001", "--expect-archive", result["archive"],
+                    "--expect-milestone", "demo", "--set-phase", "inspect", "--set-status", "active",
+                    "--set-branch", "gsd-path/M002", "--set-archive", "null",
+                    "--set-milestone", "null", "--event", "bound M002", cwd=repo)
+
+            original = path.read_bytes()
+            for changed in (
+                original.replace(base.encode(), b"0" * 40),
+                original.replace(base.encode(), ship.encode()),
+                original.replace(b'"branch": "gsd-path/M001"', b'"branch": "gsd-path/M009"'),
+                original.replace(b"build started", b"still active"),
+                original.replace(b'"kind": "plan"', b'"kind": "define"'),
+            ):
+                self.assertNotEqual(changed, original)
+                path.write_bytes(changed)
+                self.assertNotEqual(transition().returncode, 0)
+                self.assertEqual(path.read_bytes(), changed)
+            path.write_bytes(original)
+            journal = repo / ".git/gsd-path-bind-next/M002.json"
+            transaction = journal.read_bytes()
+            for field, value in (("ship", base), ("stage", "switched"), ("landing", ship)):
+                journal.write_text(json.dumps({**json.loads(transaction), field: value}), encoding="utf-8")
+                self.assertNotEqual(transition().returncode, 0)
+            journal.write_bytes(transaction)
+            git(repo, "commit", "--allow-empty", "-qm", "foreign commit")
+            self.assertIn("journal base", transition().stderr)
+            foreign = git(repo, "rev-parse", "HEAD")
+            journal.write_text(json.dumps({**json.loads(transaction), "base": foreign}), encoding="utf-8")
+            self.assertNotEqual(transition().returncode, 0)
+            journal.write_bytes(transaction)
+            git(repo, "reset", "--soft", landing)
+            moved = transition()
+            self.assertEqual(moved.returncode, 0, moved.stderr)
+
+
 class BuildReentryTests(unittest.TestCase):
     def test_router_bundle_complete_recovery(self):
         bundled = SCRIPT.parent.parent / "skills/gsd-path/scripts/pipeline_state.py"
@@ -440,6 +514,116 @@ class BuildReentryTests(unittest.TestCase):
         self.cli("prepare-build-recovery")
         self.cli("approve", "--kind", "plan", "--expected-head", self.base)
         self.move("build", "active", "build started")
+
+    def test_third_repair_requires_a_person_across_processes(self):
+        event = "build blocked: wave 1: dependency deadlock"
+        # An older single-wave dispatch did not include the wave number.
+        self.move("build", "blocked", "build blocked: dependency deadlock")
+        self.base = self.commit()
+        bases = []
+        for _ in range(2):
+            bases.append(self.base)
+            self.close_plan_repair()
+            self.move("build", "blocked", event)
+            self.base = self.commit()
+        self.assertEqual(self.cli("route")["route"]["action"], "block")
+        handoff = self.cli("status")["handoff"]["router_next"]
+        for detail in ("wave 1", "dependency deadlock", "plan and tasks unchanged",
+                       *(base[:12] for base in bases)):
+            self.assertIn(detail, handoff)
+        self.assertIn("renew-repair", self.move(
+            "plan", "active", "build plan repair requested", success=False))
+        self.assertIn("renew-repair", self.move("build", "active", "build started", success=False))
+        self.assertIn("only by the recovery helper", self.move(
+            "build", "blocked", "owner renewed plan repair: approve repair fake", success=False))
+        piped = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "renew-repair", "--repo", str(self.repo)],
+            input=f"approve repair {self.base[:12]}\n", capture_output=True, encoding="utf-8")
+        self.assertNotEqual(piped.returncode, 0)
+        self.assertIn("interactive owner", piped.stderr)
+        from scripts import pipeline_state
+        args = ["renew-repair", "--repo", str(self.repo)]
+        with mock.patch.object(sys, "stdin") as terminal, mock.patch.object(sys, "stderr") as errors, \
+                mock.patch.object(sys, "stdout"):
+            terminal.isatty.return_value = errors.isatty.return_value = True
+            terminal.readline.return_value = "yes\n"
+            self.assertEqual(pipeline_state.main(args), 1)
+            terminal.readline.return_value = f"approve repair {self.base[:12]}\n"
+            self.assertEqual(pipeline_state.main(args), 0)
+        self.assertIn(f"owner renewed plan repair: approve repair {self.base[:12]}",
+                      (self.project / "STATE.md").read_text(encoding="utf-8"))
+        self.assertEqual(self.cli("route")["route"]["mode"], "build-repair")
+        self.cli("prepare-build-recovery")
+        self.cli("approve", "--kind", "plan", "--expected-head", self.base)
+        self.move("build", "active", "build started")
+        self.move("build", "blocked", event)
+        self.assertEqual(self.cli("route")["route"]["action"], "block")
+        for other in ("wave 2: dependency deadlock", "wave 1: blocked recovery"):
+            self.move("build", "blocked", f"build blocked: {other}")
+            self.assertEqual(self.cli("route")["route"]["action"], "run-phase")
+
+    def test_draft_correction_checkpoints_without_approval(self):
+        self.rewrite_state(phase="plan", status="active")
+        draft = self.project / "plan/PLAN.md"
+        draft.write_bytes(draft.read_bytes() + b"\nDraft changes\n")
+        self.move("define", "active", "plan intent corrections requested")
+        base = git(self.repo, "rev-parse", "HEAD")
+        self.assertNotEqual(base, self.base)
+        self.assertIn("Draft changes", git(self.repo, "show", "HEAD:.project/plan/PLAN.md"))
+        committed = git(self.repo, "show", "HEAD:.project/STATE.md")
+        self.assertIn("phase: plan", committed)
+        self.assertNotIn("plan approved", committed)
+        self.assertEqual(self.cli("route")["recovery"]["base"], base)
+        self.cli("prepare-build-recovery")
+
+    def test_plan_draft_refuses_staged_and_untracked_nonplanning_files(self):
+        self.rewrite_state(phase="plan", status="blocked")
+        for name in ("app.py", ".project/archive/001-demo/foreign.md", ".project/build/output"):
+            path = self.repo / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(b"foreign")
+            if name == "app.py":
+                git(self.repo, "add", name)
+            self.assertIn(name, self.move("define", "active", "plan intent corrections requested", success=False))
+            self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.base)
+            self.assertFalse((self.repo / ".git/gsd-path-state-checkpoint.json").exists())
+            if name == "app.py":
+                git(self.repo, "restore", "--staged", "--worktree", name)
+            else:
+                path.unlink()
+
+    def test_plan_draft_resumes_without_approving_or_absorbing_edits(self):
+        from scripts import pipeline_state, state_checkpoint
+        self.rewrite_state(phase="plan", status="blocked")
+        with mock.patch.object(state_checkpoint, "_unlink_checkpoint_journal", side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                pipeline_state.transition_state(
+                    self.repo, dict(phase="plan", status="blocked", branch="gsd-path/M001", archive=None),
+                    dict(phase="define", status="active"), "plan intent corrections requested")
+        head = git(self.repo, "rev-parse", "HEAD")
+        self.assertEqual(self.cli("route")["route"]["kind"], "plan-draft")
+        draft = self.project / "plan/PLAN.md"
+        saved = draft.read_bytes()
+        draft.write_bytes(saved + b"drift")
+        self.assertIn("drift", self.cli("resume-checkpoint", success=False))
+        draft.write_bytes(saved)
+        result = self.cli("resume-checkpoint")
+        self.assertEqual(result["status"], "checkpointed")
+        self.assertEqual(result["commit"], head)
+        self.move("define", "active", "plan intent corrections requested")
+        self.assertEqual(self.cli("route")["recovery"]["base"], head)
+
+    def test_interrupted_draft_rejects_a_foreign_commit(self):
+        from scripts import pipeline_state, state_checkpoint
+        self.rewrite_state(phase="plan", status="active")
+        with mock.patch.object(state_checkpoint, "isolation_checkpoint", side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                pipeline_state.transition_state(
+                    self.repo, dict(phase="plan", status="active", branch="gsd-path/M001", archive=None),
+                    dict(phase="define", status="active"), "plan intent corrections requested")
+        foreign = self.commit()
+        self.assertIn("primary HEAD differs", self.cli("resume-checkpoint", success=False))
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), foreign)
 
     def test_naming_a_legacy_milestone_after_recovery_closes_keeps_status_alive(self):
         from scripts import dispatch_driver
