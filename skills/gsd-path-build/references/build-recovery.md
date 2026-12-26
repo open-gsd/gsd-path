@@ -83,7 +83,8 @@ PLAN.md also drops the evidence of every wave. The approval result reports
 this in `recovery_reviews`: `restored` lists the waves that kept their evidence, and
 `review_again` lists each wave that lost it, with the reason. Review every
 `review_again` wave again after build resumes; completion refuses a wave
-without a passing review.
+without a passing review. Number the new review from cycle 1; a review numbered
+after the set-aside cycle is accepted too.
 
 Return through `plan/done → build/active` with event `build started`. The dispatch
 driver uses a separate record directory for this recovery base, while retaining

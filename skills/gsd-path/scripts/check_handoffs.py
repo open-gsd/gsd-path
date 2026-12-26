@@ -17,15 +17,18 @@ if __package__:
     from .pipeline_state import PipelineStateError, load_state
     from . import _common
     from .archive_milestone import ArchiveError, canonical_wave_files
+    from .discussion_validate import require_contiguous_cycles
 else:
     try:
         from pipeline_state import PipelineStateError, load_state
         import _common
         from archive_milestone import ArchiveError, canonical_wave_files
+        from discussion_validate import require_contiguous_cycles
     except ImportError:  # pragma: no cover - package imports used by tests
         from scripts.pipeline_state import PipelineStateError, load_state
         from scripts import _common
         from scripts.archive_milestone import ArchiveError, canonical_wave_files
+        from scripts.discussion_validate import require_contiguous_cycles
 
 
 PIPELINE = "gsd-path/v2"
@@ -1689,6 +1692,16 @@ def _plan_waves(plan: str) -> Tuple[Dict[int, str], List[int]]:
     return depths, waves
 
 
+def _require_task_title(task_id: str, text: str, *, initial: bool) -> None:
+    """Refuse a title that the landing would make permanent (#603).
+
+    A running build refuses only an unfilled title, the same as completion does.
+    """
+    title = _task_scalar(text, task_id, "title")
+    if initial or PLACEHOLDER_PATTERN.fullmatch(title.strip().strip("`")):
+        _reject_placeholder(title, f"{task_id} title")
+
+
 def _require_task_structure(task_id: str, text: str, *, initial: bool) -> None:
     expected = {
         "status": "pending",
@@ -1730,6 +1743,8 @@ def _validate_task_graph(
         status = _task_scalar(text, task_id, "status")
         settled = status in ("done", "withdrawn")
         _require_task_structure(task_id, text, initial=initial and not settled)
+        if not settled:
+            _require_task_title(task_id, text, initial=initial)
         if status == "withdrawn" and not _common.withdrawn_citations(text):
             raise HandoffError(
                 f"{task_id} is withdrawn without an owner citation; append a "
@@ -2351,14 +2366,19 @@ def validate_wave_evidence(
         raise HandoffError(
             f"wave review must be the canonical path {expected_review.as_posix()}"
         )
-    # The archive name check, run at the wave gate (#565). A per-family panel
-    # file that only claims a wave-cycle name must not wait until complete.
-    try:
-        canonical_wave_files(root / project_dir / "review")
-    except ArchiveError as error:
-        raise HandoffError(str(error)) from error
     wave = int(named.group("wave"))
     cycle = int(named.group("cycle"))
+    # The archive name check, run at the wave gate (#565). A per-family panel
+    # file that only claims a wave-cycle name must not wait until complete.
+    # Nor must a missing earlier cycle: a later one cannot correct it (#584).
+    try:
+        files = canonical_wave_files(root / project_dir / "review")
+        require_contiguous_cycles(
+            root / project_dir, wave,
+            {cycle, *(item.cycle for item in files if item.wave == wave and item.cycle < cycle)},
+        )
+    except ArchiveError as error:
+        raise HandoffError(str(error)) from error
     lens = named.group("lens")
     intent = _read(root, _intent_path(project_dir))
     criteria = _success_criteria(intent)
@@ -2378,6 +2398,7 @@ def validate_wave_evidence(
     # But exclusion is earned: an uncited tombstone is a dropped obligation and
     # fails this gate like every other one (#483).
     live_tasks: List[str] = []
+    withdrawn_tasks: List[str] = []
     for task_id in expected_tasks:
         if _task_scalar(tasks[task_id], task_id, "status") == "withdrawn":
             if not _common.withdrawn_citations(tasks[task_id]):
@@ -2385,6 +2406,7 @@ def validate_wave_evidence(
                     f"{task_id} is withdrawn without an owner citation; append a "
                     "`- Withdrawn — <YYYY-MM-DD>: <owner ruling verbatim>` Log entry"
                 )
+            withdrawn_tasks.append(task_id)
             continue
         live_tasks.append(task_id)
     expected_tasks = live_tasks
@@ -2444,13 +2466,16 @@ def validate_wave_evidence(
                 f"{name} must review exactly {', '.join(expected_tasks)} in task id order"
             )
     else:
-        unknown = [task_id for task_id in reviewed_tasks if task_id not in expected_tasks]
+        # An earlier cycle can name a task that the owner withdrew later (#614).
+        known = expected_tasks if is_last_cycle else expected_tasks + withdrawn_tasks
+        unknown = [task_id for task_id in reviewed_tasks if task_id not in known]
         if unknown:
             raise HandoffError(
                 f"{name} must review exactly {', '.join(expected_tasks)} in task id order"
             )
         plan_order = [task_id for task_id in expected_tasks if task_id in reviewed_tasks]
-        if reviewed_tasks != plan_order:
+        # The next cycle corrects the order of a review file (#620).
+        if is_last_cycle and reviewed_tasks != plan_order:
             raise HandoffError(
                 f"{name} must review exactly {', '.join(expected_tasks)} in task id order"
             )

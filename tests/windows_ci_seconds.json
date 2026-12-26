@@ -10,6 +10,7 @@
   "test_check_update.py": 0.1,
   "test_ci_shard.py": 0.0,
   "test_common_platform.py": 2.2,
+  "test_completion_dead_ends.py": 250.0,
   "test_core_hook_gate.py": 1.2,
   "test_core_hook_settings.py": 1.1,
   "test_corrections_migration.py": 1.8,

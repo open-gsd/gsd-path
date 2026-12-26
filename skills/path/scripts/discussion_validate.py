@@ -12,7 +12,7 @@ import re
 import shutil
 from datetime import date
 from pathlib import Path, PurePosixPath
-from typing import Optional, Sequence
+from typing import Iterable, Optional, Sequence
 
 if __package__:
     from .pipeline_state import PipelineState
@@ -734,13 +734,18 @@ def meaningful_review_evidence(lines: Sequence[str], marker: str, task_text: str
     )
 
 
-def archived_wave_tasks(
+def wave_task_sets(
     archive: Path, wave_numbers: Sequence[int]
-) -> dict[int, Sequence[tuple[str, str]]]:
+) -> tuple[dict[int, list[tuple[str, str]]], dict[int, list[tuple[str, str]]]]:
+    """The live tasks and the withdrawn tasks of each wave.
+
+    A review covers the live tasks. A wave with only withdrawn tasks has no
+    work, so it needs no review (#614).
+    """
     tasks: dict[int, list[tuple[str, str]]] = {
         wave: [] for wave in wave_numbers
     }
-    withdrawn: set[int] = set()
+    withdrawn: dict[int, list[tuple[str, str]]] = {wave: [] for wave in wave_numbers}
     seen = set()
     for path in archive_milestone.canonical_task_files(archive / "tasks"):
         content = path.read_text(encoding="utf-8")
@@ -758,7 +763,9 @@ def archived_wave_tasks(
             raise ArchiveError(f"{path.name} has an invalid wave") from error
         if wave not in tasks:
             raise ArchiveError(f"{path.name} names unknown Wave {wave}")
-        if archive_milestone.contains_placeholder(title):
+        # Only an unfilled title fails here. The plan gate refuses `<v>` inside a
+        # title; after the landing the title cannot change any more (#603).
+        if archive_milestone.PLACEHOLDER_PATTERN.fullmatch(title.strip().strip("`")):
             raise ArchiveError(f"{path.name} has an incomplete title")
         # A cited withdrawn tombstone produced no live work, so no wave review
         # heads it — the same exclusion the wave gate applies (#483, #578). An
@@ -769,17 +776,47 @@ def archived_wave_tasks(
                     f"{task_id} is withdrawn without an owner citation; append a "
                     "`- Withdrawn — <YYYY-MM-DD>: <owner ruling verbatim>` Log entry"
                 )
-            withdrawn.add(wave)
+            withdrawn[wave].append((task_id, title))
             continue
         tasks[wave].append((task_id, title))
     for wave, members in tasks.items():
-        if not members:
-            if wave in withdrawn:
-                raise ArchiveError(
-                    f"plan Wave {wave} has only withdrawn tasks; it has no live work to review"
-                )
+        if not members and not withdrawn[wave]:
             raise ArchiveError(f"plan Wave {wave} has no task files")
-    return tasks
+    if not any(tasks.values()):
+        raise ArchiveError("the plan has only withdrawn tasks; it has no live work to complete")
+    return tasks, withdrawn
+
+
+def archived_wave_tasks(
+    archive: Path, wave_numbers: Sequence[int]
+) -> dict[int, list[tuple[str, str]]]:
+    return wave_task_sets(archive, wave_numbers)[0]
+
+
+def set_aside_cycles(archive: Path, wave: int) -> set[int]:
+    """The review cycles of a wave that a build recovery moved to its backup.
+
+    Git holds the same bytes at the recovery base, so an edited or invented
+    backup does not count.
+    """
+    cycles = set()
+    for backup in archive.glob(f"plan/build-recovery-{'[0-9a-f]' * 40}/review"):
+        base = backup.parent.name.removeprefix("build-recovery-")
+        for artifact in archive_milestone.canonical_wave_files(backup):
+            if artifact.wave != wave or artifact.lens == "panel":
+                continue
+            recorded = run_git(archive, "show", f"{base}:.project/review/{artifact.path.name}")
+            kept = artifact.path.read_text(encoding="utf-8")
+            if recorded.returncode == 0 and recorded.stdout.splitlines() == kept.splitlines():
+                cycles.add(artifact.cycle)
+    return cycles
+
+
+def require_contiguous_cycles(archive: Path, wave: int, cycles: Iterable[int]) -> None:
+    """Refuse a missing review cycle, unless a build recovery set it aside (#584)."""
+    missing = set(range(1, max(cycles) + 1)) - set(cycles)
+    if missing and missing - set_aside_cycles(archive, wave):
+        raise ArchiveError(f"review cycles for wave {wave} are not contiguous")
 
 
 def plan_wave_criteria(
@@ -891,7 +928,8 @@ def validate_wave_review(
                 )
         plan_order = [task_id for task_id, _title in normalized_expected]
         reviewed_order = [task_id for task_id in plan_order if task_id in task_ids]
-        if task_ids != reviewed_order:
+        # A review file cannot be edited, so the next cycle corrects its order (#620).
+        if is_last_cycle and task_ids != reviewed_order:
             raise ArchiveError(
                 f"{path.name} tasks and titles do not match its wave task files in order"
             )
@@ -1027,7 +1065,7 @@ def review_cycle_counts(archive: Path) -> Sequence[int]:
     plan = archive / "plan" / "PLAN.md"
     plan_text = plan.read_text(encoding="utf-8")
     wave_numbers, wave_depths = plan_wave_depths(plan_text)
-    wave_tasks = archived_wave_tasks(archive, wave_numbers)
+    wave_tasks, withdrawn_tasks = wave_task_sets(archive, wave_numbers)
     task_texts = {
         path.name.split("-", 1)[0]: path.read_text(encoding="utf-8")
         for path in archive_milestone.canonical_task_files(archive / "tasks")
@@ -1079,7 +1117,8 @@ def review_cycle_counts(archive: Path) -> Sequence[int]:
             raise ArchiveError(f"{path.name} has an invalid wave verdict")
         artifacts.setdefault(wave, {}).setdefault(cycle, {})[lens] = path
     if any(wave not in wave_numbers for wave in artifacts) or any(
-        wave not in artifacts for wave in wave_numbers if wave not in repair_waves
+        wave not in artifacts for wave in wave_numbers
+        if wave_tasks[wave] and wave not in repair_waves
     ):
         raise ArchiveError("review cycle waves do not match PLAN.md")
     for receipt in repair_receipts:
@@ -1098,8 +1137,7 @@ def review_cycle_counts(archive: Path) -> Sequence[int]:
     counts = []
     for wave in sorted(artifacts):
         cycles = artifacts[wave]
-        if sorted(cycles) != list(range(1, max(cycles) + 1)):
-            raise ArchiveError(f"review cycles for wave {wave} are not contiguous")
+        require_contiguous_cycles(archive, wave, cycles)
         wave_verdicts = {}
         task_verdicts = {}
         for cycle, reviews in cycles.items():
@@ -1145,6 +1183,12 @@ def review_cycle_counts(archive: Path) -> Sequence[int]:
                 or repair_introductions[task[0]][0] != wave
                 or cycle > repair_introductions[task[0]][1]
             ]
+            # The last cycle judges the live wave. An earlier cycle is history: it can
+            # name a task that the owner withdrew later (#614), and a later cycle can
+            # follow a pass, for example after a plan repair (#584).
+            is_last_cycle = cycle == max(cycles) and bool(wave_tasks[wave])
+            if not is_last_cycle:
+                expected_tasks = sorted(expected_tasks + withdrawn_tasks[wave])
             for path, depth, lens in expected:
                 lines = path.read_text(encoding="utf-8").splitlines()
                 wave_verdicts[cycle].append(completed_field(lines, "Wave verdict:", path.name))
@@ -1156,30 +1200,9 @@ def review_cycle_counts(archive: Path) -> Sequence[int]:
                         depth,
                         lens,
                         task_texts,
-                        is_last_cycle=cycle == max(cycles),
+                        is_last_cycle=is_last_cycle,
                     )
                 )
-            if cycle != max(cycles) and "blocked" not in wave_verdicts[cycle]:
-                # A superseded pass cycle is allowed only when it could not close
-                # the wave: it fails the checks a last cycle must pass.
-                try:
-                    for path, depth, lens in expected:
-                        validate_wave_review(
-                            path,
-                            expected_tasks,
-                            wave_criteria[wave],
-                            depth,
-                            lens,
-                            task_texts,
-                            is_last_cycle=True,
-                        )
-                except ArchiveError:
-                    pass
-                else:
-                    raise ArchiveError(
-                        f"superseded review cycle {cycle} for wave {wave} "
-                        "must include a blocked Wave verdict"
-                    )
 
         last_cycle = max(cycles)
         if any(verdict != "pass" for verdict in wave_verdicts[last_cycle]):

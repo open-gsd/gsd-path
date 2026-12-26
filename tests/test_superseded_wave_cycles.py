@@ -239,22 +239,13 @@ Depth: {depth}
         )
         return (*first, *last)
 
-    def test_deep_superseded_cycles_require_a_blocked_gate(self) -> None:
-        cases = (
-            (("blocked", "pass"), True),
-            (("pass", "blocked"), True),
-            (("blocked", "blocked"), True),
-            (("pass", "pass"), False),
-        )
-        for verdicts, accepted in cases:
+    def test_deep_superseded_cycles_can_have_any_verdict(self) -> None:
+        # Only the last cycle decides, so a pass can be followed by a new cycle (#584).
+        for verdicts in (("blocked", "pass"), ("pass", "blocked"), ("blocked", "blocked"), ("pass", "pass")):
             with self.subTest(verdicts=verdicts), tempfile.TemporaryDirectory() as directory:
                 project = Path(directory)
                 self.write_deep_cycles(project, verdicts)
-                if accepted:
-                    self.assertEqual(discussion_validate.review_cycle_counts(project), [2])
-                else:
-                    with self.assertRaisesRegex(ArchiveError, "superseded review cycle"):
-                        discussion_validate.review_cycle_counts(project)
+                self.assertEqual(discussion_validate.review_cycle_counts(project), [2])
 
     def test_deep_latest_cycle_requires_every_gate_and_task_to_pass(self) -> None:
         cases = (
@@ -302,9 +293,9 @@ Depth: {depth}
                 with self.assertRaisesRegex(ArchiveError, expected_error):
                     discussion_validate.review_cycle_counts(project)
 
-    def test_superseded_pass_cycle_that_could_not_close_the_wave(self) -> None:
-        # Issue #437: a pass cycle with SC headings out of order is not a valid last
-        # cycle, so a later cycle may supersede it. A valid pass cycle may not.
+    def test_later_cycle_supersedes_a_pass_cycle(self) -> None:
+        # Issue #437: a pass cycle with SC headings out of order cannot close the
+        # wave. Issue #584: a valid pass cycle can also be followed by a new one.
         cycle_text = """# Review — wave 1, cycle {cycle}
 
 Wave verdict: pass
@@ -321,8 +312,8 @@ Tasks reviewed: 1
 {coverage}"""
         sc1 = "### SC1 — demo works: pass\n\n- ✅ Evidence recorded in tests/ExampleTest.py:21 from the Verify output.\n\n"
         sc2 = "### SC2 — demo is fast: pass\n\n- ✅ Evidence recorded in tests/ExampleTest.py:30 from the Verify output.\n\n"
-        for first, accepted in ((sc2 + sc1, True), (sc1 + sc2, False)):
-            with self.subTest(accepted=accepted), tempfile.TemporaryDirectory() as directory:
+        for case, first in (("out of order", sc2 + sc1), ("valid", sc1 + sc2)):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
                 project = Path(directory)
                 self.make_project(project, "full")
                 (project / "intent" / "INTENT.md").write_text(
@@ -339,13 +330,7 @@ Tasks reviewed: 1
                         cycle_text.format(cycle=cycle, coverage=coverage),
                         encoding="utf-8",
                     )
-                if accepted:
-                    self.assertEqual(discussion_validate.review_cycle_counts(project), [2])
-                else:
-                    with self.assertRaisesRegex(
-                        ArchiveError, "superseded review cycle 1 for wave 1"
-                    ):
-                        discussion_validate.review_cycle_counts(project)
+                self.assertEqual(discussion_validate.review_cycle_counts(project), [2])
 
     def test_singleton_full_and_verify_only_cycles_still_pass(self) -> None:
         for depth in ("full", "verify-only"):
