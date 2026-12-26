@@ -47,7 +47,8 @@ card's activity time is gsd-pi's own.
 - **Spend**: completed units in `.gsd/metrics.json` contribute their recorded
   tokens and cost to the milestone named by the unit. Indexed Claude Code and
   Codex turns in the folder contribute to project totals with no milestone
-  assignment.
+  assignment. A Claude Code transcript identified as gsd-pi adapter usage
+  within a recorded Claude unit's time window is counted through the unit.
 - **Reviews and verify ledger**: `assessments` rows are reviews, and
   `verification_evidence` rows are the verify ledger, for the active milestone.
 - **Attention**: items under the STATE.md `Blockers` heading, blocked tasks

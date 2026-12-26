@@ -18,6 +18,7 @@ import glob
 import json
 import os
 import re
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,6 +29,13 @@ SKILL_RE = re.compile(r"\$gsd-path-[a-z][a-z-]*")
 TASK_RE = re.compile(r"\bT\d{3,}\b")
 HEAD_BYTES = 65536
 RECENT_LIMIT = 20
+# gsd-pi's Claude Code adapter persists the SDK transcript and rolls its
+# usage into the completed unit. Its wrapper identifies it among folder logs.
+GSD_PI_CLAUDE_PROMPT = (
+    "Respond only to the final user message below. Do not emit <user_message>, "
+    "<assistant_message>, or <prior_system_context> tags in your response.\n\n"
+    "<tool_context>\nYou are running inside Claude Code. Use these exact tool names"
+)
 
 DEFAULT_SESSION_DIRS = (
     "~/.codex/sessions",
@@ -81,7 +89,7 @@ def cost_for(prices: dict, model: Optional[str], tokens_in: int, cached: int, to
             + tokens_out * float(price.get("output", 0))) / 1e6
 
 
-def parse_session(path: Path) -> Tuple[Optional[str], List[dict]]:
+def parse_session(path: Path, *, mark_adapters: bool = False) -> Tuple[Optional[str], List[dict]]:
     """Return (cwd, records) for one Codex rollout or Claude transcript."""
     cwd: Optional[str] = None
     records: List[dict] = []
@@ -89,6 +97,7 @@ def parse_session(path: Path) -> Tuple[Optional[str], List[dict]]:
     task: Optional[str] = None
     model: Optional[str] = None
     host = "codex"
+    gsd_pi_adapter = False
     turn_started: Dict[str, float] = {}
     last_at: Dict[str, float] = {}
     try:
@@ -108,6 +117,7 @@ def parse_session(path: Path) -> Tuple[Optional[str], List[dict]]:
                     message = record["message"]
                     text = _text_of(message.get("content"))
                     if kind == "user":
+                        gsd_pi_adapter = gsd_pi_adapter or text.startswith(GSD_PI_CLAUDE_PROMPT)
                         skill = skill or _first(SKILL_RE, text)
                         task = task or _first(TASK_RE, text)
                         continue
@@ -162,6 +172,8 @@ def parse_session(path: Path) -> Tuple[Optional[str], List[dict]]:
         agent = f"{agent} · {task}"
     for entry in records:
         entry["agent"] = agent + (" · subagent" if entry.pop("subagent", False) else "")
+        if mark_adapters and gsd_pi_adapter:
+            entry["_gsd_pi_adapter"] = True
     return cwd, records
 
 
@@ -206,7 +218,7 @@ def _read_head_cwd(path: Path) -> Optional[str]:
 
 
 def _metric_number(value) -> bool:
-    return type(value) in (int, float) and 0 <= value < float("inf")
+    return type(value) in (int, float) and 0 <= value <= sys.float_info.max
 
 
 def _gsd_pi_records(root: str, milestone_ids: set) -> List[dict]:
@@ -351,19 +363,26 @@ class SessionIndex:
             cached = self._parsed.get(key)
             if cached is not None and cached[0] == stamp:
                 continue
-            cwd, records = parse_session(path)
+            cwd, records = parse_session(path, mark_adapters=True)
             if cwd and self._cwd[key] is None:
                 self._cwd[key] = cwd
             self._parsed[key] = (stamp, records)
         if new_heads:
             self._save_cache()
 
-    def records_for(self, root: str) -> List[dict]:
+    def records_for(self, root: str, *, covered_claude: Tuple[Tuple[float, float], ...] = ()) -> List[dict]:
         root = os.path.abspath(root)
         out: List[dict] = []
         for key, (_stamp, records) in self._parsed.items():
-            if self._owner(self._cwd.get(key), [root]) == root:
-                out.extend(records)
+            if self._owner(self._cwd.get(key), [root]) != root:
+                continue
+            for entry in records:
+                if not entry.get("_gsd_pi_adapter"):
+                    out.append(entry)
+                    continue
+                at = _epoch(entry.get("at"))
+                if at is None or not any(start <= at <= finish for start, finish in covered_claude):
+                    out.append({key: value for key, value in entry.items() if key != "_gsd_pi_adapter"})
         out.sort(key=lambda r: r.get("at") or "")
         return out
 
@@ -377,10 +396,18 @@ class SessionIndex:
         For gsd-pi, only ledger units identify a milestone. Folder sessions
         contribute to project totals without a milestone assignment.
         """
-        records = self.records_for(root)
         if gsd_pi:
-            records += _gsd_pi_records(root, {m["number"] for m in milestones})
+            units = _gsd_pi_records(root, {m["number"] for m in milestones})
+            covered_claude = []
+            for unit in units:
+                model = (unit["model"] or "").split("/")[-1]
+                if model.startswith("claude-"):
+                    start = _epoch(unit["at"])
+                    covered_claude.append((start, start + unit["duration_s"]))
+            records = self.records_for(root, covered_claude=tuple(covered_claude)) + units
             records.sort(key=lambda r: r.get("at") or "")
+        else:
+            records = self.records_for(root)
         if not records:
             return None
         boundaries = sorted(

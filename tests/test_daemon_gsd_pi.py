@@ -105,13 +105,17 @@ class GsdPiReaderTests(unittest.TestCase):
         for name, timestamp, prompt in (
             ("old", "2025-01-01T00:00:00Z", "$gsd-path-define M002"),
             ("unrelated", "2026-12-20T00:00:01Z", "Check the docs"),
+            ("adapter", "2026-12-20T00:00:01Z",
+             "Respond only to the final user message below. Do not emit <user_message>, "
+             "<assistant_message>, or <prior_system_context> tags in your response.\n\n"
+             "<tool_context>\nYou are running inside Claude Code. Use these exact tool names"),
         ):
             write(host_dir / f"{name}.jsonl", "\n".join(map(json.dumps, [
                 {"cwd": str(self.root), "type": "user", "message": {"content": prompt}},
                 {"type": "assistant", "timestamp": timestamp, "uuid": name,
-                 "message": {"model": "example", "usage": {"input_tokens": 100}}},
+                 "message": {"model": "claude-sonnet-4-6", "usage": {"input_tokens": 100}}},
             ])))
-        unit = {"type": "execute-task", "id": "M001/S01/T01", "model": "example",
+        unit = {"type": "execute-task", "id": "M001/S01/T01", "model": "claude-sonnet-4-6",
                 "startedAt": 1797724800000, "finishedAt": 1797724802000, "cost": 1.23,
                 "tokens": {"input": 10, "output": 20, "cacheRead": 30, "cacheWrite": 40}}
         write(self.base / "metrics.json", json.dumps({
@@ -120,7 +124,7 @@ class GsdPiReaderTests(unittest.TestCase):
         }))
         with patch.dict(os.environ, {"GSD_DAEMON_CONFIG": str(Path(self.tmp.name) / "config.json")}):
             watcher = Watcher(Config(parents=[self.tmp.name], session_dirs=[str(host_dir)]))
-        watcher.sessions.prices = {"example": {"input": 1}}
+        watcher.sessions.prices = {"claude-sonnet-4-6": {"input": 1}}
         watcher.poll_once()
         card = next(iter(watcher.projects.values()))
         spend = card.spend
@@ -132,7 +136,7 @@ class GsdPiReaderTests(unittest.TestCase):
         })
         # The same index still gives an ordinary GSD Path card its legacy totals.
         legacy = watcher.sessions.spend_for(str(self.root), [], "M002")
-        self.assertEqual(legacy["milestones"]["M002"]["tokens"], 200)
+        self.assertEqual(legacy["milestones"]["M002"]["tokens"], 300)
 
     def test_reads_the_database_and_state(self) -> None:
         self.make_db()
