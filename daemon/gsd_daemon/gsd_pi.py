@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -42,6 +43,7 @@ UNIT_PREFIXES = {
     "execute": ("execute-", "reactive-execute", "quick-task"),
     "verify": ("run-uat", "validate-", "complete-", "worktree-merge", "rewrite-docs"),
 }
+LOCK_FRESH_SECONDS = 120
 
 
 def _text(path: Path) -> str:
@@ -90,9 +92,13 @@ def live_unit_step(base: Path) -> Optional[str]:
         lock = json.loads(_text(base / "auto.lock"))
         pid = lock.get("pid")
         step = _unit_step(lock.get("unitType"))
-    except (ValueError, AttributeError):
+        # proper-lockfile refreshes this mtime every ten seconds. A PID alone
+        # can belong to a different process since the metadata was written.
+        heartbeat_age = time.time() - base.with_name(base.name + ".lock").stat().st_mtime
+    except (ValueError, AttributeError, OSError, RecursionError):
         return None
-    if step and type(pid) is int and 0 < pid <= 2**31 - 1 and _pid_alive(pid):
+    if (step and abs(heartbeat_age) <= LOCK_FRESH_SECONDS
+            and type(pid) is int and 0 < pid <= 2**31 - 1 and _pid_alive(pid)):
         return step
     return None
 
@@ -198,12 +204,10 @@ def read(status: ProjectStatus, base: Path) -> List[dict]:
     status.vision = (_section_paragraph(base / "PROJECT.md", "Core Value")
                      or _section_paragraph(base / "PROJECT.md", "What This Is"))
     status.intent = _section_paragraph(base / "STATE.md", "Next Action")
-    next_step = None
     try:
         nxt = json.loads(_text(base / "state.json") or "{}").get("next") or {}
-        next_step = _unit_step(nxt.get("unitType"))
         status.next_skill = nxt.get("command") if isinstance(nxt.get("command"), str) else None
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, RecursionError):
         status.next_skill = None
 
     raw_phase = (_field(state_text, "Phase") or "").lower() or None
@@ -253,7 +257,7 @@ def read(status: ProjectStatus, base: Path) -> List[dict]:
         status.phase = live_step
     elif raw_phase == "pre-planning":
         action = re.match(r"(discuss|research|plan)\b", (status.intent or "").lower())
-        status.phase = next_step or (action.group(1) if action else STEP_OF[raw_phase])
+        status.phase = action.group(1) if action else STEP_OF[raw_phase]
     elif raw_phase in STEP_OF:
         status.phase = STEP_OF[raw_phase]
     elif current is not None:

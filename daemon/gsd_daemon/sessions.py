@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 import os
 import re
 import sys
@@ -29,8 +30,8 @@ SKILL_RE = re.compile(r"\$gsd-path-[a-z][a-z-]*")
 TASK_RE = re.compile(r"\bT\d{3,}\b")
 HEAD_BYTES = 65536
 RECENT_LIMIT = 20
-# gsd-pi's Claude Code adapter persists the SDK transcript and rolls its
-# usage into the completed unit. Its wrapper identifies it among folder logs.
+# The SDK wrapper identifies a candidate adapter transcript. It does not
+# identify the unit or prove that the ledger captured its usage.
 GSD_PI_CLAUDE_PROMPT = (
     "Respond only to the final user message below. Do not emit <user_message>, "
     "<assistant_message>, or <prior_system_context> tags in your response.\n\n"
@@ -117,7 +118,7 @@ def parse_session(path: Path, *, mark_adapters: bool = False) -> Tuple[Optional[
                     message = record["message"]
                     text = _text_of(message.get("content"))
                     if kind == "user":
-                        gsd_pi_adapter = gsd_pi_adapter or text.startswith(GSD_PI_CLAUDE_PROMPT)
+                        gsd_pi_adapter = gsd_pi_adapter or text.lstrip().startswith(GSD_PI_CLAUDE_PROMPT)
                         skill = skill or _first(SKILL_RE, text)
                         task = task or _first(TASK_RE, text)
                         continue
@@ -190,11 +191,14 @@ def _add(slot: dict, tokens: int, cost: Optional[float], duration: Optional[floa
 def _finish(slot: dict) -> dict:
     """Round the cost, or drop it when no turn in the slot had a price."""
     out = dict(slot)
-    out["cost"] = round(slot["cost"], 2) if slot.pop("priced", 0) else None
-    out.pop("priced", None)
+    out["cost"] = _rounded_cost(slot["cost"], 2) if out.pop("priced", 0) else None
     if "duration_s" in out:
         out["duration_s"] = round(out["duration_s"], 1)
     return out
+
+
+def _rounded_cost(cost: Optional[float], digits: int) -> Optional[float]:
+    return round(cost, digits) if cost is not None and math.isfinite(cost) else None
 
 
 def _first(pattern: "re.Pattern", text: str) -> Optional[str]:
@@ -221,10 +225,63 @@ def _metric_number(value) -> bool:
     return type(value) in (int, float) and 0 <= value <= sys.float_info.max
 
 
+def _parent_transcript(path: Path) -> Optional[Path]:
+    if path.parent.name == "subagents":
+        session = path.parent.parent
+        return session.with_name(session.name + ".jsonl")
+    return None
+
+
+def _token_counts(records: List[dict]) -> Tuple[int, ...]:
+    return tuple(sum(record[key] for record in records)
+                 for key in ("tokens_in", "tokens_cached", "tokens_out"))
+
+
+def _model_name(record: dict) -> str:
+    model = record.get("model")
+    return model.rsplit("/", 1)[-1] if isinstance(model, str) else ""
+
+
+def _covered_transcripts(groups: Dict[str, List[dict]], units: List[dict]) -> set:
+    """Match whole sessions to units without relying on a time window alone."""
+    windows = []
+    for index, unit in enumerate(units):
+        model, usage = _model_name(unit), _token_counts([unit])
+        if model.startswith("claude-") and any(usage):
+            start = _epoch(unit["at"])
+            windows.append((index, model, start, start + unit["duration_s"], usage))
+    candidates: Dict[int, List[str]] = {}
+    matches: Dict[str, List[int]] = {}
+    counts = {}
+    for name, records in groups.items():
+        usage = counts[name] = _token_counts(records)
+        timestamps = [_epoch(record.get("at")) for record in records]
+        if not any(usage) or any(at is None for at in timestamps):
+            continue
+        first, last = min(timestamps), max(timestamps)
+        parent_models = {_model_name(record) for record in records if record.get("_gsd_pi_adapter")}
+        for index, model, start, finish, recorded in windows:
+            if (parent_models == {model} and start <= first <= last <= finish
+                    and all(actual <= limit for actual, limit in zip(usage, recorded))):
+                matches.setdefault(name, []).append(index)
+                candidates.setdefault(index, []).append(name)
+
+    covered = set()
+    for index, names in candidates.items():
+        # Even if a subset could balance the ledger, competing candidates
+        # could have supplied those tokens. Keep the raw sessions in that case.
+        if any(len(matches[name]) != 1 for name in names):
+            continue
+        combined = tuple(map(sum, zip(*(counts[name] for name in names))))
+        if combined == _token_counts([units[index]]):
+            covered.update(names)
+    return covered
+
+
 def _gsd_pi_records(root: str, milestone_ids: set) -> List[dict]:
     try:
         ledger = json.loads((Path(root) / ".gsd" / "metrics.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return []
     units = ledger.get("units") if isinstance(ledger, dict) else None
     if not isinstance(units, list):
@@ -352,7 +409,11 @@ class SessionIndex:
                     else:
                         self._unresolved.pop(key, None)
                     new_heads += 1
-            root = self._owner(self._cwd[key], roots)
+            cwd = self._cwd[key]
+            parent = _parent_transcript(path) if not cwd else None
+            if parent is not None:
+                cwd = self._cwd.get(str(parent)) or _read_head_cwd(parent)
+            root = self._owner(cwd, roots)
             if root is None:
                 continue
             try:
@@ -370,19 +431,31 @@ class SessionIndex:
         if new_heads:
             self._save_cache()
 
-    def records_for(self, root: str, *, covered_claude: Tuple[Tuple[float, float], ...] = ()) -> List[dict]:
+    def records_for(self, root: str) -> List[dict]:
+        return self._project_records(root)
+
+    def _project_records(self, root: str, *, units: Optional[List[dict]] = None) -> List[dict]:
         root = os.path.abspath(root)
         out: List[dict] = []
+        groups: Dict[str, List[dict]] = {}
         for key, (_stamp, records) in self._parsed.items():
-            if self._owner(self._cwd.get(key), [root]) != root:
+            parent = _parent_transcript(Path(key)) if units is not None else None
+            parent_key = str(parent) if parent is not None else key
+            cwd = self._cwd.get(key) or self._cwd.get(parent_key)
+            if self._owner(cwd, [root]) != root:
                 continue
-            for entry in records:
-                if not entry.get("_gsd_pi_adapter"):
-                    out.append(entry)
-                    continue
-                at = _epoch(entry.get("at"))
-                if at is None or not any(start <= at <= finish for start, finish in covered_claude):
-                    out.append({key: value for key, value in entry.items() if key != "_gsd_pi_adapter"})
+            parent_records = self._parsed.get(parent_key, (None, []))[1]
+            if units is not None and records and any(entry.get("_gsd_pi_adapter") for entry in parent_records):
+                groups.setdefault(parent_key, []).extend(records)
+            elif self._cwd.get(key):
+                out.extend(records)
+        if units is not None:
+            covered = _covered_transcripts(groups, units)
+            for name, records in groups.items():
+                if name not in covered:
+                    out.extend(records)
+        out = [{key: value for key, value in entry.items() if key != "_gsd_pi_adapter"}
+               if entry.get("_gsd_pi_adapter") else entry for entry in out]
         out.sort(key=lambda r: r.get("at") or "")
         return out
 
@@ -398,13 +471,7 @@ class SessionIndex:
         """
         if gsd_pi:
             units = _gsd_pi_records(root, {m["number"] for m in milestones})
-            covered_claude = []
-            for unit in units:
-                model = (unit["model"] or "").split("/")[-1]
-                if model.startswith("claude-"):
-                    start = _epoch(unit["at"])
-                    covered_claude.append((start, start + unit["duration_s"]))
-            records = self.records_for(root, covered_claude=tuple(covered_claude)) + units
+            records = self._project_records(root, units=units) + units
             records.sort(key=lambda r: r.get("at") or "")
         else:
             records = self.records_for(root)
@@ -424,7 +491,9 @@ class SessionIndex:
             cost = entry.get("reported_cost")
             if cost is None:
                 cost = cost_for(self.prices, entry.get("model"), entry["tokens_in"], entry["tokens_cached"], entry["tokens_out"])
-            entry["cost"] = round(cost, 4) if cost is not None else None
+            if cost is not None and not math.isfinite(cost):
+                cost = None
+            entry["cost"] = _rounded_cost(cost, 4)
             tokens = entry["tokens_in"] + entry["tokens_cached"] + entry["tokens_out"]
             totals["turns"] += 1
             totals["prompts"].add(entry.get("turn"))
@@ -463,7 +532,7 @@ class SessionIndex:
             "tokens_in": totals["tokens_in"],
             "tokens_cached": totals["tokens_cached"],
             "tokens_out": totals["tokens_out"],
-            "cost": round(totals["cost"], 2) if totals["priced"] else None,
+            "cost": _rounded_cost(totals["cost"], 2) if totals["priced"] else None,
             "priced_turns": totals["priced"],
             "duration_s": round(totals["duration_s"], 1),
             "timed_turns": totals["timed"],

@@ -3,6 +3,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -37,6 +38,12 @@ CREATE TABLE tasks (milestone_id TEXT, slice_id TEXT, id TEXT, title TEXT, statu
 CREATE TABLE assessments (path TEXT PRIMARY KEY, milestone_id TEXT, status TEXT, scope TEXT, created_at TEXT);
 CREATE TABLE verification_evidence (id INTEGER PRIMARY KEY, milestone_id TEXT, command TEXT, verdict TEXT, created_at TEXT);
 """
+
+ADAPTER_PROMPT = (
+    "Respond only to the final user message below. Do not emit <user_message>, "
+    "<assistant_message>, or <prior_system_context> tags in your response.\n\n"
+    "<tool_context>\nYou are running inside Claude Code. Use these exact tool names"
+)
 
 
 def write(path: Path, text: str) -> None:
@@ -81,7 +88,9 @@ class GsdPiReaderTests(unittest.TestCase):
     def test_pre_planning_tracks_live_unit_then_next_action(self) -> None:
         state = STATE.format(phase="pre-planning", blocker="None")
         write(self.base / "STATE.md", state.replace("Execute T01 in S02.", "Plan milestone M002."))
+        write(self.base / "state.json", json.dumps({"next": {"unitType": "research-milestone"}}))
         lock = self.base / "auto.lock"
+        (self.root / ".gsd.lock").mkdir()
         write(lock, json.dumps({"pid": os.getpid(), "unitType": "research-milestone", "unitId": "M002"}))
         with patch.dict(os.environ, {"GSD_DAEMON_CONFIG": str(Path(self.tmp.name) / "config.json")}):
             watcher = Watcher(Config(parents=[self.tmp.name], session_dirs=[]))
@@ -105,10 +114,7 @@ class GsdPiReaderTests(unittest.TestCase):
         for name, timestamp, prompt in (
             ("old", "2025-01-01T00:00:00Z", "$gsd-path-define M002"),
             ("unrelated", "2026-12-20T00:00:01Z", "Check the docs"),
-            ("adapter", "2026-12-20T00:00:01Z",
-             "Respond only to the final user message below. Do not emit <user_message>, "
-             "<assistant_message>, or <prior_system_context> tags in your response.\n\n"
-             "<tool_context>\nYou are running inside Claude Code. Use these exact tool names"),
+            ("adapter", "2026-12-20T00:00:01Z", ADAPTER_PROMPT),
         ):
             write(host_dir / f"{name}.jsonl", "\n".join(map(json.dumps, [
                 {"cwd": str(self.root), "type": "user", "message": {"content": prompt}},
@@ -128,8 +134,8 @@ class GsdPiReaderTests(unittest.TestCase):
         watcher.poll_once()
         card = next(iter(watcher.projects.values()))
         spend = card.spend
-        self.assertEqual({m["host"]: m["tokens"] for m in spend["models"]}, {"claude": 200, "gsd-pi": 200})
-        self.assertEqual((spend["turns"], spend["tokens_cached"], spend["duration_s"]), (4, 60, 4.0))
+        self.assertEqual({m["host"]: m["tokens"] for m in spend["models"]}, {"claude": 300, "gsd-pi": 200})
+        self.assertEqual((spend["turns"], spend["tokens_cached"], spend["duration_s"]), (5, 60, 4.0))
         self.assertEqual(spend["milestones"], {
             "M001": {"turns": 1, "tokens": 100, "cost": 1.23},
             "M002": {"turns": 1, "tokens": 100, "cost": 2.5},
@@ -137,6 +143,86 @@ class GsdPiReaderTests(unittest.TestCase):
         # The same index still gives an ordinary GSD Path card its legacy totals.
         legacy = watcher.sessions.spend_for(str(self.root), [], "M002")
         self.assertEqual(legacy["milestones"]["M002"]["tokens"], 300)
+
+    def write_claude(self, name, tokens, prompt=ADAPTER_PROMPT, *, cwd=True):
+        messages = [{"type": "assistant", "timestamp": "2026-12-20T00:00:01Z", "uuid": name,
+                     "message": {"model": "claude-sonnet-4-6", "usage": {"input_tokens": tokens}}}]
+        if prompt is not None:
+            messages.insert(0, {"type": "user", "message": {"content": prompt}})
+        if cwd:
+            messages[0]["cwd"] = str(self.root)
+        write(Path(self.tmp.name) / "sessions" / f"{name}.jsonl", "\n".join(map(json.dumps, messages)))
+
+    def unit(self, tokens, *, unit_id="M002", cost=0.2):
+        return {"type": "plan-milestone", "id": unit_id, "model": "claude-sonnet-4-6",
+                "startedAt": 1797724800000, "finishedAt": 1797724802000,
+                "tokens": {"input": tokens}, "cost": cost}
+
+    def spend(self, *units):
+        write(self.base / "metrics.json", json.dumps({"units": units}))
+        with patch.dict(os.environ, {"GSD_DAEMON_CONFIG": str(Path(self.tmp.name) / "config.json")}):
+            watcher = Watcher(Config(parents=[self.tmp.name], session_dirs=[str(Path(self.tmp.name) / "sessions")],
+                                     prices={"claude-sonnet-4-6": {"input": 2000}}))
+        watcher.poll_once()
+        return next(iter(watcher.projects.values())).spend
+
+    def test_zero_usage_unit_does_not_hide_transcript(self):
+        self.write_claude("stopped", 200)
+        self.assertEqual(self.spend(self.unit(0, cost=0))["tokens_in"], 200)
+
+    def test_concurrent_unrecorded_session_stays_visible(self):
+        self.write_claude("recorded", 100)
+        self.write_claude("crashed", 200)
+        self.assertEqual(self.spend(self.unit(100))["tokens_in"], 300)
+
+    def test_equal_overlapping_unit_candidates_stay_visible(self):
+        self.write_claude("ambiguous", 100)
+        self.assertEqual(self.spend(self.unit(100), self.unit(100, unit_id="M001"))["tokens_in"], 300)
+
+    def test_subagent_is_matched_with_parent_transcript(self):
+        self.write_claude("parent", 50)
+        self.write_claude("parent/subagents/agent-child", 50, None)
+        self.write_claude("parent/subagents/agent-no-cwd", 20, None, cwd=False)
+        self.assertEqual(self.spend(self.unit(120))["cost"], 0.2)
+        self.assertEqual(self.spend(self.unit(0, cost=0))["tokens_in"], 120)
+
+    def test_adapter_prompt_with_image_can_be_matched(self):
+        self.write_claude("image", 100, [{"type": "image"}, {"type": "text", "text": ADAPTER_PROMPT}])
+        self.assertEqual(self.spend(self.unit(100))["tokens_in"], 100)
+
+    def test_reused_pid_with_old_heartbeat_leaves_card_phase_and_blocked_status(self):
+        heartbeat = self.root / ".gsd.lock"
+        heartbeat.mkdir()
+        stale = time.time() - 3 * 24 * 60 * 60
+        os.utime(heartbeat, (stale, stale))
+        lock = self.base / "auto.lock"
+        write(lock, json.dumps({"pid": os.getpid(), "unitType": "plan-milestone"}))
+        os.utime(lock, (stale, stale))
+        self.assertEqual(self.probe()["phase"], "execute")
+        write(self.base / "STATE.md", STATE.format(phase="blocked", blocker="Needs help"))
+        self.assertEqual(self.probe()["workflow"]["label"], "Blocked")
+        heartbeat.rmdir()
+        self.assertEqual(self.probe()["workflow"]["label"], "Blocked")
+
+    def test_deeply_nested_lock_and_state_do_not_stop_the_watcher(self):
+        nested = "[" * 200000 + "]" * 200000
+        for name in ("auto.lock", "state.json"):
+            with self.subTest(file=name):
+                path = self.base / name
+                write(path, nested)
+                with patch.dict(os.environ, {"GSD_DAEMON_CONFIG": str(Path(self.tmp.name) / "config.json")}):
+                    watcher = Watcher(Config(parents=[self.tmp.name], session_dirs=[]))
+                watcher.poll_once(scan_sessions=False)
+                self.assertEqual(next(iter(watcher.projects.values())).phase, "execute")
+                path.unlink()
+
+    def test_overflowing_costs_are_json_null(self):
+        spend = self.spend(self.unit(100, cost=1.7e308),
+                           dict(self.unit(100, cost=1.7e308), type="research-milestone"))
+        self.assertIsNone(spend["cost"])
+        self.assertIsNone(spend["models"][0]["cost"])
+        self.assertIsNone(spend["milestones"]["M002"]["cost"])
+        json.dumps(spend, allow_nan=False)
 
     def test_reads_the_database_and_state(self) -> None:
         self.make_db()

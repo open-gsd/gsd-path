@@ -34,7 +34,8 @@ summaries), and then from the milestone registry in `STATE.md`. When a
 card's activity time is gsd-pi's own.
 
 - **Phase strip**: the same five steps as a gsd-core card. The running unit
-  from `.gsd/auto.lock` takes priority while its process is alive. During
+  from `.gsd/auto.lock` takes priority while its process is alive and the
+  `.gsd.lock` heartbeat is no more than two minutes old. During
   pre-planning, the next action distinguishes discussion, research, and
   planning. Otherwise, the STATE.md `**Phase:**` value maps onto the strip
   (for example `executing` is execute and `completing-milestone` is verify).
@@ -47,8 +48,10 @@ card's activity time is gsd-pi's own.
 - **Spend**: completed units in `.gsd/metrics.json` contribute their recorded
   tokens and cost to the milestone named by the unit. Indexed Claude Code and
   Codex turns in the folder contribute to project totals with no milestone
-  assignment. A Claude Code transcript identified as gsd-pi adapter usage
-  within a recorded Claude unit's time window is counted through the unit.
+  assignment. Recognized Claude adapter transcripts and their subagents count
+  through the ledger only when they uniquely account for a recorded Claude
+  unit's tokens. When a unit switches models and the ledger cannot establish
+  coverage, the Claude transcript stays visible and may overlap the unit.
 - **Reviews and verify ledger**: `assessments` rows are reviews, and
   `verification_evidence` rows are the verify ledger, for the active milestone.
 - **Attention**: items under the STATE.md `Blockers` heading, blocked tasks
