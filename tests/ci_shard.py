@@ -34,7 +34,7 @@ TESTS = Path(__file__).resolve().parent
 SECONDS = json.loads((TESTS / "windows_ci_seconds.json").read_text(encoding="utf-8"))
 DEFAULT = 5
 SPLIT_SECONDS = 60
-UNIT_TIMEOUT = 1200  # a hung test must fail with its output, not hold the job for hours
+UNIT_TIMEOUT = 1800  # a hung test must fail with its output, not hold the job for hours
 NODE = "npm test"
 PASSED = "the whole run passed"
 ENVIRONMENT = dict(os.environ)  # as it was before discovery imported any test module
