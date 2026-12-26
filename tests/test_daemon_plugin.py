@@ -771,17 +771,6 @@ class EndpointTests(unittest.TestCase):
             release.set()
             self.server.RequestHandlerClass.plugin = original
 
-    def test_dashboard_has_plugin_tab(self):
-        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        connection.request("GET", "/")
-        response = connection.getresponse()
-        html = response.read().decode("utf-8")
-        connection.close()
-        self.assertEqual(response.status, 200)
-        for marker in ('data-nav="plugin"', "tabPlugin", "/api/plugin/status",
-                       "uninstallPlan", "Install for all detected hosts"):
-            self.assertIn(marker, html)
-
 
 if __name__ == "__main__":
     unittest.main()

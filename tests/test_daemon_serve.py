@@ -211,7 +211,8 @@ class ServeTests(unittest.TestCase):
         result = subprocess.run([node, "--check", path], capture_output=True, encoding="utf-8", errors="replace")
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_dashboard_sorts_idle_project_with_shipped(self) -> None:
+    def run_dashboard(self, probe: str):
+        """The JSON that probe prints when it runs after the served page's own script."""
         node = shutil.which("node")
         if not node:
             self.skipTest("node not available")
@@ -219,11 +220,6 @@ class ServeTests(unittest.TestCase):
         self.assertEqual(status, 200)
         scripts = re.findall(r"<script>([\s\S]*?)</script>", body.decode("utf-8"))
         self.assertEqual(len(scripts), 1)
-        projects = [
-            {"root": "/w/m-idle", "repository": "m-idle", "workflow": {"state": "idle", "label": "Not started"}},
-            {"root": "/w/alpha-shipped", "repository": "alpha-shipped", "workflow": {"state": "shipped", "label": "Shipped"}},
-            {"root": "/w/zeta-blocked", "repository": "zeta-blocked", "workflow": {"state": "blocked", "label": "Blocked"}},
-        ]
         prelude = """
 const element = () => ({dataset: {}, style: {}, innerHTML: "", open: false, addEventListener() {},
   querySelector() { return null; }, querySelectorAll() { return []; }, appendChild() {}, focus() {}});
@@ -235,18 +231,57 @@ globalThis.history = {replaceState() {}, pushState() {}};
 globalThis.fetch = () => new Promise(() => {});
 globalThis.setInterval = () => 0;
 """
-        probe = (
-            "\ndelete stage.dataset.readingKey;\nDATA = {schema: 1, generated_at: null, projects: %s};\nrender();\n"
-            "const html = stage.innerHTML;\n"
-            "console.log(JSON.stringify(DATA.projects.map(p => p.repository).sort((a, b) => html.indexOf(a) - html.indexOf(b))));\n"
-        ) % json.dumps(projects)
         with tempfile.NamedTemporaryFile("wb", suffix=".js", delete=False) as handle:
             handle.write((prelude + scripts[0] + probe).encode("utf-8"))
             path = handle.name
         self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
         result = subprocess.run([node, path], capture_output=True, encoding="utf-8", errors="replace", timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), ["zeta-blocked", "alpha-shipped", "m-idle"])
+        return json.loads(result.stdout)
+
+    def test_dashboard_sorts_idle_project_with_shipped(self) -> None:
+        projects = [
+            {"root": "/w/m-idle", "repository": "m-idle", "workflow": {"state": "idle", "label": "Not started"}},
+            {"root": "/w/alpha-shipped", "repository": "alpha-shipped", "workflow": {"state": "shipped", "label": "Shipped"}},
+            {"root": "/w/zeta-blocked", "repository": "zeta-blocked", "workflow": {"state": "blocked", "label": "Blocked"}},
+        ]
+        order = self.run_dashboard(
+            "\ndelete stage.dataset.readingKey;\nDATA = {schema: 1, generated_at: null, projects: %s};\nrender();\n"
+            "const html = stage.innerHTML;\n"
+            "console.log(JSON.stringify(DATA.projects.map(p => p.repository).sort((a, b) => html.indexOf(a) - html.indexOf(b))));\n"
+            % json.dumps(projects))
+        self.assertEqual(order, ["zeta-blocked", "alpha-shipped", "m-idle"])
+
+    def test_dashboard_plugin_tab_lists_hosts_and_uninstall_asks_for_a_plan_first(self) -> None:
+        seen = self.run_dashboard("""
+const calls = [];
+const answers = {
+  "/api/plugin/status": {ok: true, status: 200, json: async () => ({latest: "1.1.0", projects: [], hosts: {
+    kimi: {installed: true, version: "1.1.0", root: "/k"}, grok: {installed: false, root: "/g"}}})},
+  "/api/plugin/uninstall": {ok: false, status: 409, json: async () => ({})},
+};
+globalThis.fetch = async (path, options) => { calls.push([path, options ? JSON.parse(options.body) : null]); return answers[path]; };
+globalThis.alert = () => {};
+(async () => {
+  delete stage.dataset.readingKey;
+  const link = stage.innerHTML.includes('data-nav="plugin"');
+  // The stand-in page has no elements to restore, so each render must be a first one.
+  const draw = render;
+  render = () => { delete stage.dataset.readingKey; draw(); };
+  navigate("plugin");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const html = stage.innerHTML;
+  const row = host => html.split("<tr>").find(text => text.includes(`<b>${host}</b>`)) || "";
+  await uninstallPlan({scope: "global", hosts: ["kimi"]});
+  console.log(JSON.stringify({link, calls, all: html.includes("Install for all detected hosts"),
+    kimi: row("kimi").includes("uninstallPlan("), grok: row("grok").includes("not installed")}));
+})();
+""")
+        self.assertEqual(seen, {
+            "link": True, "all": True, "kimi": True, "grok": True,
+            "calls": [["/api/plugin/status", None],
+                      ["/api/plugin/uninstall", {"scope": "global", "hosts": ["kimi"], "dry_run": True}]],
+        })
 
     def test_not_found(self) -> None:
         status, content_type, body = self.get("/nope")
