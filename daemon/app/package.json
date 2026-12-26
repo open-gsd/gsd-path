@@ -21,7 +21,7 @@
     "@types/react-dom": "^19",
     "@vitejs/plugin-react": "^6",
     "typescript": "^5",
-    "vite": "^8",
+    "vite": "^8.3.7",
     "vitest": "^5"
   }
 }
