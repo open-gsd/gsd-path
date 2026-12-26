@@ -515,6 +515,65 @@ class BuildReentryTests(unittest.TestCase):
         self.cli("approve", "--kind", "plan", "--expected-head", self.base)
         self.move("build", "active", "build started")
 
+    def blocked_after_repairs(self, *causes):
+        """Seed committed legacy records and the next blocked build, without a live dispatch."""
+        log = self.project / "STATE.md"
+        for index, cause in enumerate(causes):
+            lines = []
+            if index:
+                marker = json.dumps(dict(branch="gsd-path/M001", base=self.base, kind="plan"))
+                lines += [f"plan — build recovery: {marker}", "plan — plan approved", "build — build started"]
+            lines.append(f"build — build blocked: {cause}")
+            with log.open("a", encoding="utf-8", newline="\n") as output:
+                for line in lines:
+                    output.write(f"- 2026-01-01 — {line}\n")
+            self.base = self.commit()
+
+    def test_repair_limit_ignores_new_wave_numbers(self):
+        self.blocked_after_repairs("bad graph", "wave 2: bad graph", "wave 3: bad graph")
+        self.assertIn("same fault", self.cli("status")["handoff"]["router_next"])
+        self.assertIn("same fault", self.move("plan", "active", "build plan repair requested", success=False))
+
+    def test_repair_limit_survives_later_reason_and_define(self):
+        self.blocked_after_repairs(*(["wave 1: bad graph"] * 3))
+        self.assertEqual(self.cli("route")["route"]["action"], "block")
+        self.move("build", "blocked", "build blocked: wave 1: bad graph (again)")
+        self.assertEqual(self.cli("route")["route"]["action"], "block")
+        self.commit()
+        self.assertIn("same fault", self.move("define", "active", "build intent corrections requested", success=False))
+        self.assertIn("same fault", self.move("plan", "active", "build plan repair requested", success=False))
+        self.assertIn("same fault", self.move("build", "active", "build started", success=False))
+
+    def test_alternating_causes_hit_milestone_limit(self):
+        self.blocked_after_repairs("one", "two", "one", "two", "another")
+        self.assertIn("four", self.cli("status")["handoff"]["router_next"])
+        self.assertIn("four", self.move("define", "active", "build intent corrections requested", success=False))
+        self.assertIn("four", self.move("plan", "active", "build plan repair requested", success=False))
+
+    def test_reworded_faults_and_four_fresh_repairs_after_answer(self):
+        self.blocked_after_repairs("bad graph", "wrong dependencies", "cycle", "task order", "bad edge")
+        self.assertIn("four", self.cli("status")["handoff"]["router_next"])
+        ruling = 'Try once more with "T002" first.'
+        with tempfile.TemporaryDirectory() as directory:
+            reply = Path(directory) / "reply.txt"
+            reply.write_bytes((ruling + "\r\n").encode("utf-8-sig"))
+            args = ["renew-repair", "--expected-head", self.base, "--ruling-file", str(reply)]
+            self.assertEqual(self.cli(*args)["status"], "transitioned")
+        self.assertIn(ruling, self.cli("status")["handoff"]["outcome"])
+        self.assertIn(ruling, (self.project / "STATE.md").read_text(encoding="utf-8"))
+        # The authorized repair is the first of four since the answer.
+        for index in range(4):
+            if index:
+                self.assertEqual(self.cli("route")["route"]["action"], "run-phase")
+                self.reopen("plan")
+            self.cli("prepare-build-recovery")
+            self.cli("approve", "--kind", "plan", "--expected-head", self.base)
+            self.move("build", "active", "build started")
+            self.move("build", "blocked", f"build blocked: wave {index + 1}: new reason {index}")
+            self.base = self.commit()
+        self.assertIn("four", self.cli("status")["handoff"]["router_next"])
+        self.assertIn("four", self.move("plan", "active", "build plan repair requested", success=False))
+
     def test_third_repair_requires_a_person_across_processes(self):
         event = "build blocked: wave 1: dependency deadlock"
         # An older single-wave dispatch did not include the wave number.
@@ -544,7 +603,8 @@ class BuildReentryTests(unittest.TestCase):
         original = log.read_bytes()
         self.assertIn("--ruling", self.cli(*args, success=False))
         self.assertIn("--expected-head", self.cli("renew-repair", "--ruling", ruling, success=False))
-        for invalid in ("", "  ", "TBD", "<owner ruling>", "[placeholder]", "...", "yes\nbuild started"):
+        for invalid in ("", "  ", "TBD", "<owner ruling>", "[placeholder]", "...", "yes\nbuild started",
+                        "[insert actual reply here]", "{user approval}", "yes\x01", "yes\tgo"):
             with self.subTest(invalid=invalid):
                 self.assertIn("ruling", self.cli(*args, "--ruling", invalid, success=False))
         self.assertEqual(log.read_bytes(), original)
@@ -571,7 +631,79 @@ class BuildReentryTests(unittest.TestCase):
         self.assertEqual(self.cli("route")["route"]["action"], "block")
         for other in ("wave 2: dependency deadlock", "wave 1: blocked recovery"):
             self.move("build", "blocked", f"build blocked: {other}")
-            self.assertEqual(self.cli("route")["route"]["action"], "run-phase")
+            self.assertEqual(self.cli("route")["route"]["action"], "block")
+
+    def test_failed_draft_hook_restores_index_and_allows_retry(self):
+        self.rewrite_state(phase="plan", status="active")
+        draft = self.project / "plan/PLAN.md"
+        draft.write_bytes(draft.read_bytes() + b"\nstaged version\n")
+        git(self.repo, "add", ".project/plan/PLAN.md")
+        staged = git(self.repo, "write-tree")
+        draft.write_bytes(draft.read_bytes() + b"unstaged edit\n")
+        hook = self.repo / ".git/hooks/pre-commit"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_bytes(b"#!/bin/sh\necho revised >> .project/plan/PLAN.md\necho 'fix the draft title' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        failure = self.move("define", "active", "plan intent corrections requested", success=False)
+        self.assertIn("fix the draft title", failure)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.base)
+        self.assertFalse((self.repo / ".git/gsd-path-state-checkpoint.json").exists())
+        self.assertEqual(git(self.repo, "write-tree"), staged)
+        self.assertIn(b"unstaged edit\nrevised", draft.read_bytes())
+        self.assertEqual(self.cli("status")["state"]["phase"], "plan")
+        hook.unlink()
+        draft.write_bytes(draft.read_bytes() + b"corrected\n")
+        self.move("define", "active", "plan intent corrections requested")
+        self.assertIn("corrected", git(self.repo, "show", "HEAD:.project/plan/PLAN.md"))
+
+    def test_draft_refuses_junction_or_symlink_to_outside(self):
+        self.rewrite_state(phase="plan", status="active")
+        link = self.project / "research"
+        with tempfile.TemporaryDirectory() as other:
+            outside = Path(other)
+            (outside / "foreign.md").write_bytes(b"foreign research")
+            if sys.platform == "win32":
+                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(outside)],
+                               check=True, capture_output=True)
+            else:
+                link.symlink_to(outside, target_is_directory=True)
+            try:
+                error = self.move("define", "active", "plan intent corrections requested", success=False)
+                self.assertIn("link", error)
+                self.assertIn("research", error)
+                self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.base)
+                self.assertFalse((self.repo / ".git/gsd-path-state-checkpoint.json").exists())
+            finally:
+                if sys.platform == "win32":
+                    link.rmdir()
+                else:
+                    link.unlink()
+
+    def test_waiting_draft_refuses_block_event_before_drift(self):
+        from scripts import pipeline_state, state_checkpoint
+        self.rewrite_state(phase="plan", status="active")
+        with mock.patch.object(state_checkpoint, "_unlink_checkpoint_journal", side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                pipeline_state.transition_state(
+                    self.repo, dict(phase="plan", status="active", branch="gsd-path/M001", archive=None),
+                    dict(phase="define", status="active"), "plan intent corrections requested")
+        self.assertIn("resume-checkpoint", self.move("plan", "blocked", "planning blocked", success=False))
+        self.assertEqual(self.cli("route")["route"]["action"], "resume-checkpoint")
+        self.assertEqual(self.cli("resume-checkpoint")["status"], "checkpointed")
+        self.move("plan", "blocked", "planning blocked")
+        self.move("define", "active", "plan intent corrections requested")
+
+    def test_draft_bookkeeping_names_checkpoint_helper(self):
+        self.rewrite_state(phase="plan", status="blocked")
+        for name in ("discuss/log.md", "REPOSITORY.md", "MEMBERS.md", "config.json", "LESSONS.md"):
+            path = self.project / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"{}")
+            with self.subTest(name=name):
+                error = self.move("define", "active", "plan intent corrections requested", success=False)
+                self.assertIn("isolation.py checkpoint", error)
+                self.assertIn(name, error)
+            path.unlink()
 
     def test_draft_correction_checkpoints_without_approval(self):
         self.rewrite_state(phase="plan", status="active")
@@ -616,7 +748,9 @@ class BuildReentryTests(unittest.TestCase):
         draft = self.project / "plan/PLAN.md"
         saved = draft.read_bytes()
         draft.write_bytes(saved + b"drift")
-        self.assertIn("drift", self.cli("resume-checkpoint", success=False))
+        error = self.cli("resume-checkpoint", success=False)
+        self.assertIn("drift", error)
+        self.assertIn("resume-checkpoint", error)
         draft.write_bytes(saved)
         result = self.cli("resume-checkpoint")
         self.assertEqual(result["status"], "checkpointed")

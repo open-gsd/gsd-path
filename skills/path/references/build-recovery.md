@@ -15,10 +15,14 @@ intent. Run `pipeline_state.py transition` with all current fields expected,
 `--set-phase define --set-status active` and the exact event
 `plan intent corrections requested`. The helper checkpoints pending STATE,
 intent, research, PLAN.md, task briefs and plan panel records before entry.
-Product edits, archives and other paths block the checkpoint. Preserve
-unrelated changes and resolve them separately.
+Product edits, archives, links and junctions block the checkpoint. Use
+`isolation.py checkpoint` for separate project bookkeeping. If a hook
+rejects the commit and HEAD has not moved, the helper restores the index
+and clears the journal. Fix the draft and retry the same transition.
 
-An interrupted `plan-draft` journal routes to `resume-checkpoint`. Require
+If HEAD moved, keep the journal. Resume an interrupted `plan-draft` with
+`pipeline_state.py resume-checkpoint --repo <root>` before recording another
+event, including `plan/blocked`. Require
 `checkpointed` and its current commit, then retry the correction transition.
 The checkpoint leaves the plan unapproved. Follow Define preparation below.
 
@@ -38,8 +42,11 @@ The checkpoint leaves the plan unapproved. Follow Define preparation below.
    recovery does not retire sidecars itself. Never infer that a timed-out child
    stopped. Checkpoint the blocked state and artifacts using the Build
    bookkeeping contract; the primary must be clean.
-2. Check `route` again. Before a third or later plan repair of the same wave
-   and cause in this milestone, stop. Read `status` and save its full
+2. Check `route` again. Stop after two plan repairs of the same fault in
+   this milestone, regardless of wave, or four repairs across all causes
+   since the last owner ruling or milestone start. The handoff identifies
+   the limit. Do not retry Build or enter Define to get around the stop.
+   Read `status` and save its full
    `git.head` before asking. Show the person the cause and what was tried,
    including the blocked bases and changed files in the handoff. Ask whether
    to try one more repair. An unattended run stops here. Never write the
@@ -54,9 +61,15 @@ The checkpoint leaves the plan unapproved. Follow Define preparation below.
      --expected-head <reviewed-commit> --ruling '<owner ruling verbatim>'
    ```
 
+   In Windows PowerShell 5.1, preserve double quotes by using
+   `--ruling-file <path>` in place of `--ruling`. Supply a single line of
+   UTF-8 text in a file outside the worktree.
+
    If HEAD changed, show the new evidence and ask again. Never reuse an
    earlier answer. The command records the ruling in the STATE log and
-   handoff and enters Plan for one repair. Resume at step 3. Normal plan
+   handoff and enters Plan for one repair. That repair counts as the first
+   of four. Prior repairs of the same fault still count, so each further
+   retry of that fault needs a fresh answer. Resume at step 3. Normal plan
    approval is still required.
 
    Otherwise run `pipeline_state.py transition` with the complete current state expected,

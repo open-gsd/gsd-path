@@ -18,14 +18,17 @@ from pathlib import Path, PurePosixPath
 from typing import Mapping, Optional, Sequence
 
 if __package__:
-    from .isolation import IsolationError, checkpoint as isolation_checkpoint, PROJECT_ENTRIES, uncommitted_paths
+    from .isolation import (IsolationError, checkpoint as isolation_checkpoint, PROJECT_ENTRIES,
+                            uncommitted_paths, _is_link_like, _refuse_link_like)
 else:
     try:
-        from isolation import IsolationError, checkpoint as isolation_checkpoint, PROJECT_ENTRIES, uncommitted_paths
+        from isolation import (IsolationError, checkpoint as isolation_checkpoint, PROJECT_ENTRIES,
+                               uncommitted_paths, _is_link_like, _refuse_link_like)
     except ModuleNotFoundError as error:  # pragma: no cover - package imports used by tests
         if error.name != "isolation":
             raise
-        from scripts.isolation import IsolationError, checkpoint as isolation_checkpoint, PROJECT_ENTRIES, uncommitted_paths
+        from scripts.isolation import (IsolationError, checkpoint as isolation_checkpoint, PROJECT_ENTRIES,
+                                       uncommitted_paths, _is_link_like, _refuse_link_like)
 
 
 if __package__:
@@ -219,9 +222,22 @@ _DRAFT_PATHS = (
     ".project/plan/PLAN.md", ".project/tasks", ".project/review/PLAN-PANEL.md",
     ".project/review/PLAN-PANEL.skipped.json",
 )
+_RESUME_HINT = ". Restore the original artifacts and run pipeline_state.py resume-checkpoint --repo <root>"
+
+
+def check_draft_links(repo: Path) -> None:
+    """Check before walking the draft. Windows junctions are not symlinks."""
+    project = repo / ".project"
+    try:
+        if _is_link_like(project.lstat()):
+            raise PipelineStateError(f"planning draft must not use a link: {project}")
+        _refuse_link_like(project)
+    except (IsolationError, OSError) as error:
+        raise PipelineStateError(f"unsafe planning draft: {error}") from error
 
 
 def _draft_request(repo: Path, head: str) -> dict:
+    check_draft_links(repo)
     state, _, _ = pipeline_state.load_state(repo)
     if (state.phase != "plan" or state.status not in {"active", "blocked"}
             or not state.branch or state.branch != pipeline_state._current_branch(repo)
@@ -233,6 +249,12 @@ def _draft_request(repo: Path, head: str) -> dict:
         raise PipelineStateError(str(error)) from error
     for path in sorted(paths):
         if not any(path == allowed or path.startswith(allowed + "/") for allowed in _DRAFT_PATHS):
+            if path.startswith(".project/discuss/") or path in {
+                ".project/REPOSITORY.md", ".project/MEMBERS.md", ".project/config.json", ".project/LESSONS.md"
+            }:
+                raise PipelineStateError(
+                    f"unexpected path in planning draft: {path}. Use isolation.py checkpoint "
+                    "for project bookkeeping before retrying the correction")
             raise PipelineStateError(f"unexpected path in planning draft: {path}")
         if not (repo / path).is_file():
             raise PipelineStateError(f"planning draft cannot remove a tracked file: {path}")
@@ -254,7 +276,7 @@ def checkpoint_draft(repo: Path, head: str) -> str:
 def _approval_journal(repo: Path, journal: Mapping[str, object]) -> dict[str, object]:
     if journal.get("kind") == "plan-draft":
         if journal != _draft_request(repo, str(journal.get("expected_head"))):
-            raise PipelineStateError("planning draft or checkpoint journal drifted")
+            raise PipelineStateError("planning draft or checkpoint journal drifted" + _RESUME_HINT)
         return dict(journal)
     expected_keys = {
         "schema",
@@ -395,7 +417,7 @@ def _converge_checkpoint_file(path: Path, before: str, after: str, label: str) -
     _remove_checkpoint_temporary(path)
     current = pipeline_state._read_real_file(path, label)
     if current not in {before, after}:
-        raise PipelineStateError(f"{label} drifted during checkpoint recovery")
+        raise PipelineStateError(f"{label} drifted during checkpoint recovery" + _RESUME_HINT)
     if current != after:
         pipeline_state._atomic_write(path, after)
 
@@ -413,16 +435,23 @@ def _resume_checkpoint_locked(
 ) -> dict[str, object]:
     transaction = _approval_journal(repo, journal)
     if transaction["kind"] == "plan-draft":
+        # The checkpoint stages from the worktree. Save the user's staged
+        # versions separately so a rejected hook can leave its edits intact.
+        index_tree = pipeline_state._run_git(repo, "write-tree").stdout.strip()
         try:
             committed = isolation_checkpoint(
                 repo, str(transaction["expected_head"]), "build: checkpoint planning draft",
                 "Why: preserve the unapproved plan before intent correction", _DRAFT_PATHS)
         except IsolationError as error:
-            raise PipelineStateError(f"draft checkpoint failed: {error}") from error
+            if pipeline_state._run_git(repo, "rev-parse", "HEAD").stdout.strip() == transaction["expected_head"]:
+                pipeline_state._run_git(repo, "read-tree", index_tree)
+                _unlink_checkpoint_journal(journal_path)
+                raise PipelineStateError(f"draft checkpoint failed: {error}. Fix the draft and retry the transition") from error
+            raise PipelineStateError(f"draft checkpoint failed: {error}" + _RESUME_HINT) from error
         if (pipeline_state._worktree_changes(repo)
                 or committed["commit"] != pipeline_state._run_git(repo, "rev-parse", "HEAD").stdout.strip()
                 or _checkpoint_artifact_digest(project, set()) != transaction["artifact_digest"]):
-            raise PipelineStateError("planning draft changed during checkpoint")
+            raise PipelineStateError("planning draft changed during checkpoint" + _RESUME_HINT)
         _unlink_checkpoint_journal(journal_path)
         return {"schema": CHECKPOINT_SCHEMA, "status": "checkpointed", "kind": "plan-draft",
                 "commit": committed["commit"], "paths": committed["paths"]}
@@ -433,7 +462,7 @@ def _resume_checkpoint_locked(
         mutable.add(baseline.name)
         if baseline.exists() or baseline.is_symlink():
             if pipeline_state._read_real_file(baseline, "re-slice baseline") != transaction["baseline_before"]:
-                raise PipelineStateError("re-slice baseline drifted during checkpoint recovery")
+                raise PipelineStateError("re-slice baseline drifted during checkpoint recovery" + _RESUME_HINT)
     roadmap_path: Optional[Path] = None
     if transaction["roadmap_path"] is not None:
         roadmap_path = _checkpoint_file(
@@ -446,7 +475,7 @@ def _resume_checkpoint_locked(
     if roadmap_path is not None:
         _remove_checkpoint_temporary(roadmap_path)
     if _checkpoint_artifact_digest(project, mutable) != transaction["artifact_digest"]:
-        raise PipelineStateError("approval artifacts drifted after checkpoint preparation")
+        raise PipelineStateError("approval artifacts drifted after checkpoint preparation" + _RESUME_HINT)
     outside = [path for path in pipeline_state._worktree_changes(repo) if not path.startswith(".project/")]
     if outside:
         raise PipelineStateError(

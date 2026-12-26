@@ -1860,6 +1860,11 @@ def transition_state(
         )
     with _state_lock(project):
         state, text, path = load_state(resolved, project_dir)
+        if project_dir == ".project" and state.phase == "plan":
+            pending = _git_path(resolved, CHECKPOINT_JOURNAL_NAME)
+            if pending.exists() and _read_json(pending).get("kind") == "plan-draft":
+                raise PipelineStateError(
+                    "finish the draft with pipeline_state.py resume-checkpoint --repo <root> before changing STATE")
         before, after, rendered = _render_transition(
             state,
             text,
@@ -2551,7 +2556,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     renewal = subparsers.add_parser("renew-repair", help="record the owner's ruling for one more plan repair")
     renewal.add_argument("--repo", required=True, type=Path)
     renewal.add_argument("--expected-head", required=True, help="full blocked commit shown to the owner")
-    renewal.add_argument("--ruling", required=True, help="owner's exact reply authorizing this repair")
+    words = renewal.add_mutually_exclusive_group(required=True)
+    words.add_argument("--ruling", help="owner's exact reply authorizing this repair")
+    words.add_argument("--ruling-file", type=Path, help="UTF-8 file containing the owner's exact reply")
     transition.add_argument("--repo", required=True, type=Path)
     transition.add_argument("--project-dir", default=".project")
     transition.add_argument("--event", required=True)
@@ -2653,10 +2660,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             result = _build_recovery().prepare(args.repo)
         elif args.command == "renew-repair":
             current, _, _ = load_state(args.repo)
+            ruling = args.ruling
+            if args.ruling_file is not None:
+                try:
+                    ruling = args.ruling_file.read_text(encoding="utf-8-sig").removesuffix("\n")
+                except (OSError, UnicodeError) as error:
+                    raise PipelineStateError(f"cannot read --ruling-file: {error}") from error
             result = transition_state(
                 args.repo, {"phase": "build", "status": "blocked", "branch": current.branch, "archive": None},
                 {"phase": "plan", "status": "active"}, _build_recovery().EVENTS["plan"],
-                renewal=(args.expected_head, args.ruling))
+                renewal=(args.expected_head, ruling))
         elif args.command == "transition":
             result = transition_state(
                 args.repo,
