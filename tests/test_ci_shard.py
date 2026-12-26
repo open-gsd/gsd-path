@@ -33,6 +33,9 @@ class CiShardTests(unittest.TestCase):
         shards = [ci_shard.units(index, 7, node=True) for index in range(7)]
         self.assertEqual(sorted(name for shard in shards for name in shard), sorted([ci_shard.NODE, *files]))
         self.assertEqual(sorted(ci_shard.units()), files)
+        # Balanced: without its last unit, no shard is slower than the fastest one.
+        loads = [[ci_shard.SECONDS.get(name, ci_shard.DEFAULT) for name in shard] for shard in shards]
+        self.assertLessEqual(max(sum(load[:-1]) for load in loads), min(map(sum, loads)) + 0.001)
         for index, total in ((7, 7), (-1, 7)):
             with self.assertRaises(SystemExit):
                 ci_shard.units(index, total)
