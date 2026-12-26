@@ -14,7 +14,7 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -47,7 +47,7 @@ jobs:
     # Balanced with tests/windows_ci_seconds.json; see TEST_ENVIRONMENT.md.
     name: windows (${{ matrix.python-version }}, shard ${{ matrix.shard }})
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -68,33 +68,13 @@ jobs:
           git config --global core.autocrlf false
           git config --global core.longpaths true
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 2 # the merge commit and its base, for the next step
-      - name: Look for a change of only text that no test reads
-        # Linux still runs every test for such a change. Anything unclear, and
-        # every push to main, runs the Windows tests.
-        id: scope
-        run: |
-          text='^(CLAUDE|CONTEXT|CONTRIBUTING|SECURITY|TEST_ENVIRONMENT)\.md$|^docs/(adr|agents|design|research|review)/[^/]*\.md$'
-          [ "$GITHUB_EVENT_NAME" = pull_request ] || exit 0
-          files=$(git diff --name-only --no-renames HEAD^1 HEAD)
-          [ -n "$files" ] || exit 0
-          code=0
-          grep -vE "$text" <<< "$files" || code=$?
-          if [ "$code" = 1 ]; then
-            echo "::notice::Only text that no test reads changed; the Windows tests did not run."
-            echo "text_only=true" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/setup-node@v4
-        if: steps.scope.outputs.text_only != 'true'
         with:
           node-version: "20"
       - uses: actions/setup-python@v5
-        if: steps.scope.outputs.text_only != 'true'
         with:
           python-version: ${{ matrix.python-version }}
       - name: Provide python3 for test project Verify commands
-        if: steps.scope.outputs.text_only != 'true'
         # Fixture projects verify with `python3`, as POSIX projects do; the
         # product itself probes python3, python, and py -3. Some setup-python
         # versions already ship python3.exe.
@@ -108,22 +88,18 @@ jobs:
           echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
           echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Install dependencies
-        if: steps.scope.outputs.text_only != 'true'
         run: npm ci
       - name: Check prerequisites
-        if: steps.scope.outputs.text_only != 'true'
         run: npm run check:prereqs
       - name: Save bytecode for the helpers
-        if: steps.scope.outputs.text_only != 'true'
         run: node scripts/dev/py.mjs -m compileall -q --invalidation-mode checked-hash scripts skills
       # The same suites as `npm run verify`, split so each reports even when
       # another fails. No PYTHONUTF8: encoding defaults must not decide results.
       # One shard also runs the Node tests; shard 0 runs the fast sync check.
       - name: Node and Python tests
-        if: steps.scope.outputs.text_only != 'true'
         run: node scripts/dev/py.mjs -m tests.ci_shard ${{ matrix.shard }} 7 --node
       - name: Skill resource sync
-        if: ${{ !cancelled() && matrix.shard == 0 && steps.scope.outputs.text_only != 'true' }}
+        if: ${{ !cancelled() && matrix.shard == 0 }}
         run: npm run test:sync
 
   daemon:

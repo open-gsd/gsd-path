@@ -19,17 +19,21 @@ CI runs the suites of `npm run verify` with several test processes at a time:
 `node scripts/dev/py.mjs -m tests.ci_shard INDEX TOTAL [--node]` runs one shard
 (`0 1` is the whole suite) and prints each test module's time. The tests spend
 their time in git and helper processes, so one test at a time leaves most of a
-machine idle. A module slower than `PART_SECONDS` in `tests/ci_shard.py` is
-dealt out, test by test, over several processes.
+machine idle. A module slower than `SPLIT_SECONDS` in `tests/ci_shard.py` runs
+one process per test class. A class is never divided, so the slowest class sets
+the shortest possible run: to make CI faster, make that class smaller.
+
+`unittest discover -s tests` decides which tests exist. A shard fails when its
+plan or a process does not hold exactly those tests, or when a process did not
+finish each of its tests, whatever its exit code. Test files in nested
+packages, `load_tests`, and own `TestSuite` classes are refused with a message.
 
 The `windows` CI job runs the same gate natively on `windows-latest` with
 Python 3.9 and 3.12, and blocks like the POSIX jobs. Each Python version runs
 as seven shards, balanced with the measured Windows timings in
 `tests/windows_ci_seconds.json` from
 [CI run 51811316185](https://github.com/open-gsd/gsd-path/actions/runs/51811316185).
-Refresh those timings when the workload changes. A pull request that changes
-only text that no test reads (the list is in `ci.yml`) skips the Windows tests;
-Linux still runs them all.
+Refresh those timings when the workload changes.
 
 On Windows, fixture projects' Verify commands call `python3`, as POSIX projects
 do, so the test run needs a real `python3` on PATH. CI copies `python.exe` to
