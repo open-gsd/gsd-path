@@ -15,18 +15,16 @@ the default offline suite.
 | **git** | any recent | ubuntu-latest and windows-latest defaults | worktree/isolation tests need git 2.31+ |
 | **bash** (Windows only) | Git for Windows | windows-latest default | Verify commands run in Git for Windows' `bash.exe`, never the System32 WSL launcher (`GSD_PATH_BASH` overrides) |
 
-CI runs the suites of `npm run verify` with several test processes at a time:
+CI runs the suites of `npm run verify` with several test files at a time:
 `node scripts/dev/py.mjs -m tests.ci_shard INDEX TOTAL [--node]` runs one shard
-(`0 1` is the whole suite) and prints each test module's time. The tests spend
-their time in git and helper processes, so one test at a time leaves most of a
-machine idle. A module slower than `SPLIT_SECONDS` in `tests/ci_shard.py` runs
-one process per test class. A class is never divided, so the slowest class sets
-the shortest possible run: to make CI faster, make that class smaller.
-
-`unittest discover -s tests` decides which tests exist. A shard fails when its
-plan or a process does not hold exactly those tests, or when a process did not
-finish each of its tests, whatever its exit code. Test files in nested
-packages, `load_tests`, and own `TestSuite` classes are refused with a message.
+(`0 1` is the whole suite) and prints each file's time. The tests spend their
+time in git and helper processes, so one test at a time leaves most of a
+machine idle. Each test file runs whole, in its own process. The plan uses only
+the file names in `tests/` and the measured timings, so every machine makes the
+same plan. A file passes only when its process exits with 0 and unittest ends
+with `Ran N tests` and `OK`, with at least one test. Put each test file directly
+in `tests/`. The slowest file sets the shortest possible run: to make CI faster,
+divide that file.
 
 The `windows` CI job runs the same gate natively on `windows-latest` with
 Python 3.9 and 3.12, and blocks like the POSIX jobs. Each Python version runs
