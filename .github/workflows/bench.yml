@@ -1,0 +1,36 @@
+name: Bench
+on:
+  push:
+    branches: [jeremymcs/fast-path-bench]
+permissions:
+  contents: read
+jobs:
+  bench:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [0, 1, 2, 3]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - shell: pwsh
+        continue-on-error: true
+        run: Set-MpPreference -DisableRealtimeMonitoring $true
+      - run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: "20"}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: |
+          [ -e "$pythonLocation/python3.exe" ] || cp "$pythonLocation/python.exe" "$pythonLocation/python3.exe"
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - run: npm ci
+      - run: node scripts/dev/py.mjs -m compileall -q --invalidation-mode checked-hash scripts skills
+      - run: node scripts/dev/py.mjs bench.py ${{ matrix.copy }}
