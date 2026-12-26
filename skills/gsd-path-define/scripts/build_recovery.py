@@ -19,6 +19,7 @@ EVENTS = {
 }
 PLAN_INTENT_EVENT = "plan intent corrections requested"
 MARKER = "build recovery: "
+RENEWAL = "owner renewed plan repair: "
 RECOVERY_KEYS = frozenset({"base", "branch", "kind", "source"})
 
 
@@ -214,22 +215,23 @@ def repair_stop(repo: Path, current, text: str) -> str | None:
     tried = [_tried(repo, records[i], ends[i]) for i in attempts[-2:]]
     return (f"{cause} persists after {len(attempts)} plan repairs and build retries. "
             f"Changes since the last two blocked bases: {', '.join(tried)}. "
-            "Will the owner authorize one more repair? Only the owner may run "
-            "pipeline_state.py renew-repair --repo <root> in a terminal.")
+            "Will you authorize one more repair? Stop until the owner replies in this conversation. "
+            "Only on approval, use renew-repair with the reviewed HEAD and their exact words.")
 
 
-def _renew(repo: Path, stop: str, base: str, branch: str) -> None:
+def _renew(repo: Path, base: str, branch: str, expected_head: str, ruling: str) -> None:
     state = runtime()
-    if not sys.stdin.isatty() or not sys.stderr.isatty():
-        raise state.PipelineStateError("renew-repair requires an interactive owner terminal")
-    phrase = f"approve repair {base[:12]}"
-    print(f"{stop}\nType '{phrase}' to authorize this one repair:", file=sys.stderr, flush=True)
-    if sys.stdin.readline().rstrip("\r\n") != phrase:
-        raise state.PipelineStateError("owner did not renew repair approval")
-    if (state._current_branch(repo) != branch
+    word = ruling.strip().strip("`'\"[]().!?-_ ").casefold()
+    if (word in {"", "none", "n/a", "na", "null", "tbd", "todo", "placeholder", "reason",
+                 "ruling", "owner ruling", "owner ruling verbatim"}
+            or not any(char.isalnum() for char in ruling)
+            or re.search(r"<[A-Za-z][^<>]*>", ruling)
+            or ruling.splitlines() != [ruling]):
+        raise state.PipelineStateError("--ruling requires the owner's words on one line, without placeholders")
+    if (expected_head != base or state._current_branch(repo) != branch
             or state._run_git(repo, "rev-parse", "HEAD").stdout.strip() != base
             or state._worktree_changes(repo)):
-        raise state.PipelineStateError("blocked build changed during approval")
+        raise state.PipelineStateError("blocked commit changed, show the new evidence and ask the owner again")
 
 
 def context(repo: Path, text: str | None = None, *, next_branch: str | None = None) -> dict | None:
@@ -248,16 +250,21 @@ def context(repo: Path, text: str | None = None, *, next_branch: str | None = No
         ]:
             raise state.PipelineStateError("build recovery records differ from the committed handoff")
     recovery = None
+    previous = ""
     for _, event in _events(text):
         if event.startswith(MARKER):
             value = _record(event)
             recovery = {**value, "active": True} if value["branch"] == current.branch else None
+            prefix = f"{RENEWAL}{value['base']}: "
+            if recovery and value["kind"] == "plan" and previous.startswith(prefix):
+                recovery["ruling"] = previous[len(prefix):]
         elif recovery and recovery.get("active"):
             source = recovery.get("source", "build")
             if source == "build" and event == "build started":
                 recovery["active"] = False
             elif source == "plan" and event == "plan approved":
                 recovery["active"] = False
+        previous = event
     if recovery:
         if not state._is_ancestor(repo, recovery["base"], "HEAD") and (
             recovery["active"] or not next_branch
@@ -360,7 +367,7 @@ def _verify_done_tasks(repo: Path, tasks: dict[str, tuple[str, dict]], base: str
     verify_landed_task_files(repo, done, ".project/tasks", base)
 
 
-def begin(repo: Path, before, after, event: str, *, renew: bool = False) -> dict:
+def begin(repo: Path, before, after, event: str, *, renewal: tuple[str, str] | None = None) -> dict:
     state = runtime()
     if (before.phase, before.status) == ("build", "blocked") and after.phase in EVENTS:
         if event != EVENTS[after.phase]:
@@ -372,12 +379,12 @@ def begin(repo: Path, before, after, event: str, *, renew: bool = False) -> dict
         _verify_done_tasks(repo, tasks, base)
         if after.phase == "plan":
             stop = repair_stop(repo, before, state.load_state(repo)[1])
-            if stop and not renew:
+            if stop and renewal is None:
                 raise state.PipelineStateError(stop)
-            if renew:
+            if renewal is not None:
                 if not stop:
                     raise state.PipelineStateError("no repair requires renewed approval")
-                _renew(repo, stop, base, before.branch)
+                _renew(repo, base, before.branch, *renewal)
         return {"kind": after.phase, "base": base, "branch": before.branch, "source": "build"}
     if (
         before.phase == "plan"

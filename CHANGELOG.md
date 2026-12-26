@@ -25,7 +25,7 @@ test-only changes are not listed; the Git history has them.
 - Tell the planner, before it names `files`, to search for the kinds of files that pin or consume a changed behaviour: tests of the old value, mocks and factories, non-code readers, closed vocabularies and build manifests, and shared test seeding helpers.
 
 ### Fixed
-- Stop repeated build repairs before a third attempt for the same wave and cause. Show prior changes and let the owner authorize one further repair.
+- Stop before a third plan repair for the same wave and cause. Show what was tried and record the owner's reply from chat for one more repair of the reviewed commit.
 - Accept a closed recovery during a verified next-milestone handoff after a pull request rebase merge.
 - Preserve an unapproved planning draft in a resumable checkpoint when returning to Define for an intent correction.
 - On a closed milestone, allow read-only commands the guard was treating as new work: a quoted `|` in a plain read command or `git log`, `date` with at most one `+FORMAT`, `ps`, `2>&1` after these commands, `git fetch --quiet`, a status helper whose output goes outside the repository, and a read-only `$(...)` in exactly `cd DIR && NAME="$(READ)"`, optionally followed by `env`, where DIR is an absolute path outside the repository. Other forms keep their earlier decision.

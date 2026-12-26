@@ -492,7 +492,10 @@ plan approval checkpoint. Ship and archived milestones cannot use this path.
 Plan can also return a draft to Define for an explicit intent correction.
 The helper journals a planning-only checkpoint before that transition.
 Two repairs for the same wave and cause in one milestone trigger an owner
-decision before another repair. Only the owner may run `renew-repair`.
+decision before another repair. Show the cause and prior changes, then ask
+the owner in this conversation. Only after a clear yes, run `renew-repair`
+with the reviewed commit and the owner's exact words. This records one
+additional repair in the log and handoff. Unattended runs stop at the question.
 
 After a PR rebase merge, the next milestone transition can prove a closed
 recovery against the original ship commit only at the journaled target base.

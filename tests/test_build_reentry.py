@@ -527,7 +527,8 @@ class BuildReentryTests(unittest.TestCase):
             self.move("build", "blocked", event)
             self.base = self.commit()
         self.assertEqual(self.cli("route")["route"]["action"], "block")
-        handoff = self.cli("status")["handoff"]["router_next"]
+        status = self.cli("status")
+        handoff = status["handoff"]["router_next"]
         for detail in ("wave 1", "dependency deadlock", "plan and tasks unchanged",
                        *(base[:12] for base in bases)):
             self.assertIn(detail, handoff)
@@ -535,28 +536,38 @@ class BuildReentryTests(unittest.TestCase):
             "plan", "active", "build plan repair requested", success=False))
         self.assertIn("renew-repair", self.move("build", "active", "build started", success=False))
         self.assertIn("only by the recovery helper", self.move(
-            "build", "blocked", "owner renewed plan repair: approve repair fake", success=False))
-        piped = subprocess.run(
-            [sys.executable, "-B", str(SCRIPT), "renew-repair", "--repo", str(self.repo)],
-            input=f"approve repair {self.base[:12]}\n", capture_output=True, encoding="utf-8")
-        self.assertNotEqual(piped.returncode, 0)
-        self.assertIn("interactive owner", piped.stderr)
-        from scripts import pipeline_state
-        args = ["renew-repair", "--repo", str(self.repo)]
-        with mock.patch.object(sys, "stdin") as terminal, mock.patch.object(sys, "stderr") as errors, \
-                mock.patch.object(sys, "stdout"):
-            terminal.isatty.return_value = errors.isatty.return_value = True
-            terminal.readline.return_value = "yes\n"
-            self.assertEqual(pipeline_state.main(args), 1)
-            terminal.readline.return_value = f"approve repair {self.base[:12]}\n"
-            self.assertEqual(pipeline_state.main(args), 0)
-        self.assertIn(f"owner renewed plan repair: approve repair {self.base[:12]}",
-                      (self.project / "STATE.md").read_text(encoding="utf-8"))
+            "build", "blocked", "owner renewed plan repair: fake", success=False))
+        blocked = status["git"]["head"]
+        ruling = "Yes, try once more.  Keep T001's interface."
+        args = ["renew-repair", "--expected-head", blocked]
+        log = self.project / "STATE.md"
+        original = log.read_bytes()
+        self.assertIn("--ruling", self.cli(*args, success=False))
+        self.assertIn("--expected-head", self.cli("renew-repair", "--ruling", ruling, success=False))
+        for invalid in ("", "  ", "TBD", "<owner ruling>", "[placeholder]", "...", "yes\nbuild started"):
+            with self.subTest(invalid=invalid):
+                self.assertIn("ruling", self.cli(*args, "--ruling", invalid, success=False))
+        self.assertEqual(log.read_bytes(), original)
+        git(self.repo, "commit", "--allow-empty", "-qm", "HEAD changed while asking")
+        self.assertIn("blocked commit", self.cli(*args, "--ruling", ruling, success=False))
+        self.assertEqual(log.read_bytes(), original)
+        self.assertEqual(self.cli("route")["route"]["action"], "block")
+        self.base = self.cli("status")["git"]["head"]
+        args = ["renew-repair", "--expected-head", self.base, "--ruling", ruling]
+        self.assertEqual(self.cli(*args)["status"], "transitioned")
+        self.cli(*args, success=False)
+        recorded = log.read_text(encoding="utf-8")
+        self.assertEqual(recorded.count(ruling), 1)
+        self.assertIn(f"owner renewed plan repair: {self.base}: {ruling}", recorded)
+        self.assertIn(ruling, self.cli("status")["handoff"]["outcome"])
         self.assertEqual(self.cli("route")["route"]["mode"], "build-repair")
         self.cli("prepare-build-recovery")
         self.cli("approve", "--kind", "plan", "--expected-head", self.base)
         self.move("build", "active", "build started")
         self.move("build", "blocked", event)
+        self.commit()
+        self.assertNotIn(ruling, self.cli("status")["handoff"]["outcome"])
+        self.assertIn("blocked commit", self.cli(*args, success=False))
         self.assertEqual(self.cli("route")["route"]["action"], "block")
         for other in ("wave 2: dependency deadlock", "wave 1: blocked recovery"):
             self.move("build", "blocked", f"build blocked: {other}")

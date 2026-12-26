@@ -88,7 +88,9 @@ rule; never invoke an explicit-only sibling skill yourself.
   `pipeline_state.py transition` helper with the loaded state's full field
   set expected. Set `phase: build` and `status: active`, and use event `build
   started`. At `build/blocked` check `route` before retrying. On a repeated
-  repair stop, follow the [owner renewal gate](references/build-recovery.md).
+  repair stop, show the cause and what was tried, then ask the person in
+  this conversation. Follow the [owner renewal gate](references/build-recovery.md)
+  only with their explicit reply. Unattended runs stop and never supply a ruling.
   Otherwise recover the same way with all old values expected.
   Checkpoint that transition with the expected initial `.project/` artifacts
   before dispatch. Never edit or append STATE.md through model-side text

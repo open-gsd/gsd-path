@@ -800,6 +800,8 @@ def phase_handoff(state: Mapping[str, object], route: Mapping[str, object], path
     else:
         next_action = router_next = f"{action}: {route['reason']}"
     outcome = f"{state['phase']}/{state['status']}"
+    if route.get("repair_ruling"):
+        outcome += f". Owner authorized one more plan repair: {route['repair_ruling']}"
     if completion["status"] == "unverified":
         outcome = f"Unverified: {outcome}"
     handoff = {
@@ -1203,6 +1205,8 @@ def route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]:
                 route["mode"] = "corrections"
             elif route.get("phase") == "plan" and recovery.get("source", "build") == "build":
                 route["mode"] = "build-repair"
+                if recovery.get("ruling"):
+                    route["repair_ruling"] = recovery["ruling"]
     if route["action"] == "run-phase" and result["state"]["archive"] is None:
         reason = _pending_discussion_block(_repo_root(repo), route.get("phase"))
         if reason:
@@ -1548,8 +1552,10 @@ def _append_event(
     phase: str,
     event: str,
     event_date: Optional[str] = None,
+    *,
+    verbatim: bool = False,
 ) -> str:
-    cleaned = " ".join(event.split())
+    cleaned = event if verbatim else " ".join(event.split())
     if not cleaned or "\n" in event or "\r" in event:
         raise PipelineStateError("state event must be one non-empty line")
     if "## Log" not in text:
@@ -1831,7 +1837,7 @@ def transition_state(
     event: str,
     project_dir: str = ".project",
     *,
-    renew: bool = False,
+    renewal: Optional[tuple[str, str]] = None,
 ) -> dict[str, object]:
     """Atomically apply a state change only when expected fields still match."""
     if " ".join(event.split()).startswith(("owner renewed plan repair:", "build recovery:")):
@@ -1905,10 +1911,11 @@ def transition_state(
             if stop:
                 raise PipelineStateError(stop)
         if state.phase == "build" and after.phase in {"define", "plan"}:
-            recovery = _build_recovery().begin(resolved, state, after, event, renew=renew)
-            if renew:
+            recovery = _build_recovery().begin(resolved, state, after, event, renewal=renewal)
+            if renewal is not None:
+                _, ruling = renewal
                 rendered = _append_event(
-                    rendered, "plan", f"owner renewed plan repair: approve repair {recovery['base'][:12]}")
+                    rendered, "plan", f"{_build_recovery().RENEWAL}{recovery['base']}: {ruling}", verbatim=True)
             rendered = _append_event(
                 rendered, after.phase,
                 _build_recovery().MARKER + json.dumps(recovery, sort_keys=True),
@@ -2541,8 +2548,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     extension = subparsers.add_parser("program-extension")
     extension.add_argument("--repo", required=True, type=Path)
     transition = subparsers.add_parser("transition")
-    renewal = subparsers.add_parser("renew-repair", help="owner-only interactive approval for one more plan repair")
+    renewal = subparsers.add_parser("renew-repair", help="record the owner's ruling for one more plan repair")
     renewal.add_argument("--repo", required=True, type=Path)
+    renewal.add_argument("--expected-head", required=True, help="full blocked commit shown to the owner")
+    renewal.add_argument("--ruling", required=True, help="owner's exact reply authorizing this repair")
     transition.add_argument("--repo", required=True, type=Path)
     transition.add_argument("--project-dir", default=".project")
     transition.add_argument("--event", required=True)
@@ -2646,7 +2655,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             current, _, _ = load_state(args.repo)
             result = transition_state(
                 args.repo, {"phase": "build", "status": "blocked", "branch": current.branch, "archive": None},
-                {"phase": "plan", "status": "active"}, _build_recovery().EVENTS["plan"], renew=True)
+                {"phase": "plan", "status": "active"}, _build_recovery().EVENTS["plan"],
+                renewal=(args.expected_head, args.ruling))
         elif args.command == "transition":
             result = transition_state(
                 args.repo,

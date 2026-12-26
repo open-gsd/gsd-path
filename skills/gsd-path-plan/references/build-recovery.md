@@ -39,19 +39,25 @@ The checkpoint leaves the plan unapproved. Follow Define preparation below.
    stopped. Checkpoint the blocked state and artifacts using the Build
    bookkeeping contract; the primary must be clean.
 2. Check `route` again. Before a third or later plan repair of the same wave
-   and cause in this milestone, stop. Show the owner the cause, blocked bases
-   and changed planning files from the handoff. Ask whether to try one more
-   repair. Only the owner can authorize it in their own terminal.
+   and cause in this milestone, stop. Read `status` and save its full
+   `git.head` before asking. Show the person the cause and what was tried,
+   including the blocked bases and changed files in the handoff. Ask whether
+   to try one more repair. An unattended run stops here. Never write the
+   answer yourself, infer it from a prior approval or change the cause to
+   restart the count. Factory mode cannot supply a ruling.
+
+   Only after the person explicitly approves in this conversation, pass
+   their exact words as one argument with the commit they reviewed.
 
    ```sh
-   python3 <absolute-path-to-pipeline_state.py> renew-repair --repo <absolute-root>
+   python3 <absolute-path-to-pipeline_state.py> renew-repair --repo <absolute-root> \
+     --expected-head <reviewed-commit> --ruling '<owner ruling verbatim>'
    ```
 
-   The owner types the exact confirmation shown for the blocked commit.
-   The command records that approval and enters Plan once. Agents must never
-   run it, send input to it or change the cause to restart the count.
-   Pre-approval and factory mode cannot authorize this step. After renewal
-   resume at step 3. Normal plan approval is still required.
+   If HEAD changed, show the new evidence and ask again. Never reuse an
+   earlier answer. The command records the ruling in the STATE log and
+   handoff and enters Plan for one repair. Resume at step 3. Normal plan
+   approval is still required.
 
    Otherwise run `pipeline_state.py transition` with the complete current state expected,
    `--set-status active`, and the matching target and event:

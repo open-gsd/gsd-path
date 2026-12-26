@@ -379,7 +379,11 @@ promotion, `resume-next-handoff` resumes the verified `bind-next` transaction,
 `resume-shipment` runs the shipment recovery command above,
 `resume-promotion` reruns the returned `promote-next` transaction, and
 `resume-undo` invokes `$gsd-path-undo` with the returned kind and expected HEAD,
-`block` stops with the returned reason. `bind-initial`
+`block` stops with the returned reason. For a repeated plan repair, show
+the cause and what was tried. Ask the person in this conversation whether
+to try once more. Follow the [renewal procedure](references/build-recovery.md)
+only with their explicit reply. An unattended run stops and never supplies
+the owner's words. `bind-initial`
 means initialization is complete and phase work must wait for the initial
 router binding: resolve the exact fetched `origin/<default_branch>` SHA, call `bind-initial` as
 above with `route.branch`, then persist its returned branch with

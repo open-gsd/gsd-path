@@ -5152,16 +5152,11 @@ class RuntimeHotfixRefGuardTests(unittest.TestCase):
         self.assertEqual(status, 2, error)
         self.assertIn("refs/gsd-path/", output)
 
-    def test_agent_cannot_renew_plan_repair(self) -> None:
-        for command in (
-            "python3 -B scripts/pipeline_state.py renew-repair --repo .",
-            "py -3 -m scripts.pipeline_state renew-repair --repo .",
-            "sh -c 'python3 pipeline_state.py renew-repair --repo .'",
-        ):
-            with self.subTest(command=command):
-                status, output, error = run_guard(self.event(command))
-                self.assertEqual(status, 2, error + output)
-                self.assertIn("operator-only", output)
+    def test_agent_can_record_owner_repair_ruling(self) -> None:
+        status, output, error = run_guard(self.event(
+            "python3 -B scripts/pipeline_state.py renew-repair --repo . "
+            f"--expected-head {'a' * 40} --ruling 'Try one more repair of wave one.'"))
+        self.assertEqual(status, 0, error + output)
 
     def test_agent_cannot_run_runtime_hotfix_in_any_command_shape(self) -> None:
         tail = f"runtime-hotfix --repo . --task-id T001 --runtime {'1' * 64} --authorized-by x"
