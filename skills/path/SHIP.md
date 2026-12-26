@@ -429,6 +429,18 @@ The persisted `STATE.archive` field is the transaction identity.
      SHA and landing SHA. A squash, rebase, fast-forward, or different merge
      message blocks.
 
+   A `pull-request` milestone whose work reached `main` outside Path (for
+   example as squash merges, with the milestone PR closed unmerged) cannot be
+   proven by ancestry. Only on the user's explicit ruling, after showing them
+   `git diff --stat <ship commit> <origin/main tip>`, run
+   `python3 <absolute archive_milestone.py> integrate --repo <root> --slug <STATE.milestone> --adopt-landed <live origin/main SHA>`.
+   It requires the SHA to be the live default-branch tip, `.project` there to
+   equal the shipped one, and no open or merged milestone PR. A rerun resumes the
+   recorded landing. It publishes only
+   an `adopted-landing` milestone tag: no merge, no history rewrite. The router's
+   `bind-next` accepts that tag and keeps the previous bound branch, because it
+   is the only ref that still reaches the ship commit.
+
    A passing run returns the same proof exposed by `validate-integrated`.
    A non-zero result blocks; rerun the exact `integrate` command to resume a
    safe partial transaction instead of repairing refs or Git state manually.

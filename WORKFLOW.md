@@ -716,6 +716,16 @@ and requires the remote default to be the recorded
   the next ship invocation, Path validates the two-parent merge on `main` and
   creates the annotated milestone tag.
 
+A `pull-request` milestone whose work reached `main` outside Path, such as
+squash merges with the milestone PR closed, cannot be proven by ancestry. On
+the user's explicit ruling, `integrate --adopt-landed <SHA>` records the live
+`main` tip in an annotated `adopted-landing` tag, after checking that its
+`.project/` tree equals the shipped one and that no milestone PR is open or
+merged. It makes no merge, and it keeps the previous bound branch, the only ref
+that still reaches the ship commit. The
+[ship contract](https://github.com/open-gsd/gsd-path/blob/main/skills/gsd-path-ship/SKILL.md)
+owns the rules.
+
 Ship leaves the primary worktree and `STATE.branch` on the shipped local
 `gsd-path/M00N`; the router owns the later branch handoff. NNN always comes
 from the persisted `STATE.archive` sequence. Integration is pending from the

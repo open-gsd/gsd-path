@@ -1063,9 +1063,16 @@ def _bind_next_journal_recovery(
     )
     if resolved_landing.returncode != 0 or resolved_landing.stdout.strip() != landing:
         raise PipelineStateError("bind-next journal landing is not an existing full SHA")
-    if not _is_ancestor(repo, ship, landing) and _common.rebase_landing_problem(
-        repo, ship, landing
-    ) is not None:
+    if (
+        not _is_ancestor(repo, ship, landing)
+        and _common.rebase_landing_problem(repo, ship, landing) is not None
+        and not (
+            state.integration == "pull-request"
+            and _common.adopted_landing_problem(repo, ship, landing) is None
+            # the adopted tag must also be the published one
+            and _legacy_bind_next_landing(repo, state) == landing
+        )
+    ):
         raise PipelineStateError("bind-next journal landing does not contain ship")
     if not _is_ancestor(repo, landing, base):
         raise PipelineStateError("bind-next journal landing is not an ancestor of base")

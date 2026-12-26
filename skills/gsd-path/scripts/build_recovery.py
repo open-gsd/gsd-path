@@ -128,7 +128,12 @@ def context(repo: Path, text: str | None = None) -> dict | None:
             elif source == "plan" and event == "plan approved":
                 recovery["active"] = False
     if recovery:
-        if not state._is_ancestor(repo, recovery["base"], "HEAD"):
+        # An adopted landing never puts the bound branch's commits on HEAD, so
+        # during the next-milestone handoff a finished record is proven there.
+        if not state._is_ancestor(repo, recovery["base"], "HEAD") and (
+            recovery["active"]
+            or not state._is_ancestor(repo, recovery["base"], f"refs/heads/{current.branch}")
+        ):
             raise state.PipelineStateError("build recovery base is not an ancestor of HEAD")
         base_text = checkpoint_runtime()._git_text_at(repo, recovery["base"], ".project/STATE.md")
         if base_text is None:

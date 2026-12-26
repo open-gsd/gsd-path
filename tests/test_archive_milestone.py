@@ -5777,6 +5777,220 @@ Waves checked: 1
 
             self.assertFalse(any("PATCH" in arguments for arguments in requests))
 
+    def make_squash_landed_shipment(
+        self, root: Path, closed_recovery: bool = False
+    ) -> tuple[Path, Path, str, str]:
+        """A shipped pull-request milestone whose tree reached main as one squash commit."""
+        repo = root / "primary"
+        repo.mkdir()
+        remote = root / "origin.git"
+        self.make_publishable_bound_repo(repo, remote)
+        self.enable_pull_request_integration(repo)
+        if closed_recovery:
+            self.record_closed_build_recovery(repo)
+        _archive_name, ship_sha = self.ship_canonical_bound(repo)
+        self.git(repo, "push", "-q", "origin", "gsd-path/M001")
+        other = root / "other"
+        self.git(root, "clone", "-q", str(remote), str(other))
+        self.git(other, "config", "user.email", "t@example.com")
+        self.git(other, "config", "user.name", "t")
+        self.git(other, "merge", "-q", "--squash", "origin/gsd-path/M001")
+        # main carries work of its own, so this is not a rebase merge of the ship commits.
+        (other / "later.txt").write_text("later work\n", encoding="utf-8")
+        self.git(other, "add", "later.txt")
+        self.git(other, "commit", "-q", "-m", "squash landing (#1)")
+        self.git(other, "push", "-q", "origin", "HEAD:main")
+        landing = self.git(remote, "rev-parse", "main").stdout.strip()
+        return repo, remote, ship_sha, landing
+
+    def record_closed_build_recovery(self, repo: Path) -> None:
+        """A finished build recovery whose base commit lives only on the bound branch."""
+        state = repo / ".project" / "STATE.md"
+        shipping = state.read_text(encoding="utf-8")
+        blocked = shipping.replace("phase: ship\n", "phase: build\n").replace("status: active\n", "status: blocked\n")
+        state.write_text(blocked, encoding="utf-8")
+        self.git(repo, "add", ".project/STATE.md")
+        self.git(repo, "commit", "-q", "-m", "recovery base")
+        base = self.git(repo, "rev-parse", "HEAD").stdout.strip()
+        record = json.dumps({"base": base, "branch": "gsd-path/M001", "kind": "plan", "source": "build"})
+        state.write_text(
+            shipping.rstrip("\n")
+            + f"\n- 2026-01-01 — plan — build recovery: {record}"
+            + "\n- 2026-01-02 — build — build started\n",
+            encoding="utf-8",
+        )
+        self.restamp_final_review(repo)
+
+    def closed_pull_api(self, ship_sha: str):
+        closed_pull = {**self.merged_pull_request(ship_sha, ""), "merged_at": None, "merge_commit_sha": None}
+
+        def github_api(*arguments: str) -> subprocess.CompletedProcess[str]:
+            if self.is_github_authentication(arguments):
+                return subprocess.CompletedProcess(arguments, 0, "", "")
+            if self.is_canonical_pull_request_query(arguments):
+                return subprocess.CompletedProcess(arguments, 0, json.dumps([[closed_pull]]), "")
+            if self.is_associated_pull_request_query(arguments):
+                return subprocess.CompletedProcess(arguments, 0, "[[]]", "")
+            return subprocess.CompletedProcess(arguments, 1, "", "unexpected command")
+
+        return github_api
+
+    def test_adopt_landed_records_a_squash_landing_and_allows_the_next_milestone(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            repo, remote, ship_sha, landing = self.make_squash_landed_shipment(Path(temporary_directory))
+            with (
+                mock.patch.object(integration, "github_repository", return_value="open-gsd/demo"),
+                mock.patch.object(integration, "run_command", side_effect=self.closed_pull_api(ship_sha)),
+            ):
+                with self.assertRaisesRegex(archive_milestone.ArchiveError, "closed without merging"):
+                    integration.integrate(repo, "demo")
+                with self.assertRaisesRegex(archive_milestone.ArchiveError, "--adopt-landed names"):
+                    integration.integrate(repo, "demo", adopt_landed=ship_sha)
+                adopted = integration.integrate(repo, "demo", adopt_landed=landing)
+                resumed = integration.integrate(repo, "demo")
+                proven = integration.validate_integrated(repo, "demo")
+
+            self.assertEqual(adopted["landing"], landing)
+            self.assertEqual(resumed["landing"], landing)
+            self.assertEqual(proven["landing"], landing)
+            self.assertEqual(self.git(remote, "rev-parse", "main").stdout.strip(), landing)
+
+            bound = pipeline_git.bind_next_milestone_branch(
+                repo, "gsd-path/M002", "gsd-path/M001", ship_sha, "origin/main", landing, landing,
+            )
+
+            self.assertEqual(bound["status"], "bound")
+            for location in (repo, remote):
+                self.assertEqual(
+                    self.git(location, "rev-parse", "refs/heads/gsd-path/M001").stdout.strip(),
+                    ship_sha,
+                )
+
+            # Later validation on the next branch and on main still proves M001.
+            with (
+                mock.patch.object(integration, "github_repository", return_value="open-gsd/demo"),
+                mock.patch.object(integration, "run_command", side_effect=self.closed_pull_api(ship_sha)),
+            ):
+                on_next = integration.validate_integrated(repo, "demo", historical=True)
+                self.git(repo, "switch", "-q", "-C", "main", "origin/main")
+                on_main = integration.validate_integrated(repo, "demo", historical=True)
+                self.git(remote, "update-ref", "-d", "refs/heads/gsd-path/M001")
+                with self.assertRaisesRegex(archive_milestone.ArchiveError, "must stay at ship commit"):
+                    integration.validate_integrated(repo, "demo", historical=True)
+            self.assertEqual(on_next["landing"], landing)
+            self.assertEqual(on_main["landing"], landing)
+
+    def test_adopt_landed_next_milestone_transition_accepts_a_closed_build_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            repo, _remote, ship_sha, landing = self.make_squash_landed_shipment(
+                Path(temporary_directory), closed_recovery=True
+            )
+            with (
+                mock.patch.object(integration, "github_repository", return_value="open-gsd/demo"),
+                mock.patch.object(integration, "run_command", side_effect=self.closed_pull_api(ship_sha)),
+            ):
+                adopted = integration.integrate(repo, "demo", adopt_landed=landing)
+            pipeline_git.bind_next_milestone_branch(
+                repo, "gsd-path/M002", "gsd-path/M001", ship_sha, "origin/main", landing, landing,
+            )
+
+            moved = self.run_command(
+                sys.executable, str(PROJECT_ROOT / "scripts" / "pipeline_state.py"), "transition",
+                "--repo", str(repo),
+                "--expect-phase", "shipped", "--expect-status", "done",
+                "--expect-branch", "gsd-path/M001", "--expect-archive", adopted["archive"],
+                "--expect-milestone", "demo",
+                "--set-phase", "inspect", "--set-status", "active",
+                "--set-branch", "gsd-path/M002", "--set-archive", "null", "--set-milestone", "null",
+                "--event", "bound M002", cwd=PROJECT_ROOT,
+            )
+
+            self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+
+    def test_adopt_landed_resumes_after_a_failed_tag_push(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            repo, remote, ship_sha, landing = self.make_squash_landed_shipment(root)
+            hook = remote / "hooks" / "pre-receive"
+            hook.write_text("#!/bin/sh\nwhile read a b ref; do case $ref in refs/tags/*) exit 1;; esac; done\n",
+                            encoding="utf-8")
+            hook.chmod(0o755)
+            with (
+                mock.patch.object(integration, "github_repository", return_value="open-gsd/demo"),
+                mock.patch.object(integration, "run_command", side_effect=self.closed_pull_api(ship_sha)),
+            ):
+                with self.assertRaisesRegex(archive_milestone.ArchiveError, "push milestone tag"):
+                    integration.integrate(repo, "demo", adopt_landed=landing)
+                hook.unlink()
+                other = root / "other"
+                (other / "after.txt").write_text("more\n", encoding="utf-8")
+                self.git(other, "add", "after.txt")
+                self.git(other, "commit", "-q", "-m", "after the landing")
+                self.git(other, "push", "-q", "origin", "HEAD:main")
+                with self.assertRaisesRegex(archive_milestone.ArchiveError, "already records landing"):
+                    integration.integrate(repo, "demo", adopt_landed=ship_sha)
+                resumed = integration.integrate(repo, "demo")
+            self.assertEqual(resumed["landing"], landing)
+            self.assertIn("milestone/", self.git(remote, "tag", "--list").stdout)
+
+    def test_adopt_landed_resume_publishes_no_tag_for_a_landing_off_first_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            repo, remote, ship_sha, landing = self.make_squash_landed_shipment(root)
+            hook = remote / "hooks" / "pre-receive"
+            hook.write_text("#!/bin/sh\nwhile read a b ref; do case $ref in refs/tags/*) exit 1;; esac; done\n",
+                            encoding="utf-8")
+            hook.chmod(0o755)
+            with (
+                mock.patch.object(integration, "github_repository", return_value="open-gsd/demo"),
+                mock.patch.object(integration, "run_command", side_effect=self.closed_pull_api(ship_sha)),
+            ):
+                with self.assertRaisesRegex(archive_milestone.ArchiveError, "push milestone tag"):
+                    integration.integrate(repo, "demo", adopt_landed=landing)
+                hook.unlink()
+                # main is rewritten so the landing hangs off a second parent.
+                other = root / "other"
+                parent = self.git(other, "rev-parse", f"{landing}^").stdout.strip()
+                merge = self.git(other, "commit-tree", f"{landing}^{{tree}}", "-p", parent,
+                                 "-p", landing, "-m", "rewritten").stdout.strip()
+                self.git(other, "push", "-q", "--force", "origin", f"{merge}:main")
+                with self.assertRaisesRegex(archive_milestone.ArchiveError, "first-parent"):
+                    integration.integrate(repo, "demo")
+            self.assertEqual(self.git(remote, "tag", "--list").stdout.strip(), "")
+
+    def test_adopted_tag_cannot_prove_a_landing_that_contains_the_ship_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            repo, _remote, ship_sha, _landing = self.make_squash_landed_shipment(Path(temporary_directory))
+            name = self.git(repo, "show", "-s", "--format=%B", ship_sha).stdout.split("Archive: ")[1].split()[0]
+            name = name.rsplit("/", 1)[1]
+            self.git(repo, "tag", "--no-sign", "-a", "-m",
+                     integration.adopted_landing_tag_message(name, ship_sha, ship_sha),
+                     f"milestone/{name}", ship_sha)
+
+            from scripts import _common
+
+            problem = _common.adopted_landing_problem(repo, ship_sha, ship_sha)
+
+            self.assertIn("contains the ship commit", problem)
+
+    def test_adopt_landed_refuses_a_default_branch_without_the_shipped_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            repo, remote, ship_sha, _landing = self.make_squash_landed_shipment(root)
+            other = root / "other"
+            manifest = next(other.glob(".project/archive/*/MANIFEST.md"))
+            manifest.write_bytes(manifest.read_bytes() + b"edited\n")
+            self.git(other, "commit", "-q", "-am", "edit the archive")
+            self.git(other, "push", "-q", "origin", "HEAD:main")
+            moved = self.git(remote, "rev-parse", "main").stdout.strip()
+            with (
+                mock.patch.object(integration, "github_repository", return_value="open-gsd/demo"),
+                mock.patch.object(integration, "run_command", side_effect=self.closed_pull_api(ship_sha)),
+            ):
+                with self.assertRaisesRegex(archive_milestone.ArchiveError, "as shipped"):
+                    integration.integrate(repo, "demo", adopt_landed=moved)
+            self.assertEqual(self.git(remote, "tag", "--list").stdout.strip(), "")
+
     def test_pull_request_integration_rejects_open_pr_auto_merge(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
