@@ -490,9 +490,10 @@ approved intent must change or the remaining task inventory needs repair.
 It preserves landed work, re-gates changed contracts, and returns through a new
 plan approval checkpoint. Ship and archived milestones cannot use this path.
 Plan can also return a draft to Define for an explicit intent correction.
-The helper journals a planning-only checkpoint before that transition.
+The helper commits only pending planning files. After an interruption,
+retry the transition. Git preserves the commit and any later edits.
 Stop before another repair after two repairs for the same fault in a
-milestone, even across waves, or four across all faults since the last
+milestone, even across waves, or four through Plan or Define since the last
 owner ruling. Define cannot bypass this stop. Show the cause and prior changes, then ask
 the owner in this conversation. Only after a clear yes, run `renew-repair`
 with the reviewed commit and the owner's exact words. This records one

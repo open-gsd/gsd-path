@@ -19,16 +19,16 @@ from typing import Mapping, Optional, Sequence
 
 if __package__:
     from .isolation import (IsolationError, checkpoint as isolation_checkpoint, PROJECT_ENTRIES,
-                            uncommitted_paths, _is_link_like, _refuse_link_like)
+                            uncommitted_paths, _is_link_like)
 else:
     try:
         from isolation import (IsolationError, checkpoint as isolation_checkpoint, PROJECT_ENTRIES,
-                               uncommitted_paths, _is_link_like, _refuse_link_like)
+                               uncommitted_paths, _is_link_like)
     except ModuleNotFoundError as error:  # pragma: no cover - package imports used by tests
         if error.name != "isolation":
             raise
         from scripts.isolation import (IsolationError, checkpoint as isolation_checkpoint, PROJECT_ENTRIES,
-                                       uncommitted_paths, _is_link_like, _refuse_link_like)
+                                       uncommitted_paths, _is_link_like)
 
 
 if __package__:
@@ -225,30 +225,33 @@ _DRAFT_PATHS = (
 _RESUME_HINT = ". Restore the original artifacts and run pipeline_state.py resume-checkpoint --repo <root>"
 
 
+_DRAFT_SUBJECT = "build: checkpoint planning draft"
+_DRAFT_BODY = "Why: preserve the unapproved plan before intent correction"
+
+
 def check_draft_links(repo: Path) -> None:
-    """Check before walking the draft. Windows junctions are not symlinks."""
-    project = repo / ".project"
-    try:
-        if _is_link_like(project.lstat()):
-            raise PipelineStateError(f"planning draft must not use a link: {project}")
-        _refuse_link_like(project)
-    except (IsolationError, OSError) as error:
-        raise PipelineStateError(f"unsafe planning draft: {error}") from error
+    """Check each component before descending, including Windows junctions."""
+    stack = [repo / ".project"]
+    while stack:
+        path = stack.pop()
+        if _is_link_like(path.lstat()):
+            raise PipelineStateError(f"planning draft contains a link or junction: {path.relative_to(repo)}")
+        if path.is_dir():
+            stack.extend(path.iterdir())
 
 
-def _draft_request(repo: Path, head: str) -> dict:
-    check_draft_links(repo)
-    state, _, _ = pipeline_state.load_state(repo)
-    if (state.phase != "plan" or state.status not in {"active", "blocked"}
-            or not state.branch or state.branch != pipeline_state._current_branch(repo)
-            or state.archive is not None or not re.fullmatch("[0-9a-f]{40}", head)):
-        raise PipelineStateError("draft checkpoint requires the bound planning branch")
+def _draft_path(path: str) -> bool:
+    return any(path == allowed or path.startswith(allowed + "/") for allowed in _DRAFT_PATHS)
+
+
+def checkpoint_draft(repo: Path, head: str) -> str:
+    """Git commits the draft atomically. STATE remains at Plan until entry succeeds."""
     try:
         paths = uncommitted_paths(repo)
     except IsolationError as error:
         raise PipelineStateError(str(error)) from error
     for path in sorted(paths):
-        if not any(path == allowed or path.startswith(allowed + "/") for allowed in _DRAFT_PATHS):
+        if not _draft_path(path):
             if path.startswith(".project/discuss/") or path in {
                 ".project/REPOSITORY.md", ".project/MEMBERS.md", ".project/config.json", ".project/LESSONS.md"
             }:
@@ -258,25 +261,29 @@ def _draft_request(repo: Path, head: str) -> dict:
             raise PipelineStateError(f"unexpected path in planning draft: {path}")
         if not (repo / path).is_file():
             raise PipelineStateError(f"planning draft cannot remove a tracked file: {path}")
-    return {
-        "schema": CHECKPOINT_SCHEMA, "repo": str(repo), "kind": "plan-draft",
-        "branch": state.branch, "project_dir": ".project", "expected_head": head,
-        "artifact_digest": _checkpoint_artifact_digest(repo / ".project", set()),
-    }
-
-
-def checkpoint_draft(repo: Path, head: str) -> str:
-    """Called under the transition lock. Leave STATE at plan until the base exists."""
-    path = pipeline_state._git_path(repo, CHECKPOINT_JOURNAL_NAME)
-    journal = _draft_request(repo, head)
-    pipeline_state._write_json(path, journal)
-    return str(_resume_checkpoint_locked(repo, repo / ".project", path, journal)["commit"])
+    index = pipeline_state._run_git(repo, "write-tree").stdout.strip()
+    try:
+        result = isolation_checkpoint(repo, head, _DRAFT_SUBJECT, _DRAFT_BODY, _DRAFT_PATHS)
+    except IsolationError as error:
+        if pipeline_state._run_git(repo, "rev-parse", "HEAD").stdout.strip() == head:
+            pipeline_state._run_git(repo, "read-tree", index)
+        raise PipelineStateError(f"draft checkpoint failed: {error}. Retry the transition") from error
+    if (pipeline_state._worktree_changes(repo)
+            or result["commit"] != pipeline_state._run_git(repo, "rev-parse", "HEAD").stdout.strip()):
+        raise PipelineStateError("draft changed during checkpoint. Retry the transition")
+    return str(result["commit"])
 
 
 def _approval_journal(repo: Path, journal: Mapping[str, object]) -> dict[str, object]:
     if journal.get("kind") == "plan-draft":
-        if journal != _draft_request(repo, str(journal.get("expected_head"))):
-            raise PipelineStateError("planning draft or checkpoint journal drifted" + _RESUME_HINT)
+        # Older helpers saved the pre-hook digest. A formatter or a later
+        # edit can legitimately change it, so verify ownership, not old bytes.
+        state, _, _ = pipeline_state.load_state(repo)
+        if (journal.get("schema") != CHECKPOINT_SCHEMA or journal.get("repo") != str(repo)
+                or journal.get("project_dir") != ".project" or state.phase != "plan"
+                or journal.get("branch") != state.branch or state.branch != pipeline_state._current_branch(repo)
+                or not re.fullmatch("[0-9a-f]{40}", str(journal.get("expected_head")))):
+            raise PipelineStateError("invalid legacy planning draft journal")
         return dict(journal)
     expected_keys = {
         "schema",
@@ -435,26 +442,19 @@ def _resume_checkpoint_locked(
 ) -> dict[str, object]:
     transaction = _approval_journal(repo, journal)
     if transaction["kind"] == "plan-draft":
-        # The checkpoint stages from the worktree. Save the user's staged
-        # versions separately so a rejected hook can leave its edits intact.
-        index_tree = pipeline_state._run_git(repo, "write-tree").stdout.strip()
-        try:
-            committed = isolation_checkpoint(
-                repo, str(transaction["expected_head"]), "build: checkpoint planning draft",
-                "Why: preserve the unapproved plan before intent correction", _DRAFT_PATHS)
-        except IsolationError as error:
-            if pipeline_state._run_git(repo, "rev-parse", "HEAD").stdout.strip() == transaction["expected_head"]:
-                pipeline_state._run_git(repo, "read-tree", index_tree)
-                _unlink_checkpoint_journal(journal_path)
-                raise PipelineStateError(f"draft checkpoint failed: {error}. Fix the draft and retry the transition") from error
-            raise PipelineStateError(f"draft checkpoint failed: {error}" + _RESUME_HINT) from error
-        if (pipeline_state._worktree_changes(repo)
-                or committed["commit"] != pipeline_state._run_git(repo, "rev-parse", "HEAD").stdout.strip()
-                or _checkpoint_artifact_digest(project, set()) != transaction["artifact_digest"]):
-            raise PipelineStateError("planning draft changed during checkpoint" + _RESUME_HINT)
+        # Only retire a legacy journal. Never stage the user's newer edits.
+        parent = str(transaction["expected_head"])
+        head = pipeline_state._run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        if head != parent:
+            message = pipeline_state._run_git(repo, "show", "-s", "--format=%P%n%s%n%b", head).stdout.strip()
+            paths = pipeline_state._run_git(
+                repo, "diff", "--no-renames", "--name-only", "-z", parent, head).stdout.split("\0")[:-1]
+            if (message != f"{parent}\n{_DRAFT_SUBJECT}\n{_DRAFT_BODY}"
+                    or not paths or not all(map(_draft_path, paths))):
+                raise PipelineStateError("primary HEAD differs from the expected draft checkpoint")
         _unlink_checkpoint_journal(journal_path)
-        return {"schema": CHECKPOINT_SCHEMA, "status": "checkpointed", "kind": "plan-draft",
-                "commit": committed["commit"], "paths": committed["paths"]}
+        return {"schema": CHECKPOINT_SCHEMA, "kind": "plan-draft",
+                "status": "retry" if head == parent else "checkpointed", "commit": head}
     state_path = _checkpoint_file(repo, str(transaction["state_path"]), "STATE.md")
     mutable = {state_path.relative_to(project).as_posix()}
     baseline = project / "ROADMAP.before-reslice.md" if transaction["kind"] == "roadmap-reslice" else None

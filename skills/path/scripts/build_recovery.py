@@ -181,7 +181,7 @@ def _tried(repo: Path, base: str, end: str) -> str:
 
 
 def repair_stop(repo: Path, current, text: str) -> str | None:
-    """Count committed plan recoveries, never free-form requests or retry notes."""
+    """Count committed recoveries through Plan and Define, never retry notes."""
     state = runtime()
     committed = checkpoint_runtime()._git_text_at(repo, "HEAD", ".project/STATE.md") or ""
     records = []
@@ -193,12 +193,12 @@ def repair_stop(repo: Path, current, text: str) -> str | None:
             since_answer = 0
         if event.startswith(MARKER):
             record = _record(event)
-            if record["branch"] == current.branch and record["kind"] == "plan":
+            if record["branch"] == current.branch:
                 # The ruling is committed immediately before the matching
                 # marker. This repair is the first in the new window of four.
                 if previous.startswith(f"{RENEWAL}{record['base']}: "):
                     since_answer = 0
-                records.append(record["base"])
+                records.append(record)
                 since_answer += 1
         previous = event
     if len(records) < 2:
@@ -206,24 +206,25 @@ def repair_stop(repo: Path, current, text: str) -> str | None:
     head = state._state_from_text(committed)
     cause = _cause(committed if (head.phase, head.status) == ("build", "blocked") else text)
     attempts = []
-    for index, base in enumerate(records):
+    bases = [record["base"] for record in records]
+    for index, (base, record) in enumerate(zip(bases, records)):
         blocked = checkpoint_runtime()._git_text_at(repo, base, ".project/STATE.md")
         if (not blocked or not state._is_ancestor(repo, base, "HEAD")
                 or not _recovery_base_proves_milestone(
-                    state._state_from_text(blocked), current, "build", active=False)):
+                    state._state_from_text(blocked), current, record["source"], active=False)):
             raise state.PipelineStateError("invalid build repair history")
-        if _repair_key(_cause(blocked)) == _repair_key(cause):
+        if record["kind"] == "plan" and _repair_key(_cause(blocked)) == _repair_key(cause):
             attempts.append(index)
     limits = []
     if len(attempts) >= 2:
         limits.append("two repairs for the same fault in this milestone")
     if since_answer >= 4:
-        limits.append("four plan repairs without a fresh owner ruling")
+        limits.append("four repairs through Plan or Define without a fresh owner ruling")
     if not limits:
         return None
-    ends = records[1:] + ["HEAD"]
+    ends = bases[1:] + ["HEAD"]
     recent = attempts[-2:] if len(attempts) >= 2 else range(len(records) - 2, len(records))
-    tried = [_tried(repo, records[i], ends[i]) for i in recent]
+    tried = [_tried(repo, bases[i], ends[i]) for i in recent]
     return (f"Repair limit reached: {' and '.join(limits)}. Blocked by {cause}. "
             f"Changes since the last two blocked bases: {', '.join(tried)}. "
             "Will you authorize one more repair? Stop until the owner replies in this conversation. "

@@ -295,10 +295,10 @@ Never enter phase work while this recovery remains. A
 interrupted; rerun `pipeline_state.py record-shipment` with the returned exact
 archive and event, require its typed `recorded` result, then rerun `route`.
 The journal owns recovery even when one or both files already contain their
-shipped values. For `resume-checkpoint` with kind `plan-draft`, run
-`pipeline_state.py resume-checkpoint --repo <absolute-root>`, require
-`checkpointed` and the current commit, then retry the original Plan to
-Define correction. This step grants no approval.
+shipped values. For a legacy `plan-draft` journal, run
+`pipeline_state.py resume-checkpoint --repo <absolute-root>`. On
+`checkpointed` or `retry`, retry the original Plan to Define correction
+with the current draft. This step grants no approval.
 For a plan or roadmap approval journal,
 run `pipeline_state.py resume-checkpoint --repo <absolute-root>`, require its
 typed `approved` result and current commit, then rerun `route`. The journal

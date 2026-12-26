@@ -17,13 +17,14 @@ intent. Run `pipeline_state.py transition` with all current fields expected,
 intent, research, PLAN.md, task briefs and plan panel records before entry.
 Product edits, archives, links and junctions block the checkpoint. Use
 `isolation.py checkpoint` for separate project bookkeeping. If a hook
-rejects the commit and HEAD has not moved, the helper restores the index
-and clears the journal. Fix the draft and retry the same transition.
+rejects the commit and HEAD has not moved, the helper restores the index.
+Fix the draft and retry the same transition. After an interruption, retry
+that transition directly. It commits any pending edits or uses the clean HEAD.
 
-If HEAD moved, keep the journal. Resume an interrupted `plan-draft` with
-`pipeline_state.py resume-checkpoint --repo <root>` before recording another
-event, including `plan/blocked`. Require
-`checkpointed` and its current commit, then retry the correction transition.
+Only older versions leave a `plan-draft` journal. When routed, run
+`pipeline_state.py resume-checkpoint --repo <root>`. The helper returns
+`retry` if the commit never landed or `checkpointed` for a verified draft
+commit. In either case, retry the correction with the current files.
 The checkpoint leaves the plan unapproved. Follow Define preparation below.
 
 ## Build: checkpoint and enter
@@ -43,7 +44,7 @@ The checkpoint leaves the plan unapproved. Follow Define preparation below.
    stopped. Checkpoint the blocked state and artifacts using the Build
    bookkeeping contract; the primary must be clean.
 2. Check `route` again. Stop after two plan repairs of the same fault in
-   this milestone, regardless of wave, or four repairs across all causes
+   this milestone, regardless of wave, or four repairs through Plan or Define
    since the last owner ruling or milestone start. The handoff identifies
    the limit. Do not retry Build or enter Define to get around the stop.
    Read `status` and save its full

@@ -515,19 +515,25 @@ class BuildReentryTests(unittest.TestCase):
         self.cli("approve", "--kind", "plan", "--expected-head", self.base)
         self.move("build", "active", "build started")
 
-    def blocked_after_repairs(self, *causes):
+    def blocked_after_repairs(self, *causes, kind="plan"):
         """Seed committed legacy records and the next blocked build, without a live dispatch."""
         log = self.project / "STATE.md"
         for index, cause in enumerate(causes):
             lines = []
             if index:
-                marker = json.dumps(dict(branch="gsd-path/M001", base=self.base, kind="plan"))
-                lines += [f"plan — build recovery: {marker}", "plan — plan approved", "build — build started"]
+                marker = json.dumps(dict(branch="gsd-path/M001", base=self.base, kind=kind))
+                lines += [f"{kind} — build recovery: {marker}", "plan — plan approved", "build — build started"]
             lines.append(f"build — build blocked: {cause}")
             with log.open("a", encoding="utf-8", newline="\n") as output:
                 for line in lines:
                     output.write(f"- 2026-01-01 — {line}\n")
             self.base = self.commit()
+
+    def test_define_laps_count_toward_four_repairs(self):
+        self.blocked_after_repairs("a", "b", "c", "d", "e", kind="define")
+        self.assertIn("four", self.cli("status")["handoff"]["router_next"])
+        self.assertIn("four", self.move("define", "active", "build intent corrections requested", success=False))
+        self.assertIn("four", self.move("plan", "active", "build plan repair requested", success=False))
 
     def test_repair_limit_ignores_new_wave_numbers(self):
         self.blocked_after_repairs("bad graph", "wave 2: bad graph", "wave 3: bad graph")
@@ -633,6 +639,55 @@ class BuildReentryTests(unittest.TestCase):
             self.move("build", "blocked", f"build blocked: {other}")
             self.assertEqual(self.cli("route")["route"]["action"], "block")
 
+    def test_draft_hook_can_format_and_stage(self):
+        self.rewrite_state(phase="plan", status="active")
+        draft = self.project / "plan/PLAN.md"
+        draft.write_bytes(draft.read_bytes() + b"\nDraft\n")
+        hook = self.repo / ".git/hooks/pre-commit"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_bytes(b"#!/bin/sh\necho formatted >> .project/plan/PLAN.md\ngit add .project/plan/PLAN.md\n")
+        hook.chmod(0o755)
+        self.move("define", "active", "plan intent corrections requested")
+        self.assertIn("formatted", git(self.repo, "show", "HEAD:.project/plan/PLAN.md"))
+        self.assertEqual(self.cli("status")["state"]["phase"], "define")
+        self.assertFalse((self.repo / ".git/gsd-path-state-checkpoint.json").exists())
+
+    def interrupt_draft(self, after):
+        self.rewrite_state(phase="plan", status="active")
+        # Exit the CLI process on either side of the real Git checkpoint,
+        # without unwinding Python locks or running cleanup handlers.
+        script = f"""
+import os, sys
+sys.path.insert(0, {str(SCRIPT.parent)!r})
+import pipeline_state, state_checkpoint
+checkpoint = state_checkpoint.isolation_checkpoint
+def crash(*args):
+    if {after}:
+        checkpoint(*args)
+    os._exit(73)
+state_checkpoint.isolation_checkpoint = crash
+sys.exit(pipeline_state.main())
+"""
+        result = subprocess.run([
+            sys.executable, "-B", "-c", script, "transition", "--repo", str(self.repo),
+            "--expect-phase", "plan", "--expect-status", "active", "--expect-branch", "gsd-path/M001",
+            "--expect-archive", "null", "--set-phase", "define", "--set-status", "active",
+            "--event", "plan intent corrections requested"], capture_output=True)
+        self.assertEqual(result.returncode, 73, result.stderr)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD") != self.base, after)
+        draft = self.project / "plan/PLAN.md"
+        draft.write_bytes(draft.read_bytes() + b"\nEdited after exit\n")
+        self.assertEqual(self.cli("status")["state"]["phase"], "plan")
+        self.move("define", "active", "plan intent corrections requested")
+        self.assertIn("Edited after exit", git(self.repo, "show", "HEAD:.project/plan/PLAN.md"))
+        self.assertEqual(self.cli("route")["recovery"]["base"], git(self.repo, "rev-parse", "HEAD"))
+
+    def test_draft_exit_before_commit(self):
+        self.interrupt_draft(False)
+
+    def test_draft_exit_after_commit(self):
+        self.interrupt_draft(True)
+
     def test_failed_draft_hook_restores_index_and_allows_retry(self):
         self.rewrite_state(phase="plan", status="active")
         draft = self.project / "plan/PLAN.md"
@@ -671,6 +726,7 @@ class BuildReentryTests(unittest.TestCase):
                 error = self.move("define", "active", "plan intent corrections requested", success=False)
                 self.assertIn("link", error)
                 self.assertIn("research", error)
+                self.assertNotIn("member Prepare", error)
                 self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.base)
                 self.assertFalse((self.repo / ".git/gsd-path-state-checkpoint.json").exists())
             finally:
@@ -679,19 +735,29 @@ class BuildReentryTests(unittest.TestCase):
                 else:
                     link.unlink()
 
-    def test_waiting_draft_refuses_block_event_before_drift(self):
+    def legacy_draft(self):
         from scripts import pipeline_state, state_checkpoint
         self.rewrite_state(phase="plan", status="active")
-        with mock.patch.object(state_checkpoint, "_unlink_checkpoint_journal", side_effect=InterruptedError):
-            with self.assertRaises(InterruptedError):
-                pipeline_state.transition_state(
-                    self.repo, dict(phase="plan", status="active", branch="gsd-path/M001", archive=None),
-                    dict(phase="define", status="active"), "plan intent corrections requested")
+        path = self.repo / ".git/gsd-path-state-checkpoint.json"
+        path.write_text(json.dumps(dict(
+            schema=pipeline_state.CHECKPOINT_SCHEMA, repo=str(self.repo.resolve()), kind="plan-draft",
+            project_dir=".project", branch="gsd-path/M001", expected_head=self.base,
+            artifact_digest=state_checkpoint._checkpoint_artifact_digest(self.project, set()),
+        )), encoding="utf-8")
+        return path
+
+    def test_legacy_draft_before_commit_can_retry_edited_files(self):
+        journal = self.legacy_draft()
+        draft = self.project / "plan/PLAN.md"
+        draft.write_bytes(draft.read_bytes() + b"\nEdited before commit\n")
         self.assertIn("resume-checkpoint", self.move("plan", "blocked", "planning blocked", success=False))
         self.assertEqual(self.cli("route")["route"]["action"], "resume-checkpoint")
-        self.assertEqual(self.cli("resume-checkpoint")["status"], "checkpointed")
+        self.assertEqual(self.cli("resume-checkpoint")["status"], "retry")
+        self.assertFalse(journal.exists())
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.base)
         self.move("plan", "blocked", "planning blocked")
         self.move("define", "active", "plan intent corrections requested")
+        self.assertIn("Edited before commit", git(self.repo, "show", "HEAD:.project/plan/PLAN.md"))
 
     def test_draft_bookkeeping_names_checkpoint_helper(self):
         self.rewrite_state(phase="plan", status="blocked")
@@ -735,39 +801,29 @@ class BuildReentryTests(unittest.TestCase):
             else:
                 path.unlink()
 
-    def test_plan_draft_resumes_without_approving_or_absorbing_edits(self):
-        from scripts import pipeline_state, state_checkpoint
-        self.rewrite_state(phase="plan", status="blocked")
-        with mock.patch.object(state_checkpoint, "_unlink_checkpoint_journal", side_effect=InterruptedError):
-            with self.assertRaises(InterruptedError):
-                pipeline_state.transition_state(
-                    self.repo, dict(phase="plan", status="blocked", branch="gsd-path/M001", archive=None),
-                    dict(phase="define", status="active"), "plan intent corrections requested")
-        head = git(self.repo, "rev-parse", "HEAD")
-        self.assertEqual(self.cli("route")["route"]["kind"], "plan-draft")
+    def test_legacy_draft_after_formatted_commit_preserves_later_edits(self):
+        journal = self.legacy_draft()
         draft = self.project / "plan/PLAN.md"
-        saved = draft.read_bytes()
-        draft.write_bytes(saved + b"drift")
-        error = self.cli("resume-checkpoint", success=False)
-        self.assertIn("drift", error)
-        self.assertIn("resume-checkpoint", error)
-        draft.write_bytes(saved)
+        draft.write_bytes(draft.read_bytes() + b"\nformatted\n")
+        git(self.repo, "add", ".project")
+        git(self.repo, "commit", "-qm", "build: checkpoint planning draft",
+            "-m", "Why: preserve the unapproved plan before intent correction")
+        head = git(self.repo, "rev-parse", "HEAD")
+        draft.write_bytes(draft.read_bytes() + b"later edit\n")
+        self.assertEqual(self.cli("status")["route"]["kind"], "plan-draft")
         result = self.cli("resume-checkpoint")
-        self.assertEqual(result["status"], "checkpointed")
         self.assertEqual(result["commit"], head)
+        self.assertFalse(journal.exists())
+        self.assertIn(b"later edit", draft.read_bytes())
+        self.assertNotIn("later edit", git(self.repo, "show", "HEAD:.project/plan/PLAN.md"))
         self.move("define", "active", "plan intent corrections requested")
-        self.assertEqual(self.cli("route")["recovery"]["base"], head)
+        self.assertIn("later edit", git(self.repo, "show", "HEAD:.project/plan/PLAN.md"))
 
     def test_interrupted_draft_rejects_a_foreign_commit(self):
-        from scripts import pipeline_state, state_checkpoint
-        self.rewrite_state(phase="plan", status="active")
-        with mock.patch.object(state_checkpoint, "isolation_checkpoint", side_effect=InterruptedError):
-            with self.assertRaises(InterruptedError):
-                pipeline_state.transition_state(
-                    self.repo, dict(phase="plan", status="active", branch="gsd-path/M001", archive=None),
-                    dict(phase="define", status="active"), "plan intent corrections requested")
+        journal = self.legacy_draft()
         foreign = self.commit()
         self.assertIn("primary HEAD differs", self.cli("resume-checkpoint", success=False))
+        self.assertTrue(journal.exists())
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), foreign)
 
     def test_naming_a_legacy_milestone_after_recovery_closes_keeps_status_alive(self):
