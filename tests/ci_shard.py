@@ -34,7 +34,7 @@ TESTS = Path(__file__).resolve().parent
 SECONDS = json.loads((TESTS / "windows_ci_seconds.json").read_text(encoding="utf-8"))
 DEFAULT = 5
 SPLIT_SECONDS = 60
-UNIT_TIMEOUT = 3000  # a hung test must fail with its output, not hold the job for hours
+UNIT_TIMEOUT = 1200  # a hung test must fail with its output, not hold the job for hours
 NODE = "npm test"
 PASSED = "the whole run passed"
 ENVIRONMENT = dict(os.environ)  # as it was before discovery imported any test module
@@ -83,11 +83,6 @@ def plain(suite):
     if type(suite) is not unittest.TestSuite:
         raise SystemExit(f"{suite} is an own suite, which tests.ci_shard does not support")
     return list(suite)
-DEFAULT = 5
-PART_SECONDS = 60
-UNIT_TIMEOUT = 1200  # a hung test must fail with its output, not hold the job for hours
-NODE = "npm test"
-PASSED = "the whole run passed"
 
 
 def plan(directory):

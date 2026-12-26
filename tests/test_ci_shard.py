@@ -41,9 +41,9 @@ class CiShardPlanTests(unittest.TestCase):
             for test in unit.ids:
                 owners.setdefault(test.rpartition(".")[0], set()).add(ci_shard.label(unit))
         self.assertEqual({len(units) for case, units in owners.items() if not case.startswith("unittest.")}, {1})
-        # The slowest shard sets CI wall time: near the average, or one class that must stay whole.
+        # The slowest shard sets CI wall time. A class that is too slow for one shard must be cut in the test file.
         loads = [sum(unit.seconds for unit in shard) for shard in shards]
-        self.assertLessEqual(max(loads), max(1.1 * sum(loads) / 7, max(unit.seconds for unit in work)))
+        self.assertLessEqual(max(loads), 1.1 * sum(loads) / 7, ci_shard.label(max(work, key=lambda unit: unit.seconds)))
 
     def test_a_plan_that_differs_from_discovery_names_the_tests(self):
         with self.assertRaises(SystemExit) as caught:

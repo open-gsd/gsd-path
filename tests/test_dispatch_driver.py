@@ -176,56 +176,14 @@ def tree_state(*trees: Path) -> list:
     return states
 
 
-class DispatchDriverTests(unittest.TestCase):
+class DispatchDriverCase(unittest.TestCase):
+    """The setup and helpers of the driver tests. CI runs one process per class: keep each class short."""
+
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name) / "repo"
         self.root.mkdir()
-
-    def test_default_resource_uses_packaged_bundle_and_installed_skill_resources(self) -> None:
-        names = (
-            "references/coder.md",
-            "references/reviewer.md",
-            "templates/task.md",
-            "templates/wave-review.md",
-            "templates/wave-panel.md",
-            "templates/skeptic.md",
-        )
-        for name in names:
-            self.assertEqual(dispatch_driver.default_resource(name),
-                             (PROJECT_ROOT / "skills/gsd-path" / name).resolve())
-
-        installed_driver = PROJECT_ROOT / "skills/gsd-path-build/scripts/dispatch_driver.py"
-        with mock.patch.object(dispatch_driver, "__file__", str(installed_driver)):
-            for name in names:
-                self.assertEqual(dispatch_driver.default_resource(name),
-                                 (installed_driver.parent.parent / name).resolve())
-
-        package = self.root / "package"
-        package_driver = package / "scripts/dispatch_driver.py"
-        package_driver.parent.mkdir(parents=True)
-        package_driver.touch()
-        canonical = package / "skills/gsd-path"
-        coder = canonical / "references/coder.md"
-        coder.parent.mkdir(parents=True)
-        coder.touch()
-        with mock.patch.object(dispatch_driver, "__file__", str(package_driver)):
-            self.assertEqual(dispatch_driver.default_resource("references/coder.md"), coder.resolve())
-            self.assertIsNone(dispatch_driver.default_resource("references/reviewer.md"))
-
-    def test_require_files_preserves_explicit_override_and_rejects_missing_path(self) -> None:
-        custom = self.root / "custom.md"
-        custom.write_text("custom resource\n", encoding="utf-8")
-        parser = argparse.ArgumentParser()
-        arguments = argparse.Namespace(role_brief=custom)
-        dispatch_driver.require_files(parser, arguments, "role_brief")
-        self.assertEqual(arguments.role_brief, custom.resolve())
-
-        missing = self.root / "missing.md"
-        arguments = argparse.Namespace(role_brief=missing)
-        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            dispatch_driver.require_files(parser, arguments, "role_brief")
 
     def head(self, root: Path) -> str:
         return run_git(root, "rev-parse", "HEAD").stdout.strip()
@@ -384,6 +342,121 @@ class DispatchDriverTests(unittest.TestCase):
             "steps": [],
         }
         return current
+
+    def hand_dispatch_serial(self, root: Path, source: str) -> str:
+        """prepare-task and activate-task T001 by hand, then write its product file and Log line."""
+        head = self.head(root)
+        subprocess.run([sys.executable, "-B", str(PROJECT_ROOT / "scripts/workflow_run.py"),
+                        "prepare-task", "--repo", str(root), "--expected-head", head,
+                        "--task-id", "T001", "--round-size", "1"], check=True, capture_output=True)
+        subprocess.run([sys.executable, "-B", str(PROJECT_ROOT / "scripts/isolation.py"),
+                        "activate-task", "--repo", str(root), "--base", head, "--task-id", "T001",
+                        "--agent", "build_t001", "--task-file", ".project/tasks/T001-demo.md"],
+                       check=True, capture_output=True)
+        (root / "src").mkdir(exist_ok=True)
+        (root / "src/app.py").write_bytes(source.encode("utf-8"))
+        task = root / ".project/tasks/T001-demo.md"
+        task.write_bytes((task.read_text(encoding="utf-8")
+                          + "- 2026-10-10 — implemented src/app.py; Verify pass\n").encode("utf-8"))
+        return head
+
+    def hand_dispatch_parallel(self, root: Path, verify: str = "") -> Path:
+        """prepare-task and activate-task T001 by hand in a parallel isolate, then write its product file."""
+        head = self.fixture(root, verify_t001=verify)
+        prepared = subprocess.run(
+            [sys.executable, "-B", str(PROJECT_ROOT / "scripts/workflow_run.py"), "prepare-task",
+             "--repo", str(root), "--expected-head", head, "--task-id", "T001", "--round-size", "2"],
+            check=True, capture_output=True, encoding="utf-8", errors="replace")
+        isolate = json.loads(prepared.stdout)["steps"][0]["result"]
+        worktree = Path(isolate["worktree"])
+        subprocess.run([sys.executable, "-B", str(PROJECT_ROOT / "scripts/isolation.py"),
+                        "activate-task", "--repo", str(worktree), "--base", head, "--task-id", "T001",
+                        "--agent", "build_t001", "--task-file", ".project/tasks/T001-demo.md",
+                        "--task-branch", isolate["task_branch"]], check=True, capture_output=True)
+        (worktree / "src").mkdir()
+        (worktree / "src/app.py").write_bytes("print('hello')\n".encode("utf-8"))
+        return worktree
+
+    def isolation_cli(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-B", str(PROJECT_ROOT / "scripts/isolation.py"), *args],
+            capture_output=True, encoding="utf-8", errors="replace")
+
+    def service(self) -> Path:
+        """A stand-in for something outside the product that the Verify needs."""
+        return self.root.parent / "service-ready"
+
+    def fail_parallel_finish(self, root: Path) -> Path:
+        """Dispatch T001 in a parallel isolate, then fail its finish on a missing outside service."""
+        worktree = self.hand_dispatch_parallel(
+            root, f"set -e\ntest -f '{self.service().as_posix()}'\npython3 src/app.py")
+        failed = self.driver(root, "finish", "--task-id", "T001")
+        self.assertEqual(failed["status"], "blocked", failed)
+        self.assertEqual(failed["reason"], "Verify failed in the isolate")
+        self.assertEqual(run_git(root, "for-each-ref", "refs/gsd-path/task-authorizations/T001").stdout, "")
+        record = self.attempt(root)
+        self.assertEqual(record["agent"], "build_t001")
+        self.assertEqual(record["outcome"], "blocked")
+        return worktree
+
+    def attempt(self, root: Path) -> dict:
+        return json.loads((dispatch_driver.records_root(root) / "T001/attempt-1/state.json")
+                          .read_text(encoding="utf-8"))
+
+    def reauthorize(self, root: Path, *extra: str, reason: str = "The service was down.") -> subprocess.CompletedProcess:
+        return self.isolation_cli("activate-task", "--repo", str(root), "--task-id", "T001",
+                                  "--reauthorize", "--reason", reason, *extra)
+
+    def deactivate(self, worktree: Path) -> None:
+        done = self.isolation_cli("deactivate-task", "--repo", str(worktree), "--task-id", "T001",
+                                  "--task-branch", "gsd-path-task/T001")
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+
+class DispatchDriverRoundTests(DispatchDriverCase):
+    def test_default_resource_uses_packaged_bundle_and_installed_skill_resources(self) -> None:
+        names = (
+            "references/coder.md",
+            "references/reviewer.md",
+            "templates/task.md",
+            "templates/wave-review.md",
+            "templates/wave-panel.md",
+            "templates/skeptic.md",
+        )
+        for name in names:
+            self.assertEqual(dispatch_driver.default_resource(name),
+                             (PROJECT_ROOT / "skills/gsd-path" / name).resolve())
+
+        installed_driver = PROJECT_ROOT / "skills/gsd-path-build/scripts/dispatch_driver.py"
+        with mock.patch.object(dispatch_driver, "__file__", str(installed_driver)):
+            for name in names:
+                self.assertEqual(dispatch_driver.default_resource(name),
+                                 (installed_driver.parent.parent / name).resolve())
+
+        package = self.root / "package"
+        package_driver = package / "scripts/dispatch_driver.py"
+        package_driver.parent.mkdir(parents=True)
+        package_driver.touch()
+        canonical = package / "skills/gsd-path"
+        coder = canonical / "references/coder.md"
+        coder.parent.mkdir(parents=True)
+        coder.touch()
+        with mock.patch.object(dispatch_driver, "__file__", str(package_driver)):
+            self.assertEqual(dispatch_driver.default_resource("references/coder.md"), coder.resolve())
+            self.assertIsNone(dispatch_driver.default_resource("references/reviewer.md"))
+
+    def test_require_files_preserves_explicit_override_and_rejects_missing_path(self) -> None:
+        custom = self.root / "custom.md"
+        custom.write_text("custom resource\n", encoding="utf-8")
+        parser = argparse.ArgumentParser()
+        arguments = argparse.Namespace(role_brief=custom)
+        dispatch_driver.require_files(parser, arguments, "role_brief")
+        self.assertEqual(arguments.role_brief, custom.resolve())
+
+        missing = self.root / "missing.md"
+        arguments = argparse.Namespace(role_brief=missing)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            dispatch_driver.require_files(parser, arguments, "role_brief")
 
     def test_dispatch_blocks_requested_original_wave_while_repair_is_pending(self) -> None:
         current = self.bare_round(2)
@@ -849,6 +922,8 @@ class DispatchDriverTests(unittest.TestCase):
         self.assertEqual(receipt["wave"], 2)
         self.assertEqual([item["task"] for item in receipt["landed"]], ["T002"])
 
+
+class DispatchDriverEarlierVerifyTests(DispatchDriverCase):
     def share_app_contract(self, root: Path) -> None:
         """Both tasks name `src/app.py`, which only T001 creates, in their Interface contract."""
         for name in ("T001-demo.md", "T002-demo.md"):
@@ -1147,6 +1222,8 @@ class DispatchDriverTests(unittest.TestCase):
         self.assertEqual(run_git(root, "ls-tree", "-r", "--name-only", "HEAD", "src").stdout.split(),
                          ["src/a.py", "src/app.py"])
 
+
+class DispatchDriverFinishTests(DispatchDriverCase):
     def test_round_without_wait_returns_in_flight_and_settles_later(self) -> None:
         root = self.root
         self.fixture(root, deps_t002="[T001]")
@@ -1225,23 +1302,6 @@ class DispatchDriverTests(unittest.TestCase):
         self.assertIn("status: done", task.read_text(encoding="utf-8"))
         text = task.read_text(encoding="utf-8")
         self.assertIn("orchestrator Verify (sidecar gsd-path-verify/task-t001-verify): pass", text)
-
-    def hand_dispatch_serial(self, root: Path, source: str) -> str:
-        """prepare-task and activate-task T001 by hand, then write its product file and Log line."""
-        head = self.head(root)
-        subprocess.run([sys.executable, "-B", str(PROJECT_ROOT / "scripts/workflow_run.py"),
-                        "prepare-task", "--repo", str(root), "--expected-head", head,
-                        "--task-id", "T001", "--round-size", "1"], check=True, capture_output=True)
-        subprocess.run([sys.executable, "-B", str(PROJECT_ROOT / "scripts/isolation.py"),
-                        "activate-task", "--repo", str(root), "--base", head, "--task-id", "T001",
-                        "--agent", "build_t001", "--task-file", ".project/tasks/T001-demo.md"],
-                       check=True, capture_output=True)
-        (root / "src").mkdir(exist_ok=True)
-        (root / "src/app.py").write_bytes(source.encode("utf-8"))
-        task = root / ".project/tasks/T001-demo.md"
-        task.write_bytes((task.read_text(encoding="utf-8")
-                          + "- 2026-10-10 — implemented src/app.py; Verify pass\n").encode("utf-8"))
-        return head
 
     def test_finish_reason_is_visible_when_nothing_landed_or_blocked(self) -> None:
         # Issue #469 item 6: a finish that neither lands nor records a
@@ -1434,23 +1494,6 @@ class DispatchDriverTests(unittest.TestCase):
             run_git(root, "show", "--stat", "--format=", "HEAD").stdout,
         )
 
-    def hand_dispatch_parallel(self, root: Path, verify: str = "") -> Path:
-        """prepare-task and activate-task T001 by hand in a parallel isolate, then write its product file."""
-        head = self.fixture(root, verify_t001=verify)
-        prepared = subprocess.run(
-            [sys.executable, "-B", str(PROJECT_ROOT / "scripts/workflow_run.py"), "prepare-task",
-             "--repo", str(root), "--expected-head", head, "--task-id", "T001", "--round-size", "2"],
-            check=True, capture_output=True, encoding="utf-8", errors="replace")
-        isolate = json.loads(prepared.stdout)["steps"][0]["result"]
-        worktree = Path(isolate["worktree"])
-        subprocess.run([sys.executable, "-B", str(PROJECT_ROOT / "scripts/isolation.py"),
-                        "activate-task", "--repo", str(worktree), "--base", head, "--task-id", "T001",
-                        "--agent", "build_t001", "--task-file", ".project/tasks/T001-demo.md",
-                        "--task-branch", isolate["task_branch"]], check=True, capture_output=True)
-        (worktree / "src").mkdir()
-        (worktree / "src/app.py").write_bytes("print('hello')\n".encode("utf-8"))
-        return worktree
-
     def test_finish_reports_a_landed_parallel_task_when_isolate_removal_fails(self) -> None:
         root = self.root
         worktree = self.hand_dispatch_parallel(root)
@@ -1568,41 +1611,8 @@ class DispatchDriverTests(unittest.TestCase):
         self.assertTrue(worktree.is_dir())
         self.assertNotIn("orchestrator Verify", (worktree / ".project/tasks/T001-demo.md").read_text(encoding="utf-8"))
 
-    def isolation_cli(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [sys.executable, "-B", str(PROJECT_ROOT / "scripts/isolation.py"), *args],
-            capture_output=True, encoding="utf-8", errors="replace")
 
-    def service(self) -> Path:
-        """A stand-in for something outside the product that the Verify needs."""
-        return self.root.parent / "service-ready"
-
-    def fail_parallel_finish(self, root: Path) -> Path:
-        """Dispatch T001 in a parallel isolate, then fail its finish on a missing outside service."""
-        worktree = self.hand_dispatch_parallel(
-            root, f"set -e\ntest -f '{self.service().as_posix()}'\npython3 src/app.py")
-        failed = self.driver(root, "finish", "--task-id", "T001")
-        self.assertEqual(failed["status"], "blocked", failed)
-        self.assertEqual(failed["reason"], "Verify failed in the isolate")
-        self.assertEqual(run_git(root, "for-each-ref", "refs/gsd-path/task-authorizations/T001").stdout, "")
-        record = self.attempt(root)
-        self.assertEqual(record["agent"], "build_t001")
-        self.assertEqual(record["outcome"], "blocked")
-        return worktree
-
-    def attempt(self, root: Path) -> dict:
-        return json.loads((dispatch_driver.records_root(root) / "T001/attempt-1/state.json")
-                          .read_text(encoding="utf-8"))
-
-    def reauthorize(self, root: Path, *extra: str, reason: str = "The service was down.") -> subprocess.CompletedProcess:
-        return self.isolation_cli("activate-task", "--repo", str(root), "--task-id", "T001",
-                                  "--reauthorize", "--reason", reason, *extra)
-
-    def deactivate(self, worktree: Path) -> None:
-        done = self.isolation_cli("deactivate-task", "--repo", str(worktree), "--task-id", "T001",
-                                  "--task-branch", "gsd-path-task/T001")
-        self.assertEqual(done.returncode, 0, done.stderr)
-
+class DispatchDriverReauthorizeTests(DispatchDriverCase):
     def assert_reauthorize_refused(self, root: Path, worktree: Path, message: str,
                                    run=None, code: int = 1) -> None:
         """The command refuses, and changes no ref, dispatch record, or live copy."""
@@ -2068,6 +2078,8 @@ class DispatchDriverTests(unittest.TestCase):
             "--agent", "build_t001", "--task-file", ".project/tasks/T001-demo.md", "--reason", "Not used.")
         self.assertEqual(plain.returncode, 2, plain.stdout)
 
+
+class DispatchDriverRetryTests(DispatchDriverCase):
     def test_resume_after_in_flight_does_not_cross_the_wave_boundary(self) -> None:
         root = self.root
         self.fixture(root, wave_t002=2)
@@ -2377,6 +2389,8 @@ class DispatchDriverTests(unittest.TestCase):
         self.assertEqual(proof, receipt["steps"][0]["result"])
         self.assertEqual(sorted(entry["task"]["id"] for entry in proof["tasks"]), ["T001", "T002"])
 
+
+class DispatchDriverReviewTests(DispatchDriverCase):
     def test_review_brief_scopes_acceptance_and_rechecks(self) -> None:
         # The emitted brief is the public instruction interface delivered to the child.
         options = argparse.Namespace(role_brief=Path("reviewer.md"),
@@ -2579,6 +2593,8 @@ class DispatchDriverTests(unittest.TestCase):
                 self.assertFalse(receipt.get("checkpoint"))
                 self.assertEqual(self.head(root), head)
 
+
+class DispatchDriverReviewRepairTests(DispatchDriverCase):
     def test_review_cleanup_failures_report_findings_and_resume(self) -> None:
         for helper in ("clean_verify", "retire"):
             with self.subTest(helper=helper):
@@ -2813,6 +2829,8 @@ class DispatchDriverTests(unittest.TestCase):
         self.assertTrue(marker.is_file())
         self.assertEqual(receipt["blocked"][0]["reason"], "fix task briefs failed lint", receipt)
 
+
+class DispatchDriverTests(DispatchDriverCase):
     def test_helper_json_falls_back_to_the_bundled_helper_the_runtime_lacks(self) -> None:
         runtime = self.root.parent / "runtime"
         runtime.mkdir()
@@ -3077,6 +3095,8 @@ class DispatchDriverTests(unittest.TestCase):
         self.assertEqual(receipt["status"], "escalate", receipt)
         self.assertEqual(receipt["escalation"], ["structural_blockers"])
 
+
+class DispatchDriverPanelTests(DispatchDriverCase):
     def panel_options(self) -> argparse.Namespace:
         return argparse.Namespace(project_dir=".project", wave=1, cycle=1, wait=60,
                                   advertised="gpt-6-astra,claude-opus", parent_slug="gemini-pro",
@@ -3302,6 +3322,8 @@ class DispatchDriverTests(unittest.TestCase):
             (root / repeat["created"][0]["path"]).read_text(encoding="utf-8"))[0]["deps"], ["T001", "T003"])
         self.assertEqual(dispatch_driver.build_state.ready(str(root))["repair_for_wave"], 1)
 
+
+class DispatchDriverRecoveryTests(DispatchDriverCase):
     def state_cli(self, root: Path, *args: str) -> dict:
         completed = subprocess.run(
             [sys.executable, "-B", str(PROJECT_ROOT / "scripts/pipeline_state.py"), *args, "--repo", str(root)],
@@ -3483,7 +3505,7 @@ class DispatchDriverTests(unittest.TestCase):
         self.assertEqual(self.subjects(root)[0], "build: record wave 1 cycle 1 review")
 
 
-
+class DispatchDriverVerifyTests(DispatchDriverCase):
     def verify(self, root: Path, *extra: str) -> dict:
         return self.driver(root, "verify", "--task-id", "T001", *extra)
 

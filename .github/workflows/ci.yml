@@ -14,7 +14,7 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -47,7 +47,7 @@ jobs:
     # Balanced with tests/windows_ci_seconds.json; see TEST_ENVIRONMENT.md.
     name: windows (${{ matrix.python-version }}, shard ${{ matrix.shard }})
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
