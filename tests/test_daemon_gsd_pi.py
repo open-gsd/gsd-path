@@ -5,10 +5,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "daemon"))
 
+from gsd_daemon.config import Config
 from gsd_daemon.flavors import probe_foreign
+from gsd_daemon.watcher import Watcher
 
 STATE = """# GSD State
 
@@ -74,6 +77,62 @@ class GsdPiReaderTests(unittest.TestCase):
 
     def probe(self) -> dict:
         return probe_foreign(self.root, "gsd-pi").to_dict()
+
+    def test_pre_planning_tracks_live_unit_then_next_action(self) -> None:
+        state = STATE.format(phase="pre-planning", blocker="None")
+        write(self.base / "STATE.md", state.replace("Execute T01 in S02.", "Plan milestone M002."))
+        lock = self.base / "auto.lock"
+        write(lock, json.dumps({"pid": os.getpid(), "unitType": "research-milestone", "unitId": "M002"}))
+        with patch.dict(os.environ, {"GSD_DAEMON_CONFIG": str(Path(self.tmp.name) / "config.json")}):
+            watcher = Watcher(Config(parents=[self.tmp.name], session_dirs=[]))
+        watcher.poll_once(scan_sessions=False)
+        self.assertEqual(next(iter(watcher.projects.values())).workflow["label"], "In research")
+
+        # A process can exit without removing its lock or changing any watched file.
+        with patch("gsd_daemon.gsd_pi._pid_alive", return_value=False):
+            watcher.poll_once(scan_sessions=False)
+        self.assertEqual(next(iter(watcher.projects.values())).workflow["label"], "In plan")
+
+        state = state.replace("Execute T01 in S02.", "Research milestone M002.")
+        write(self.base / "STATE.md", state)
+        write(lock, json.dumps({"pid": os.getpid(), "unitType": "plan-milestone", "unitId": "M002"}))
+        self.assertEqual(self.probe()["workflow"]["label"], "In plan")
+        lock.unlink()
+        self.assertEqual(self.probe()["workflow"]["label"], "In research")
+
+    def test_metrics_are_counted_once_and_folder_usage_stays_unassigned(self) -> None:
+        host_dir = Path(self.tmp.name) / "sessions"
+        for name, timestamp, prompt in (
+            ("old", "2025-01-01T00:00:00Z", "$gsd-path-define M002"),
+            ("unrelated", "2026-12-20T00:00:01Z", "Check the docs"),
+        ):
+            write(host_dir / f"{name}.jsonl", "\n".join(map(json.dumps, [
+                {"cwd": str(self.root), "type": "user", "message": {"content": prompt}},
+                {"type": "assistant", "timestamp": timestamp, "uuid": name,
+                 "message": {"model": "example", "usage": {"input_tokens": 100}}},
+            ])))
+        unit = {"type": "execute-task", "id": "M001/S01/T01", "model": "example",
+                "startedAt": 1797724800000, "finishedAt": 1797724802000, "cost": 1.23,
+                "tokens": {"input": 10, "output": 20, "cacheRead": 30, "cacheWrite": 40}}
+        write(self.base / "metrics.json", json.dumps({
+            "projectStartedAt": unit["startedAt"] - 1000,
+            "units": [unit, unit, dict(unit, id="M002", type="plan-milestone", cost=2.5)],
+        }))
+        with patch.dict(os.environ, {"GSD_DAEMON_CONFIG": str(Path(self.tmp.name) / "config.json")}):
+            watcher = Watcher(Config(parents=[self.tmp.name], session_dirs=[str(host_dir)]))
+        watcher.sessions.prices = {"example": {"input": 1}}
+        watcher.poll_once()
+        card = next(iter(watcher.projects.values()))
+        spend = card.spend
+        self.assertEqual({m["host"]: m["tokens"] for m in spend["models"]}, {"claude": 200, "gsd-pi": 200})
+        self.assertEqual((spend["turns"], spend["tokens_cached"], spend["duration_s"]), (4, 60, 4.0))
+        self.assertEqual(spend["milestones"], {
+            "M001": {"turns": 1, "tokens": 100, "cost": 1.23},
+            "M002": {"turns": 1, "tokens": 100, "cost": 2.5},
+        })
+        # The same index still gives an ordinary GSD Path card its legacy totals.
+        legacy = watcher.sessions.spend_for(str(self.root), [], "M002")
+        self.assertEqual(legacy["milestones"]["M002"]["tokens"], 200)
 
     def test_reads_the_database_and_state(self) -> None:
         self.make_db()

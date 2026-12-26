@@ -5,7 +5,7 @@ import threading
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from . import discovery, flavors, gitinfo, probe, sessions
+from . import discovery, flavors, gitinfo, gsd_pi, probe, sessions
 from .config import Config, resolve_config_path
 from .model import PATH_FLAVOR, ProjectStatus
 
@@ -74,7 +74,9 @@ class Watcher:
     @staticmethod
     def _cache_key(root: str, flavor: str, status: Optional[ProjectStatus]) -> Tuple[object, ...]:
         if flavor != PATH_FLAVOR:
-            return (probe.tree_mtime(flavors.state_dir(root, flavor), flavors.SKIP[flavor]),)
+            base = flavors.state_dir(root, flavor)
+            live_step = gsd_pi.live_unit_step(base) if flavor == "gsd-pi" else None
+            return (probe.tree_mtime(base, flavors.SKIP[flavor]), live_step)
         # The project install decides the workflow status and changes without
         # touching .project, and ship writes the member-close journal in the Git
         # common dir, so both are part of the cache key. Commit, dirty state,
@@ -95,7 +97,10 @@ class Watcher:
             return
         for status in current.values():
             try:
-                status.spend = self.sessions.spend_for(status.root, status.roadmap_milestones, _current_number(status))
+                status.spend = self.sessions.spend_for(
+                    status.root, status.roadmap_milestones, _current_number(status),
+                    gsd_pi=status.flavor == "gsd-pi",
+                )
             except Exception:
                 status.spend = None
 

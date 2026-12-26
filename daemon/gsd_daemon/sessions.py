@@ -6,6 +6,8 @@ Sources:
   gives one usage record per model response, ``task_started`` gives timing.
 - Claude Code transcripts (``~/.claude/projects/*/*.jsonl``): each assistant
   record carries ``message.model`` and ``message.usage``.
+- gsd-pi project ledgers (``.gsd/metrics.json``): completed units include their
+  own tokens and cost.
 
 Cost is tokens × a per-model price table (USD per million tokens) from the
 daemon config. A model without a price contributes tokens only.
@@ -203,6 +205,53 @@ def _read_head_cwd(path: Path) -> Optional[str]:
         return match.group(1)
 
 
+def _metric_number(value) -> bool:
+    return type(value) in (int, float) and 0 <= value < float("inf")
+
+
+def _gsd_pi_records(root: str, milestone_ids: set) -> List[dict]:
+    try:
+        ledger = json.loads((Path(root) / ".gsd" / "metrics.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    units = ledger.get("units") if isinstance(ledger, dict) else None
+    if not isinstance(units, list):
+        return []
+    by_unit: Dict[tuple, dict] = {}
+    for unit in units:
+        if not isinstance(unit, dict):
+            continue
+        kind, unit_id = unit.get("type"), unit.get("id")
+        start, finish = unit.get("startedAt"), unit.get("finishedAt")
+        if not all(isinstance(part, str) and part for part in (kind, unit_id)):
+            continue
+        # Bound timestamps to the range datetime can represent.
+        if not all(_metric_number(ts) and ts < 253402300799000 for ts in (start, finish)) or finish < start:
+            continue
+        key = (kind, unit_id, start)
+        previous = by_unit.get(key)
+        if previous is None or previous["finishedAt"] <= finish:
+            by_unit[key] = unit
+
+    records = []
+    for (kind, unit_id, start), unit in by_unit.items():
+        tokens = unit.get("tokens")
+        tokens = tokens if isinstance(tokens, dict) else {}
+        counts = {name: _num(value) for name, value in tokens.items() if _metric_number(value)}
+        model, cost = unit.get("model"), unit.get("cost")
+        milestone = unit_id.split("/", 1)[0]
+        records.append({
+            "host": "gsd-pi", "agent": f"gsd-pi {kind}", "model": model if isinstance(model, str) else None,
+            "at": _iso(start / 1000), "turn": f"gsd-pi:{kind}:{unit_id}:{start}",
+            "tokens_in": counts.get("input", 0) + counts.get("cacheWrite", 0),
+            "tokens_cached": counts.get("cacheRead", 0), "tokens_out": counts.get("output", 0),
+            "duration_s": (unit["finishedAt"] - start) / 1000,
+            "milestone": milestone if milestone in milestone_ids else None,
+            "reported_cost": cost if _metric_number(cost) else None,
+        })
+    return records
+
+
 class SessionIndex:
     """Incrementally parsed session files, keyed by path; only files whose cwd
     lies under a watched root are parsed in full."""
@@ -318,14 +367,20 @@ class SessionIndex:
         out.sort(key=lambda r: r.get("at") or "")
         return out
 
-    def spend_for(self, root: str, milestones: List[dict], current: Optional[str]) -> Optional[dict]:
+    def spend_for(self, root: str, milestones: List[dict], current: Optional[str], *,
+                  gsd_pi: bool = False) -> Optional[dict]:
         """Aggregate usage for a project.
 
         ``milestones`` are roadmap entries with ``number`` and optional
         ``manifest.shipped`` dates; a record dated on or before a shipped date
         belongs to the earliest such milestone, later records to ``current``.
+        For gsd-pi, only ledger units identify a milestone. Folder sessions
+        contribute to project totals without a milestone assignment.
         """
         records = self.records_for(root)
+        if gsd_pi:
+            records += _gsd_pi_records(root, {m["number"] for m in milestones})
+            records.sort(key=lambda r: r.get("at") or "")
         if not records:
             return None
         boundaries = sorted(
@@ -334,12 +389,14 @@ class SessionIndex:
         )
         totals = {"turns": 0, "prompts": set(), "tokens_in": 0, "tokens_cached": 0, "tokens_out": 0, "cost": 0.0, "priced": 0,
                   "duration_s": 0.0, "timed": 0}
-        models: Dict[str, dict] = {}
+        models: Dict[tuple, dict] = {}
         agents: Dict[str, dict] = {}
         by_milestone: Dict[str, dict] = {}
         unpriced: List[str] = []
         for entry in records:
-            cost = cost_for(self.prices, entry.get("model"), entry["tokens_in"], entry["tokens_cached"], entry["tokens_out"])
+            cost = entry.get("reported_cost")
+            if cost is None:
+                cost = cost_for(self.prices, entry.get("model"), entry["tokens_in"], entry["tokens_cached"], entry["tokens_out"])
             entry["cost"] = round(cost, 4) if cost is not None else None
             tokens = entry["tokens_in"] + entry["tokens_cached"] + entry["tokens_out"]
             totals["turns"] += 1
@@ -356,18 +413,21 @@ class SessionIndex:
             else:
                 totals["cost"] += cost
                 totals["priced"] += 1
-            model_slot = models.setdefault(entry.get("model") or "unknown", {"model": entry.get("model") or "unknown", "host": entry["host"], "turns": 0, "tokens": 0, "cost": 0.0, "priced": 0})
+            model = entry.get("model") or "unknown"
+            model_key = (entry["host"] if gsd_pi else None, model)
+            model_slot = models.setdefault(model_key, {"model": model, "host": entry["host"], "turns": 0, "tokens": 0, "cost": 0.0, "priced": 0})
             _add(model_slot, tokens, cost)
             agent_slot = agents.setdefault(entry["agent"], {"agent": entry["agent"], "models": [], "turns": 0, "tokens": 0, "cost": 0.0, "priced": 0})
             _add(agent_slot, tokens, cost, entry.get("duration_s"))
             if entry.get("model") and entry["model"] not in agent_slot["models"]:
                 agent_slot["models"].append(entry["model"])
-            day = (entry.get("at") or "")[:10]
-            number = current
-            for shipped, candidate in boundaries:
-                if day and day <= shipped:
-                    number = candidate
-                    break
+            number = entry.get("milestone") if gsd_pi else current
+            if not gsd_pi:
+                day = (entry.get("at") or "")[:10]
+                for shipped, candidate in boundaries:
+                    if day and day <= shipped:
+                        number = candidate
+                        break
             if number:
                 _add(by_milestone.setdefault(number, {"turns": 0, "tokens": 0, "cost": 0.0, "priced": 0}), tokens, cost)
         return {
