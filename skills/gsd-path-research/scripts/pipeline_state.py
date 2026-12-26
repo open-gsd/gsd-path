@@ -1860,11 +1860,6 @@ def transition_state(
         )
     with _state_lock(project):
         state, text, path = load_state(resolved, project_dir)
-        if project_dir == ".project" and state.phase == "plan":
-            pending = _git_path(resolved, CHECKPOINT_JOURNAL_NAME)
-            if pending.exists() and _read_json(pending).get("kind") == "plan-draft":
-                raise PipelineStateError(
-                    "finish the draft with pipeline_state.py resume-checkpoint --repo <root> before changing STATE")
         before, after, rendered = _render_transition(
             state,
             text,
@@ -1873,6 +1868,12 @@ def transition_state(
             event,
             project_dir,
         )
+        if (project_dir == ".project" and state.phase == "plan"
+                and _run_git(resolved, "rev-parse", "--git-dir", check=False).returncode == 0):
+            pending = _git_path(resolved, CHECKPOINT_JOURNAL_NAME)
+            if pending.exists() and _read_json(pending).get("kind") == "plan-draft":
+                raise PipelineStateError(
+                    "finish the draft with pipeline_state.py resume-checkpoint --repo <root> before changing STATE")
         target = after.branch if state.phase == "shipped" and after.phase in {"inspect", "define"} else None
         recovery_context = _build_recovery().context(
             resolved, text, next_branch=target) if project_dir == ".project" else None
