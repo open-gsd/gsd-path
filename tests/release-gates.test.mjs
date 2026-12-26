@@ -62,7 +62,11 @@ for (const event of ['pull_request', 'push']) {
     if (event === 'push') assert.deepEqual(triggers.push.branches, ['main']);
     const ci = workflow('ci');
     assert.ok(Object.hasOwn(ci.on, event));
-    assert.ok(ci.jobs.verify.steps.some(step => step.run === 'npm run verify' && !step.if));
+    const suites = ci.jobs.verify.steps.find(step => step.run === 'node scripts/dev/py.mjs -m tests.ci_shard 0 1 --node');
+    assert.ok(suites, 'verify runs every Node and Python test');
+    assert.equal(suites.if, undefined);
+    assert.equal(suites['continue-on-error'], undefined);
+    assert.ok(ci.jobs.verify.steps.some(step => step.run === 'npm run test:sync' && !step['continue-on-error']));
   });
 }
 

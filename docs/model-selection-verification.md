@@ -33,7 +33,7 @@ changed known inherited identity, and lost pinning on a newly built attempt.
   — 195 tests passed, 441.048 seconds.
 - `npm test` — 152 tests passed; raw output:
   `/tmp/gsd-model-selection-node-tests.log`.
-- `python3 -B -m unittest tests.test_model_policy tests.test_dispatch_driver.DispatchDriverTests.test_question_blocks_until_answered_then_redispatches_the_same_isolate tests.test_dispatch_driver.DispatchDriverTests.test_panel_named_family_runs_merges_and_checkpoints_with_the_review tests.test_dispatch_driver.DispatchDriverTests.test_panel_resumes_missing_family_and_pending_cleanup`
+- `python3 -B -m unittest tests.test_model_policy tests.test_dispatch_driver.DispatchDriverRoundTests.test_question_blocks_until_answered_then_redispatches_the_same_isolate tests.test_dispatch_driver_panel.DispatchDriverRecoveryTests.test_panel_named_family_runs_merges_and_checkpoints_with_the_review tests.test_dispatch_driver_panel.DispatchDriverPanelTests.test_panel_resumes_missing_family_and_pending_cleanup`
   — 23 tests passed after source restoration and final integration changes,
   37.491 seconds. Raw output: `/tmp/gsd-model-selection-final-tests.log`.
 - `python3 -B scripts/sync_skill_resources.py --check` — 401 resources matched.
@@ -124,13 +124,13 @@ One focused verification command after restoring all fixes:
 ```sh
 python3 -B -m unittest \
   tests.test_model_policy tests.test_review_panel \
-  tests.test_dispatch_driver.DispatchDriverTests.test_parallel_round_lands_both_tasks_and_retires_isolates \
-  tests.test_dispatch_driver.DispatchDriverTests.test_serial_rounds_reproduce_in_the_sidecar_and_unlock_dependents \
-  tests.test_dispatch_driver.DispatchDriverTests.test_question_blocks_until_answered_then_redispatches_the_same_isolate \
-  tests.test_dispatch_driver.DispatchDriverTests.test_round_stops_at_the_wave_boundary \
-  tests.test_dispatch_driver.DispatchDriverTests.test_review_refuses_verify_only_and_unlanded_waves \
-  tests.test_dispatch_driver.DispatchDriverTests.test_panel_named_family_runs_merges_and_checkpoints_with_the_review \
-  tests.test_dispatch_driver.DispatchDriverTests.test_panel_resumes_missing_family_and_pending_cleanup
+  tests.test_dispatch_driver.DispatchDriverRoundTests.test_parallel_round_lands_both_tasks_and_retires_isolates \
+  tests.test_dispatch_driver.DispatchDriverRoundTests.test_serial_rounds_reproduce_in_the_sidecar_and_unlock_dependents \
+  tests.test_dispatch_driver.DispatchDriverRoundTests.test_question_blocks_until_answered_then_redispatches_the_same_isolate \
+  tests.test_dispatch_driver.DispatchDriverRoundTests.test_round_stops_at_the_wave_boundary \
+  tests.test_dispatch_driver_review.DispatchDriverReviewRepairTests.test_review_refuses_verify_only_and_unlanded_waves \
+  tests.test_dispatch_driver_panel.DispatchDriverRecoveryTests.test_panel_named_family_runs_merges_and_checkpoints_with_the_review \
+  tests.test_dispatch_driver_panel.DispatchDriverPanelTests.test_panel_resumes_missing_family_and_pending_cleanup
 ```
 
 Result: **60 tests passed in 71.198 seconds**. The new tests prove real sibling
@@ -174,12 +174,12 @@ Focused GREEN command after all fixes and resource sync:
 ```sh
 python3 -B -m unittest \
   tests.test_model_policy \
-  tests.test_dispatch_driver.DispatchDriverTests.test_review_deep_runs_both_lenses \
-  tests.test_dispatch_driver.DispatchDriverTests.test_review_resumes_only_missing_deep_lens \
-  tests.test_dispatch_driver.DispatchDriverTests.test_question_blocks_until_answered_then_redispatches_the_same_isolate \
-  tests.test_dispatch_driver.DispatchDriverTests.test_interrupted_redispatch_preserves_the_answer_for_retry \
-  tests.test_dispatch_driver.DispatchDriverTests.test_serial_rounds_reproduce_in_the_sidecar_and_unlock_dependents \
-  tests.test_dispatch_driver.DispatchDriverTests.test_panel_resumes_missing_family_and_pending_cleanup \
+  tests.test_dispatch_driver_review.DispatchDriverReviewTests.test_review_deep_runs_both_lenses \
+  tests.test_dispatch_driver_review.DispatchDriverReviewTests.test_review_resumes_only_missing_deep_lens \
+  tests.test_dispatch_driver.DispatchDriverRoundTests.test_question_blocks_until_answered_then_redispatches_the_same_isolate \
+  tests.test_dispatch_driver.DispatchDriverRoundTests.test_interrupted_redispatch_preserves_the_answer_for_retry \
+  tests.test_dispatch_driver.DispatchDriverRoundTests.test_serial_rounds_reproduce_in_the_sidecar_and_unlock_dependents \
+  tests.test_dispatch_driver_panel.DispatchDriverPanelTests.test_panel_resumes_missing_family_and_pending_cleanup \
   tests.test_dispatch_driver.DispatchDriverTests.test_skeptics_run_once_per_locator_and_fix_tasks_batches_what_stands
 ```
 
@@ -219,10 +219,10 @@ Focused GREEN command after all changes and resource sync:
 ```sh
 python3 -B -m unittest \
   tests.test_model_policy.DispatchPolicyTests.test_rejected_review_lens_does_not_stop_independent_lens \
-  tests.test_dispatch_driver.DispatchDriverTests.test_review_resumes_only_missing_deep_lens \
-  tests.test_dispatch_driver.DispatchDriverTests.test_review_recovers_validated_collection_after_interruption \
-  tests.test_dispatch_driver.DispatchDriverTests.test_review_rejects_changed_inputs_after_pass \
-  tests.test_dispatch_driver.DispatchDriverTests.test_review_rejects_changed_or_missing_collected_artifact
+  tests.test_dispatch_driver_review.DispatchDriverReviewTests.test_review_resumes_only_missing_deep_lens \
+  tests.test_dispatch_driver_review.DispatchDriverReviewTests.test_review_recovers_validated_collection_after_interruption \
+  tests.test_dispatch_driver_review.DispatchDriverReviewTests.test_review_rejects_changed_inputs_after_pass \
+  tests.test_dispatch_driver_review.DispatchDriverReviewTests.test_review_rejects_changed_or_missing_collected_artifact
 ```
 
 The extended regression checks altered collected content, an unrelated file,

@@ -1,54 +1,63 @@
 import io
-import json
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from tests import ci_shard
 
+ONE_TEST = "import os, time, unittest\nclass T(unittest.TestCase):\n    def test_a(self): {}\n"
+
 
 class CiShardTests(unittest.TestCase):
-    def test_windows_timings_balance_seven_shards(self):
-        measured = json.loads(Path(__file__).with_name('windows_ci_seconds.json').read_text())
-        shards = [ci_shard.modules(index, 7) for index in range(7)]
-        self.assertEqual(sorted(name for shard in shards for name in shard), ci_shard.modules())
-        loads = [sum(measured.get(name, ci_shard.DEFAULT) for name in shard) for shard in shards]
-        # The longest module is the lower bound; permit the measured Node
-        # step (263 seconds), which runs before Python on shard zero.
-        loads[0] += 263
-        self.assertLessEqual(max(loads), max(measured.values()) + 263)
+    def run_files(self, **files):
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output:
+            for name, text in files.items():
+                Path(directory, f"{name}.py").write_text(text, encoding="utf-8")
+            code = ci_shard.run([f"{name}.py" for name in files], Path(directory))
+        return code, output.getvalue()
 
-    def test_shards_partition_every_test_module(self):
-        names = ci_shard.modules()
-        self.assertIn("test_ci_shard.py", names)
-        shards = [ci_shard.modules(index, 4) for index in range(4)]
-        self.assertEqual(sorted(name for shard in shards for name in shard), names)
-        self.assertEqual(sum(len(shard) for shard in shards), len(set(names)))
-        self.assertTrue(all(shards))
-        # The slowest shard sets CI wall time; keep it near the average load.
-        loads = [sum(ci_shard.SECONDS.get(name, ci_shard.DEFAULT) for name in shard) for shard in shards]
-        self.assertLessEqual(max(loads), 1.2 * sum(loads) / len(loads))
+    def assert_red(self, text, reason):
+        """The bad file fails the run, next to a good one, and its output is shown."""
+        code, output = self.run_files(test_good=ONE_TEST.format("print('good')"), test_bad="print('bad')\n" + text)
+        self.assertEqual(code, 1, output)
+        self.assertIn(f"test_bad.py: FAILED ({reason}", output)
+        self.assertIn("test_good.py: ok", output)
+        self.assertIn("\nbad", output)
 
-    def test_run_fails_when_any_module_fails_and_reports_each_duration(self):
-        # Two start directories: a loader reused across discoveries keeps the first top-level dir.
-        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
-            ok, bad = Path(first), Path(second)
-            (ok / "test_shard_probe_ok.py").write_text(
-                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n", encoding="utf-8")
-            (bad / "test_shard_probe_bad.py").write_text(
-                "import unittest\nclass T(unittest.TestCase):\n    def test_bad(self): self.fail('x')\n",
-                encoding="utf-8")
-            output = io.StringIO()
-            with redirect_stdout(output), redirect_stderr(io.StringIO()):
-                self.assertEqual(ci_shard.run(["test_shard_probe_ok.py"], ok), 0)
-                self.assertEqual(ci_shard.run(["test_shard_probe_bad.py"], bad), 1)
-            self.assertIn("test_shard_probe_bad.py", output.getvalue())
+    def test_every_test_file_lands_in_exactly_one_shard(self):
+        # Nested files count too: no shard would run a file below another directory.
+        files = sorted(path.name for path in ci_shard.TESTS.rglob("test*.py"))
+        self.assertIn("test_ci_shard.py", files)
+        shards = [ci_shard.units(index, 7, node=True) for index in range(7)]
+        self.assertEqual(sorted(name for shard in shards for name in shard), sorted([ci_shard.NODE, *files]))
+        self.assertEqual(sorted(ci_shard.units()), files)
+        for index, total in ((7, 7), (-1, 7)):
+            with self.assertRaises(SystemExit):
+                ci_shard.units(index, total)
 
-    def test_rejects_an_index_outside_the_shard_count(self):
-        for index, total in ((4, 4), (-1, 4)):
-            with self.subTest(index=index), self.assertRaises(SystemExit):
-                ci_shard.modules(index, total)
+    def test_passing_and_skipped_files_are_green(self):
+        code, output = self.run_files(
+            test_good=ONE_TEST.format("print('good')"), test_skip="import unittest\nraise unittest.SkipTest('no')\n")
+        self.assertEqual(code, 0, output)
+
+    def test_a_silent_early_exit_is_red(self):
+        reason = "exit code 0, but"
+        self.assert_red("import os\nos._exit(0)\n", reason)
+        self.assert_red(ONE_TEST.format("os._exit(0)"), reason)
+
+    def test_a_file_without_tests_is_red(self):
+        self.assert_red("", "")
+
+    def test_a_failing_file_is_red(self):
+        self.assert_red(ONE_TEST.format("self.fail('x')"), "exit code 1")
+
+    def test_a_timeout_is_red(self):
+        with mock.patch.object(ci_shard, "TIMEOUT", 1):
+            code, output = self.run_files(test_slow=ONE_TEST.format("time.sleep(60)"))
+        self.assertEqual(code, 1, output)
+        self.assertIn("test_slow.py: FAILED (no result after 1 seconds)", output)
 
 
 if __name__ == "__main__":

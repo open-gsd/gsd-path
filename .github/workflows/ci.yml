@@ -6,13 +6,15 @@ on:
       - main
   pull_request:
 
+# A new push cancels the older run of the same pull request, never a run of main.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -29,17 +31,23 @@ jobs:
         run: npm ci
       - name: Check prerequisites
         run: npm run check:prereqs
-      - name: Verify (offline gate)
-        run: npm run verify
+      - name: Save bytecode for the helpers
+        run: node scripts/dev/py.mjs -m compileall -q --invalidation-mode checked-hash scripts skills
+      # The same suites as `npm run verify`, several test processes at a time.
+      - name: Node and Python tests
+        run: node scripts/dev/py.mjs -m tests.ci_shard 0 1 --node
+      - name: Skill resource sync
+        if: ${{ !cancelled() }}
+        run: npm run test:sync
       - name: Verify npm package packs cleanly
         if: matrix.node-version == '20'
         run: npm pack --dry-run --json > /dev/null
 
   windows:
-    # Measured Windows Python work: 135.5 minutes; longest module: 19.6.
-    # ceil(135.5 / 19.6) = 7 shards, keeping each module isolated.
+    # Balanced with tests/windows_ci_seconds.json; see TEST_ENVIRONMENT.md.
     name: windows (${{ matrix.python-version }}, shard ${{ matrix.shard }})
     runs-on: windows-latest
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -83,15 +91,13 @@ jobs:
         run: npm ci
       - name: Check prerequisites
         run: npm run check:prereqs
+      - name: Save bytecode for the helpers
+        run: node scripts/dev/py.mjs -m compileall -q --invalidation-mode checked-hash scripts skills
       # The same suites as `npm run verify`, split so each reports even when
       # another fails. No PYTHONUTF8: encoding defaults must not decide results.
-      # Node tests and the sync check are fast, so shard 0 alone runs them.
-      - name: Node tests
-        if: matrix.shard == 0
-        run: npm test
-      - name: Python tests
-        if: ${{ !cancelled() }}
-        run: node scripts/dev/py.mjs -m tests.ci_shard ${{ matrix.shard }} 7
+      # One shard also runs the Node tests; shard 0 runs the fast sync check.
+      - name: Node and Python tests
+        run: node scripts/dev/py.mjs -m tests.ci_shard ${{ matrix.shard }} 7 --node
       - name: Skill resource sync
         if: ${{ !cancelled() && matrix.shard == 0 }}
         run: npm run test:sync
