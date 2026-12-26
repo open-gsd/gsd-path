@@ -30,6 +30,10 @@ tasks in this wave as the rubric. For each task:
    the diff cannot check the criterion. Never use the primary worktree
    or branch tip as task evidence. Do not create or remove Git worktrees
    yourself.
+   A task that the owner withdrew after it landed keeps its section. Its
+   criteria bind nobody: judge the code that is there now, removed or kept,
+   against the owner's ruling in its Log. A task withdrawn before it landed
+   has no section.
 4. Mark `pass` or `fail`. Before the evidence separator (` — `), name the
    criterion (see Review file format below): copy the complete task
    acceptance or interface criterion verbatim, or — on a `pass` line only —

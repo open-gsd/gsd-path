@@ -275,7 +275,9 @@ def validate_review_backup(repo: Path, recovery: dict, directory: Path) -> None:
     for path in state._run_git(repo, "ls-tree", "-r", "--name-only", "-z",
                                recovery["base"], "--", ".project/review").stdout.split("\0"):
         if path:
-            expected[str(Path(path).relative_to(".project/review"))] = checkpoint_runtime()._git_text_at(repo, recovery["base"], path)
+            text = checkpoint_runtime()._git_text_at(repo, recovery["base"], path)
+            # The backup is read with translated line ends, so the recorded text needs the same.
+            expected[str(Path(path).relative_to(".project/review"))] = text.replace("\r\n", "\n").replace("\r", "\n")
     actual = {str(path.relative_to(directory)): path.read_text(encoding="utf-8")
               for path in directory.rglob("*")
               if path.is_file() and not state._common.is_ignored_junk(path)} if directory.exists() else {}

@@ -9,134 +9,6 @@ from scripts import discussion_validate
 from scripts.archive_milestone import ArchiveError
 
 
-class ValidateWaveReviewSupersededTest(unittest.TestCase):
-    TASKS = [("T001", "Deactivate installed systems")]
-    CRITERIA = [("SC1", "A dispatcher can deactivate a system.")]
-
-    def setUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory()
-        self.path = Path(self.temporary.name) / "wave-1.cycle1.md"
-
-    def tearDown(self) -> None:
-        self.temporary.cleanup()
-
-    def write(self, text: str) -> None:
-        self.path.write_text(text, encoding="utf-8")
-
-    def review(
-        self,
-        *,
-        wave_verdict: str,
-        task_verdict: str,
-        coverage_heading: str,
-        marker: str,
-    ) -> str:
-        return "\n".join(
-            [
-                "# Review — wave 1, cycle 1",
-                "",
-                f"Wave verdict: {wave_verdict}",
-                "Cycle: 1",
-                "Depth: full",
-                "Tasks reviewed: 1",
-                "",
-                f"## T001 — Deactivate installed systems: {task_verdict}",
-                "",
-                f"- {marker} Relation manager deactivate action checked at app/Example.php:12 with the recorded Verify output.",
-                "",
-                "## Intent coverage",
-                "",
-                coverage_heading,
-                f"- {marker} Evidence recorded in tests/Feature/ExampleTest.php:40 from the recorded Verify run.",
-                "",
-            ]
-        )
-
-    def test_superseded_blocked_cycle_skips_criterion_text_match(self) -> None:
-        self.write(
-            self.review(
-                wave_verdict="blocked",
-                task_verdict="fail",
-                coverage_heading="### SC1 — deactivate (paraphrased): fail",
-                marker="❌",
-            )
-        )
-        self.assertEqual(
-            list(
-                discussion_validate.validate_wave_review(
-                    self.path,
-                    self.TASKS,
-                    self.CRITERIA,
-                    "full",
-                    is_last_cycle=False,
-                )
-            ),
-            ["fail"],
-        )
-
-    def test_last_cycle_still_requires_exact_criterion_text(self) -> None:
-        self.write(
-            self.review(
-                wave_verdict="blocked",
-                task_verdict="fail",
-                coverage_heading="### SC1 — deactivate (paraphrased): fail",
-                marker="❌",
-            )
-        )
-        with self.assertRaises(ArchiveError):
-            discussion_validate.validate_wave_review(
-                self.path, self.TASKS, self.CRITERIA, "full"
-            )
-
-    def test_verbatim_heading_keeps_marker_comments_inside_code_spans(self) -> None:
-        # A criterion quoting a Path marker comment as inline code is text,
-        # not markup: the verbatim heading binds at completion too (#548).
-        criteria = [
-            (
-                "SC1",
-                "`AGENTS.md` points outside `<!-- gsd-path:begin -->` to "
-                "`<!-- gsd-path:end -->`.",
-            )
-        ]
-        self.write(
-            self.review(
-                wave_verdict="pass",
-                task_verdict="pass",
-                coverage_heading=(
-                    "### SC1 — `AGENTS.md` points outside `<!-- gsd-path:begin -->` "
-                    "to `<!-- gsd-path:end -->`.: pass"
-                ),
-                marker="✅",
-            )
-        )
-        self.assertEqual(
-            list(
-                discussion_validate.validate_wave_review(
-                    self.path, self.TASKS, criteria, "full"
-                )
-            ),
-            ["pass"],
-        )
-
-    def test_superseded_cycle_still_checks_task_headings(self) -> None:
-        self.write(
-            self.review(
-                wave_verdict="blocked",
-                task_verdict="fail",
-                coverage_heading="### SC1 — x: fail",
-                marker="❌",
-            ).replace("## T001 — Deactivate installed systems", "## T009 — Something else")
-        )
-        with self.assertRaises(ArchiveError):
-            discussion_validate.validate_wave_review(
-                self.path,
-                self.TASKS,
-                self.CRITERIA,
-                "full",
-                is_last_cycle=False,
-            )
-
-
 class ReviewCycleCountsSupersededTest(unittest.TestCase):
     def make_project(self, project: Path, depth: str) -> None:
         for directory in ("intent", "plan", "tasks", "review"):
@@ -250,7 +122,7 @@ Depth: {depth}
     def test_deep_latest_cycle_requires_every_gate_and_task_to_pass(self) -> None:
         cases = (
             (("blocked", "pass"), ("pass", "pass"), "last review cycle"),
-            (("pass", "pass"), ("fail", "pass"), "failed task"),
+            (("pass", "pass"), ("fail", "pass"), "Wave verdict is pass while a task failed"),
         )
         for last_verdicts, task_verdicts, expected_error in cases:
             with self.subTest(last_verdicts=last_verdicts, task_verdicts=task_verdicts), tempfile.TemporaryDirectory() as directory:
@@ -264,34 +136,43 @@ Depth: {depth}
                 with self.assertRaisesRegex(ArchiveError, expected_error):
                     discussion_validate.review_cycle_counts(project)
 
-    def test_superseded_passing_lens_still_checks_structure_and_evidence(self) -> None:
+    def test_content_of_a_superseded_cycle_is_history(self) -> None:
+        # Only the last cycle is judged. The same fault there is refused.
+        task = "## T001 — demo: pass"
+        evidence = "- ✅ demo works — evidence recorded in tests/ExampleTest.py:14 from the Verify output."
         cases = (
-            (
-                "task-heading",
-                "## T001 — demo: pass",
-                "## T009 — unrelated: pass",
-                "tasks and titles do not match",
-            ),
-            (
-                "evidence",
-                "- ✅ demo works — evidence recorded in tests/ExampleTest.py:14 from the Verify output.",
-                "- no evidence",
-                "lacks non-placeholder evidence",
-            ),
+            ("task-heading", task, "## T009 — unrelated: pass", "must review exactly T001"),
+            ("evidence", evidence, "- no evidence", "task T001 lacks pass evidence"),
+            ("criterion", "### SC1 — demo works: pass", "### SC1 — demo paraphrased: pass", "SC1 heading text differs"),
+            ("depth", "Depth: deep", "Depth: full", "Depth does not match PLAN.md"),
         )
         for name, original, replacement, expected_error in cases:
             with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
                 project = Path(directory)
                 reviews = self.write_deep_cycles(project, ("pass", "blocked"))
-                passing_lens = reviews[0]
-                passing_lens.write_text(
-                    passing_lens.read_text(encoding="utf-8").replace(
-                        original, replacement
-                    ),
-                    encoding="utf-8",
-                )
-                with self.assertRaisesRegex(ArchiveError, expected_error):
-                    discussion_validate.review_cycle_counts(project)
+                for review, refused in ((reviews[0], None), (reviews[2], expected_error)):
+                    text = review.read_text(encoding="utf-8")
+                    self.assertIn(original, text)
+                    review.write_bytes(text.replace(original, replacement).encode("utf-8"))
+                    if refused is None:
+                        self.assertEqual(discussion_validate.review_cycle_counts(project), [2])
+                    else:
+                        with self.assertRaisesRegex(ArchiveError, refused):
+                            discussion_validate.review_cycle_counts(project)
+
+    def test_verbatim_heading_keeps_marker_comments_inside_code_spans(self) -> None:
+        # A criterion quoting a Path marker comment as inline code is text,
+        # not markup: the verbatim heading binds at completion too (#548).
+        criterion = "`AGENTS.md` points outside `<!-- gsd-path:begin -->` to `<!-- gsd-path:end -->`."
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            self.make_project(project, "full")
+            review = self.write_cycle_review(project, cycle=1, depth="full", wave_verdict="pass")
+            for path in (project / "intent/INTENT.md", review):
+                text = path.read_text(encoding="utf-8")
+                path.write_bytes(text.replace("1. demo works", f"1. {criterion}")
+                                 .replace("SC1 — demo works", f"SC1 — {criterion}").encode("utf-8"))
+            self.assertEqual(discussion_validate.review_cycle_counts(project), [1])
 
     def test_later_cycle_supersedes_a_pass_cycle(self) -> None:
         # Issue #437: a pass cycle with SC headings out of order cannot close the
@@ -553,7 +434,7 @@ Review depth: full
                     self.assertEqual(discussion_validate.review_cycle_counts(project), [])
                 else:
                     with self.assertRaisesRegex(
-                        ArchiveError, "review cycle waves do not match PLAN.md"
+                        ArchiveError, "wave 1 has no review cycle"
                     ):
                         discussion_validate.review_cycle_counts(project)
 

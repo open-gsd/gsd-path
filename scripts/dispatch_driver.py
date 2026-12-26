@@ -1051,6 +1051,12 @@ def wave_tasks(primary: Path, project_dir: str, wave: int, receipt: Dict[str, ob
         text = (primary / str(task["task"])).read_text(encoding="utf-8")
         if contracts._task_wave(text, str(task.get("task_id"))) != wave:
             continue
+        if task.get("status") == "withdrawn" and task["verdict"] == "none":
+            # An older pinned gate has no withdrawn_landing and heads no withdrawn task.
+            landing = getattr(contracts, "withdrawn_landing", lambda *_: None)(primary, str(task["task"]))
+            if landing:
+                tasks.append({**task, **landing})
+            continue
         if task["verdict"] not in ("recovered", "attested"):
             raise DriverStop(f"task {task.get('task_id')} has no proven landing: {task['verdict']}", recover=task)
         tasks.append(task)
@@ -1635,6 +1641,9 @@ def review_brief(state: Dict[str, object], options: argparse.Namespace, primary:
     for task in tasks:
         lines.append(f"- {task['task_id']}: {primary / str(task['task'])} — base {task['base']}, "
                      f"landing commit {task['commit']}")
+        if task.get("status") == "withdrawn":
+            lines.append(f"  The owner withdrew {task['task_id']} after it landed. Head it too. Its acceptance criteria "
+                         "bind nobody; judge what is in the code now, removed or kept, against the owner's ruling in its Log.")
     if previous is not None:
         lines.append(f"Previous cycle review to re-check: {previous}")
         lines.append("Re-check repaired failures and affected passes only. "
@@ -1704,9 +1713,11 @@ class Review:
         final_scope = depth == "full" and lane == "quick" and contracts._plan_waves(plan_text)[1] == [1]
         earlier = (review_findings.review_paths(self.primary / self.project_dir, self.wave, self.cycle - 1, depth)
                    if self.cycle > 1 else {})
-        for previous in earlier.values():
-            if not previous.is_file():
-                raise DriverStop(f"previous cycle review is missing: {previous}")
+        present = {key: previous for key, previous in earlier.items() if previous.is_file()}
+        # An incomplete cycle must not stop the next one, which is the way out of it.
+        if earlier and not present:
+            raise DriverStop(f"previous cycle review is missing: {next(iter(earlier.values()))}")
+        earlier = present
         base = base or isolation.current_sha(self.primary)
         self.receipt["base"] = base
         for key, relative in lenses.items():

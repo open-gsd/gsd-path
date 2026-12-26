@@ -642,7 +642,7 @@ archive: null
 
     def test_pending_task_cannot_depend_on_a_withdrawn_task(self) -> None:
         base, task_file = self.prepare_in_progress_task()
-        self.withdraw_task(task_file, "owner ruling")
+        self.withdraw_task(task_file, "owner ruling: drop it")
         self.write_plan(
             (
                 (("T001", "Implement feature", (), ("app.py",)),),
@@ -688,7 +688,7 @@ archive: null
         current = (self.repo / task_file).read_text(encoding="utf-8")
         (self.repo / task_file).write_bytes(
             current.replace("status: done", "status: withdrawn")
-            .replace("## Log", '## Log\n\n- Withdrawn — 2026-10-26: "owner ruling"')
+            .replace("## Log", '## Log\n\n- Withdrawn — 2026-10-26: "owner ruling: drop it"')
             .encode("utf-8")
         )
         self.commit_all("withdraw T001")
@@ -700,7 +700,7 @@ archive: null
 
     def test_withdrawn_only_wave_is_not_stalled_inventory(self) -> None:
         _, task_file = self.prepare_in_progress_task()
-        self.withdraw_task(task_file, "owner ruling")
+        self.withdraw_task(task_file, "owner ruling: drop it")
 
         result, payload = self.cli("ready")
 

@@ -288,7 +288,8 @@ raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())
             self.assertEqual(json.loads(before)["execution"]["exit_code"], 0)
             self.assertIn("verified in", json.loads(before)["execution"]["stdout"])
 
-    def fixture(self, root, surface=False, lane_line="Lane: quick", edges="", evidence="hello.py output"):
+    def fixture(self, root, surface=False, lane_line="Lane: quick", edges="", evidence="hello.py output",
+                named="CLI"):
         helper = test_handoffs.HandoffValidationTests()
         helper.write_plan_handoff(root)
         if surface:
@@ -330,7 +331,7 @@ Walkthrough:
         text = wave.read_text(encoding="utf-8").replace("Wave verdict: pass", f"Reviewed HEAD: {reviewed}\nReview scope: final\nWave verdict: pass")
         if surface:
             text = text.replace("- ✅ hello.py output", f"""- ✅ {evidence}
-- **Surface**: CLI
+- **Surface**: {named}
 - **Check**: `python3 hello.py`
 - **Observed**: hello followed by newline""")
         wave.write_bytes(text.encode("utf-8"))
@@ -422,11 +423,8 @@ Walkthrough:
         ):
             with self.subTest(surface=named), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                _, wave = self.fixture(root, surface=True)
-                wave.write_bytes(wave.read_text(encoding="utf-8").replace("- **Surface**: CLI", f"- **Surface**: {named}").encode("utf-8"))
+                _, wave = self.fixture(root, surface=True, named=named)
                 before = wave.read_bytes()
-                git(root, "add", str(wave.relative_to(root)))
-                git(root, "commit", "-qm", "record surface state in wave evidence")
                 test_handoffs.HandoffValidationTests().write_final_review(root)
                 (root / ".project/review/FINAL.md").unlink()
                 head = git_output(root, "rev-parse", "HEAD")

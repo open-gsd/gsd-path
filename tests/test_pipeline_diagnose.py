@@ -195,7 +195,7 @@ class PipelineDiagnoseTests(unittest.TestCase):
                     self.assertEqual(len(findings), 1)
                     self.assertEqual(findings[0]["severity"], "stuck")
                     self.assertIn(
-                        "review cycle waves do not match PLAN.md", findings[0]["evidence"]
+                        "wave 2 has no review cycle", findings[0]["evidence"]
                     )
 
     def test_diagnose_names_a_blocked_review_holding_completion(self) -> None:

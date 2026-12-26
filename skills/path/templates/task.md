@@ -18,7 +18,7 @@ task_branch: null   # orchestrator-owned: gsd-path-task/<id> while parallel; nul
 # supersedes: [<task id>]  # only when INTENT requires it: earlier-wave tasks whose behavior this task replaces; retires their Verify
 # Withdrawn — <YYYY-MM-DD>: "<owner ruling verbatim>"  # only in the Log, only
 #   after an owner ruling: status: withdrawn keeps the id in inventory with no
-#   dispatch and no landing; the citation line is mandatory or the gate fails (#483)
+#   dispatch and no landing; the citation line with the owner's real words is mandatory or the gate fails (#483)
 files:              # every file this task may touch — dispatch checks overlap
   - <path>
 ---

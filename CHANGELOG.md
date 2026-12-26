@@ -46,9 +46,11 @@ test-only changes are not listed; the Git history has them.
 - Read every origin ref a status check needs with one batched `git ls-remote` instead of six serial round trips, keeping `status` inside the app's probe budget on wide-area origins.
 - Start the dispatch driver in a project that pins an older runtime, such as 1.7.1. The reload stopped with an import error because an older runtime uses a name that the installed archive helper dropped.
 - Refuse a task title with a placeholder, such as `<v>` outside backticks, at the plan gate, while the title can still be corrected. Build completion and archive refuse only a title that is nothing but a placeholder, so a landed title such as `Name the version <v>.<n>` no longer blocks the milestone.
-- Complete and archive a milestone that has a wave with only withdrawn tasks, or an earlier review that names a task the owner withdrew later. A withdrawal still needs the owner's words.
-- Judge a wave by its last review cycle. An earlier cycle with its tasks out of order, or an earlier cycle that passed, no longer blocks completion. The last cycle must still pass every check.
-- Complete a wave whose new review is numbered after a cycle that a build recovery set aside. The recovery backup must match Git. The wave gate now refuses any other missing cycle, before completion does.
+- Use one check for "is this wave reviewed?" in the driver, the wave gate, completion and the archive, so a review that one accepts is no longer refused by the other. The last cycle must pass every check by itself; the content of earlier cycles is history and no longer blocks completion.
+- Refuse completion when a file of a wave changed after its last review, or when a recorded review was edited, replaced or deleted. The landing of a later wave does not count as such a change. Each refusal names the command that solves it.
+- Complete and archive a milestone that has a wave with only tasks withdrawn before they landed. A task withdrawn after it landed needs a review made after the withdrawal, because its code can still be there. A withdrawal needs the owner's real words; blank or template text is refused.
+- Complete a wave whose new review is numbered after a cycle that a build recovery set aside. The STATE.md Log must name that recovery, and its backup must match Git completely. The wave gate refuses any other missing cycle, before completion does.
+- Review a wave with `dispatch_driver.py review` when one of its tasks was withdrawn before it landed, or when the previous cycle lacks one lens.
 
 ## [1.7.1] - 2026-10-31
 

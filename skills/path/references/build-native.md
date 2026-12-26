@@ -711,5 +711,6 @@ dispatch contract and perform steps 1–5 by hand.
 
 Run `python3 <absolute dispatch_driver.py> complete --repo <absolute primary>`
 even when the coders used native child tools. Follow the build skill's Completion
-handoff. The runtime owns landing evidence, transition, and checkpoint; ship owns
+handoff. When it refuses a review, run the command that it names, then
+`complete` again; a recorded review file is never edited. The runtime owns landing evidence, transition, and checkpoint; ship owns
 project Verify. Never repeat a proven operation in a manual sequence.
