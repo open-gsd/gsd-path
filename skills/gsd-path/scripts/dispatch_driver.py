@@ -698,6 +698,7 @@ def coder_sidecar(primary: Path, state: Dict[str, object]) -> Iterator[Path]:
     isolate was recreated. The file has content only while a `verify` claims the sidecar, so
     content without a lock holder means a hard kill: the next `verify` removes what it left.
     """
+    check_worktree(primary)
     task_id, base = str(state["task_id"]), str(state["base"])
     place = isolation.sidecar_root(primary, "verify", f"task-{task_id.lower()}-coder-verify")
     sidecar = place.parent.resolve() / place.name
@@ -1050,6 +1051,8 @@ def run_step(primary: Path, project_dir: str, receipt: Dict[str, object], action
     result = workflow_run.run_workflow(primary, action, project_dir, head, task_id, round_size)
     receipt["steps"].extend(result["steps"])
     if result["status"] != "complete":
+        if result.get("code") == "worktree-refused":
+            raise DriverStop(result["reason"], code=result["code"])
         raise DriverStop(f"{action} {task_id or ''}: {result['reason']}".rstrip())
     return result["steps"]
 
@@ -1080,8 +1083,17 @@ def stop(receipt: Dict[str, object], error: BaseException) -> Dict[str, object]:
     receipt["status"] = "blocked"
     receipt["blocked"].append({"reason": str(error), "code": getattr(error, "code", None),
                                **getattr(error, "details", {})})
-    receipt["next"] = "$gsd-path-forensics"
+    receipt["next"] = ("Resolve the worktree refusal and retry the same command."
+                       if receipt["blocked"][-1]["code"] == "worktree-refused" else "$gsd-path-forensics")
     return receipt
+
+
+def check_worktree(checkout: Path, receipt: Optional[dict] = None) -> None:
+    result = isolation.probe_worktree(checkout)
+    if receipt is not None:
+        receipt["steps"].append({"script": "isolation.probe_worktree", "result": result})
+    if result["status"] != "ok":
+        raise DriverStop(str(result["message"]), code="worktree-refused")
 
 
 # --- the round -------------------------------------------------------------
@@ -1102,13 +1114,6 @@ class Round:
         }
 
     # state transitions ----------------------------------------------------
-
-    def probe_worktrees(self) -> None:
-        """Stop before entry or dispatch when the host refuses to create a worktree."""
-        result = isolation.probe_worktree(self.primary)
-        self.receipt["steps"].append({"script": "isolation.probe_worktree", "result": result})
-        if result["status"] != "ok":
-            raise DriverStop(str(result["message"]), code="worktree-refused", probe=result)
 
     def enter(self) -> None:
         """The contract's checkpointed entry from plan/done, or recovery from build/blocked."""
@@ -1534,9 +1539,17 @@ class Round:
         return run_step(self.primary, self.project_dir, self.receipt, action, head, task_id, round_size)
 
     def run(self) -> Dict[str, object]:
+        try:
+            for checkout in isolation.build_worktree_repos(self.primary, include_tasks=True):
+                check_worktree(checkout, self.receipt)
+        except STOP_ERRORS as error:
+            return stop(self.receipt, error)
+        with acquire_lock(self.primary):
+            return self._run_locked()
+
+    def _run_locked(self) -> Dict[str, object]:
         deadline = time.monotonic() + self.options.wait if self.options.wait else None
         try:
-            self.probe_worktrees()
             self.enter()
             self.configure_budget()
             self.recover()
@@ -2850,7 +2863,10 @@ def main(argv=None) -> int:
     _activate_pinned_runtime(primary)
     lock = None
     try:
-        if arguments.action not in ("status", "verify"):
+        if arguments.action == "finish":
+            for checkout in isolation.build_worktree_repos(primary):
+                check_worktree(checkout)
+        if arguments.action not in ("status", "verify", "round"):
             lock = acquire_lock(primary)
         if arguments.action == "panel":
             require_files(parser, arguments, "role_brief", "template")

@@ -2,7 +2,9 @@
 """Run canonical workflow helpers with fixed arguments and fail-stop receipts."""
 
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -49,10 +51,19 @@ def run_workflow(repo: Path, action: str, project_dir: str, expected_head: str =
     outputs = {}
     scripts = Path(__file__).resolve().parent
     helpers = scripts
+    probed_checkout = None
 
     def step(script, *arguments, raw=False):
         command = [sys.executable, "-B", str(helpers / script), *arguments]
-        completed = subprocess.run(command, cwd=repo, capture_output=True, encoding="utf-8", errors="replace")
+        # Only the same helper in this invocation can reuse a successful probe. Never
+        # pass a skip flag to another process or substitute a different pinned runtime.
+        if (script == "isolation.py" and probed_checkout is not None
+                and Path(isolation.__file__).resolve() == helpers / script):
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                code = isolation.main(arguments, probed_checkout=probed_checkout)
+            completed = subprocess.CompletedProcess(command, code, out.getvalue(), err.getvalue())
+        else:
+            completed = subprocess.run(command, cwd=repo, capture_output=True, encoding="utf-8", errors="replace")
         receipt = {"script": script, "command": command, "exit_code": completed.returncode,
                    "stdout": completed.stdout, "stderr": completed.stderr}
         steps.append(receipt)
@@ -96,6 +107,24 @@ def run_workflow(repo: Path, action: str, project_dir: str, expected_head: str =
                 sys.stderr.write(resolved.stderr)
                 raise StepFailed(resolved.stderr.strip())
             helpers = Path(resolved.stdout.strip())
+        # Probe before staging an inspection, creating a member bound checkout, or writing
+        # final review evidence. Keep successful probes out of the task step sequence.
+        member = _task_member(repo, project_dir, task_id) if action == "prepare-task" else None
+        if action == "prepare-final":
+            repositories = isolation.build_worktree_repos(repo)
+        elif member:
+            repositories = [isolation.member_checkout(repo, member)[0]]
+        elif action in ("prepare-task", "prepare-inspect", "finish-inspect"):
+            repositories = [repo]
+        else:
+            repositories = []
+        for checkout in repositories:
+            probe = isolation.probe_worktree(checkout)
+            if probe["status"] != "ok":
+                steps.append({"script": "isolation.py probe-worktree", "result": probe})
+                return {"status": "blocked", "code": "worktree-refused", "reason": probe["message"],
+                        "steps": steps, "next": "Resolve the worktree refusal and retry the same command."}
+            probed_checkout = checkout.resolve()
         if action == "route":
             step("pipeline_state.py", "route", *common)
         elif action == "prepare-inspect":
@@ -202,17 +231,11 @@ def run_workflow(repo: Path, action: str, project_dir: str, expected_head: str =
             step("check_task_briefs.py", "--repo", str(repo), "--base", head,
                  "--tasks-dir", f"{project_dir}/tasks", "--project-dir", project_dir)
             step("check_handoffs.py", "plan", *common)
-        elif action == "prepare-task" and _task_member(repo, project_dir, task_id):
+        elif action == "prepare-task" and member:
             # A member task works in a sidecar of its member; its Verify runs there at finish.
             step("isolation.py", "isolate-member-task", "--repo", str(repo),
-                 "--member", _task_member(repo, project_dir, task_id), "--task-id", task_id)
+                 "--member", member, "--task-id", task_id)
         elif action == "prepare-task":
-            # Both a parallel isolate and a serial task's Verify sidecar need a new worktree.
-            # A passing probe adds no step: callers read the isolate-task step first.
-            probe = isolation.probe_worktree(repo)
-            if probe["status"] != "ok":
-                steps.append({"script": "isolation.py probe-worktree", "result": probe})
-                raise StepFailed(probe["message"])
             task = step("isolation.py", "isolate-task", "--repo", str(repo),
                         "--base", expected_head, "--task-id", task_id,
                         "--round-size", str(round_size))

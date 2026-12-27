@@ -38,13 +38,49 @@ when a default is not beside that script, it resolves from the shipped
 `round` owns the entry transition described in Preconditions and branch
 binding, checkpointed as `build: start milestone`, and sets `build/blocked`
 on a dependency deadlock or a blocked
-recovery; every other stop stays with the parent. Before entry or any
-dispatch, `round` creates and removes one throwaway worktree in the managed
-worktree root (`isolation.py probe-worktree` runs the same check alone). When
-the host refuses it, the receipt is `blocked` with code `worktree-refused`,
-STATE and HEAD are unchanged, and nothing is dispatched: show the user its
-reason, which names the likely cause and the workaround, and stop. Act only
-on its receipt:
+recovery. Every other stop stays with the parent.
+
+### When the host refuses worktrees
+
+Before build entry, `round` tests the coordinator and every participating
+member, including members that have no bound checkout yet. Task preparation,
+`verify`, `finish`, inspection preparation and collection, and
+`prepare-final` check the repositories they need before changing state.
+Each probe adds and removes a temporary named Git worktree without checking
+out files. Run `python3 <absolute isolation.py> probe-worktree --repo
+<absolute checkout>` in the same host to check one repository.
+
+On `worktree-refused`, show the reason once and stop. The probe spends no
+task attempt. Never run an isolated check in the user's checkout. Git needs
+write access to both the reported shared Git registry and the managed worktree
+root. For a blocked workspace, choose an allowed external directory with
+`GSD_PATH_WORKTREE_ROOT` before placement is pinned. Moving the workspace
+does not move the registry.
+
+The [Claude Code sandbox](https://code.claude.com/docs/en/sandbox-reference)
+was reported to protect `.git/worktrees` from version 2.1.325 even with
+`sandbox.filesystem.allowWrite`. Check the denied writes in `/sandbox`.
+[Host-created worktrees](https://code.claude.com/docs/en/worktrees) use
+their own branch and lifetime. They cannot substitute for Path's named
+branches, recorded bases and retirement checks. Have the owner permit the
+specific command where policy allows, or run that same command in an approved
+terminal with access to both locations. Version 2.1.322 worked for the
+reporter. If policy allows pinning a known working version, keep it fixed
+during the milestone. Use the probe to confirm access on any version.
+
+If removal failed, Git may have deleted the folder while retaining the
+registration and branch. Inspect `git worktree list --porcelain` and
+`git branch --list` in the reported repository. Preserve task and Verify
+work for normal recovery. After restoring access and confirming that the
+reported probe is abandoned and has no user files or commits, remove only
+that probe with `git worktree remove --force <reported-probe-path>` if
+registered, then `git branch -d <reported-probe-branch>` if present. Stop
+if ownership is uncertain. Avoid repository-wide pruning. Retry the original
+command once access is restored and probe leftovers are resolved.
+
+### Round results
+
+Act only on the receipt.
 `done` means every wave task landed — run
 `review --wave <N> --cycle <C> --child-command '<owner command>' [--wait
 <owner seconds>]` for step 6 at `full` or `deep` depth: it commits the start
