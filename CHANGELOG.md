@@ -15,6 +15,7 @@ test-only changes are not listed; the Git history has them.
 
 ### Added
 - `integrate --adopt-landed <SHA>`: on the user's ruling, record a `pull-request` milestone whose work reached the default branch in another way, such as split squash merges with the milestone PR closed, so the next milestone can bind. Git must prove that the work is there, at adoption and at each later use: merging the ship commit once more changes nothing but files that the milestone shipped without touching them. A refusal names the files that are not in the landing and the files that changed later. `--accept-later <PATH>` records that the user wants such a file as it is, for that content only (#617).
+- Bring a member's default branch into its bound branch during build with `isolation.py merge-member-upstream`. Earlier task landings and coordinator records stay intact (#599).
 - Ship a filled-in passing wave review, final review, and gap review under `templates/examples/`, and check them with `check_handoffs`.
 - Remove a member repository with `members.py remove`, and change a member's integration mode with `members.py set-integration`.
 - Stop a build round before entry, and a task before isolation, when the host refuses to create a Git worktree, such as the Claude Code sandbox from 2.1.325, with a message that names the likely cause, the installed Claude Code version, and the workaround. `isolation.py probe-worktree` runs the same check on its own.

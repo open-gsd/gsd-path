@@ -716,10 +716,28 @@ The same name rules apply.
 
 Build start, the task brief check, undo, the member pre-push guard, and member
 close read the member record. The member bound branch starts at
-`origin/<recorded>`, the member merge subject ends with `into <recorded>`, and
+`origin/<recorded>`, the member integration merge subject ends with `into <recorded>`, and
 a member pull request targets `<recorded>`. When the remote default of the
 member no longer agrees with the record, `members.py validate` and member
 close stop with `remote default must be <recorded>`.
+
+During build, only when a later task needs an upstream change, the router
+or build orchestrator asks for the user's approval before isolating that task.
+With approval, run `python3 -B <absolute isolation.py> merge-member-upstream
+--repo <coordinator> --member <name>`. It merges the locally available
+`origin/<recorded>` into Path's member checkout without fetching.
+The configured origin must match `MEMBERS.md`. From isolation, including
+Prepare, until landing or retirement, the command defers upstream changes
+that touch a file or folder the task declares.
+The merge keeps the previous tip as first parent, so landing records stay
+valid. Running tasks keep their original bases. Earlier
+checks predate the merge. Project Verify at ship checks the whole project.
+The command refuses pending landings, dirty checkouts, ignored files in
+the way and upstream rewrites since the last merge or the locked base.
+Git skips recorded conflict resolutions. If files conflict, the command
+aborts its own merge and names the files. After an interruption, rerun
+the command. It retries its untouched merge or reports `current` if it
+already committed. It leaves other unfinished merges to their owners.
 
 Not supported: a new repository that Path creates uses `main`. This includes
 `members.py add --create`, which stops when the new repository has another
@@ -728,7 +746,7 @@ default branch.
 ### Integration
 
 After the postcommit validator passes, ship performs integration — the only
-path from the bound branch to the default branch. The bound branch never
+path from the bound branch to the default branch. The coordinator bound branch never
 receives merges or back-merges, and the default checkout is never entered;
 the local default branch ref may lag origin, which is harmless because
 binding resolves remote SHAs. `STATE.integration_default` stores the project

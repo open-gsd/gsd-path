@@ -143,6 +143,18 @@ then `build started`, and the plan stay holding that approval opened with
 
 ## Execute from runtime receipts
 
+Only when a later task needs a change on a member's default branch, the router
+or build orchestrator may offer a merge before isolating that task. Name the
+member and change, then wait for the user's yes. Run the bundled
+`isolation.py merge-member-upstream --repo <coordinator> --member <name>`
+and relay its result. It uses the local copy of the upstream ref without
+fetching. After an interruption, rerun the same command. Leave any other
+unfinished merge to its owner. Never rebase or resolve conflicts here.
+From isolation, including Prepare, until landing or retirement, the command
+defers changes that touch a file or folder the task declares.
+Running tasks keep their old bases. Project Verify at ship checks the whole
+project after the merge.
+
 For each wave in PLAN.md, use the existing dispatch driver when the owner has
 supplied a child command. Preserve that command and its permission flags; never
 invent a headless command or widen permissions to enable the driver.
