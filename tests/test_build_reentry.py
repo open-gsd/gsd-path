@@ -752,6 +752,7 @@ class BuildReentryTests(unittest.TestCase):
             self.assertEqual(git(self.repo, "rev-parse", "HEAD"), renewed)
             self.assertEqual(git(self.repo, "show", "HEAD:.project/STATE.md").count("Proceed once."), 1)
             self.assertEqual(git(primary, "rev-parse", "HEAD"), self.base)
+            self.cli("prepare-build-recovery")
             log = self.project / "STATE.md"
             log.write_bytes(log.read_text(encoding="utf-8").replace("\n", "\r\n").encode())
             self.move("define", "active", "plan intent corrections requested")
