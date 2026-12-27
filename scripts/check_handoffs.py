@@ -2609,6 +2609,9 @@ def _stale_review(root: Path, project_dir: str, wave: int, name: str, fingerprin
 
 def approved_intent(root: Path, project_dir: str) -> Optional[str]:
     """The record of the corrected intent that reviews must name, or None when this milestone corrected nothing."""
+    state = root / DEFAULT_PROJECT_DIR / "STATE.md"
+    if not state.exists() and not state.is_symlink():
+        return None
     recovery = _sibling("build_recovery")
     try:
         if project_dir != DEFAULT_PROJECT_DIR:
@@ -2618,8 +2621,6 @@ def approved_intent(root: Path, project_dir: str) -> Optional[str]:
                 return None
         return recovery.require_approved_intent(root, root / _intent_path(project_dir))
     except recovery.runtime().PipelineStateError as error:
-        if "STATE.md must be a real file" in str(error):
-            return None
         raise HandoffError(str(error)) from error
 
 
