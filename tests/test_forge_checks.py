@@ -1,0 +1,280 @@
+import json
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from scripts import check_handoffs, forge_checks as forge, integration
+from tests import test_archive_milestone as archive
+
+
+class VerdictTests(unittest.TestCase):
+    def test_latest_run_and_exact_source(self):
+        head = "a" * 40
+        run = dict(name="ci", head_sha=head, app={"id": 4}, status="completed",
+                   conclusion="success", id=1, html_url="https://example.org/run")
+        for result, expected in [("success", "green"), ("failure", "red"),
+                                 ("neutral", "unknown"), ("skipped", "unknown"),
+                                 ("action_required", "pending"), ("waiting", "pending")]:
+            with self.subTest(result=result):
+                latest = dict(run, id=2, conclusion=result)
+                if result == "waiting":
+                    latest.update(status=result, conclusion=None)
+                rows = forge.verdict(head, {("ci", 4)}, [latest, run], [], True)
+                self.assertEqual(rows["status"], expected)
+                self.assertEqual(rows["checks"][0]["result"], result)
+                self.assertEqual(rows["checks"][0]["url"], run["html_url"])
+        for wrong in [dict(run, head_sha="b" * 40), dict(run, app={"id": 8})]:
+            self.assertNotEqual(forge.verdict(head, {("ci", 4)}, [wrong], [], True)["status"], "green")
+        status = dict(context="ci", id=4, state="success")
+        self.assertEqual(forge.verdict(head, {("ci", None)}, [], [status], True)["status"], "green")
+        self.assertNotEqual(forge.verdict(head, {("ci", 4)}, [], [status], True)["status"], "green")
+        failed = dict(status, id=5, state="error")
+        self.assertEqual(forge.verdict(head, {("ci", None)}, [run], [failed, status], True)["status"], "red")
+
+
+class CandidateTests(unittest.TestCase):
+    branch = "gsd-path-candidate/M001"
+    ref = "refs/heads/" + branch
+    auth = "refs/gsd-path/authorizations/demo/push/" + ref
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name) / "primary"
+        self.remote = self.repo.parent / "bare"
+        self.repo.mkdir()
+        self.fixture = archive.ArchiveMilestoneTests()
+        self.fixture.make_repo(self.repo)
+        self.fixture.enable_pull_request_integration(self.repo)
+        self.git("init", "--bare", "-b", "main", str(self.remote))
+        self.git("remote", "add", "origin", str(self.remote))
+        self.git("push", "origin", "HEAD^:refs/heads/main")
+        self.git("remote", "set-head", "origin", "--auto")
+        self.head = self.git("rev-parse", "HEAD")
+        self.review = self.repo / ".project/review"
+        intent = self.repo / ".project/intent/INTENT.md"
+        intent.write_bytes(intent.read_bytes().replace(b"# Intent", b"# Intent\n\nSurfaces: none"))
+        hook = self.repo / ".git/hooks/pre-push"
+        command = shlex.join([Path(sys.executable).as_posix(), archive.GIT_GUARD_SCRIPT.as_posix(), "pre-push"])
+        hook.write_bytes(f'#!/bin/sh\nexec {command} "$@"\n'.encode())
+        hook.chmod(0o755)
+        self.pull = None
+        self.runs = []
+        self.required = ["ci"]
+        self.refused = None
+        self.calls = []
+        for patch in (mock.patch.object(forge, "origin", return_value="open-gsd/demo"),
+                      mock.patch.object(integration, "run_command", side_effect=self.gh)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def git(self, *args):
+        result = self.fixture.git(self.repo, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def gh(self, *args):
+        self.calls.append(args)
+        self.assertEqual(args[:4], ("gh", "api", "--hostname", "github.com"))
+        path = args[4].removeprefix("repos/open-gsd/demo/")
+        if self.refused in args:
+            return subprocess.CompletedProcess(args, 1, "", "private details")
+        if path == "branches/main":
+            checks = dict(contexts=self.required, checks=[])
+            data = dict(commit={"sha": "b" * 40}, protection={"required_status_checks": checks})
+        elif path == "rules/branches/main":
+            data = [[]]
+        elif path == f"commits/{self.head}/check-runs":
+            data = [dict(check_runs=self.runs, total_count=len(self.runs))]
+        elif path == f"commits/{self.head}/status":
+            data = [dict(sha=self.head, statuses=[], total_count=0)]
+        elif path.startswith("pulls?"):
+            data = [[self.pull] if self.pull and self.pull["state"] == "open" else []]
+        elif path == "pulls" and "POST" in args:
+            self.assertIn("draft=true", args)
+            self.assertIn("head=" + self.branch, args)
+            self.assertIn("base=main", args)
+            self.pull = self.fixture.awaiting_merge_pull(self.head)
+            self.pull["head"]["ref"] = self.branch
+            self.pull.update(draft=True, body=next(a[5:] for a in args if a.startswith("body=")))
+            data = self.pull
+        elif path.startswith("pulls/") and "PATCH" in args:
+            self.assertIn("state=closed", args)
+            self.pull["state"] = "closed"
+            data = self.pull
+        else:
+            self.fail(args)
+        return subprocess.CompletedProcess(args, 0, json.dumps(data), "")
+
+    def check(self, command, status, head=None):
+        result = forge.run(self.repo, command, head)
+        self.assertEqual(result["status"], status, result)
+        return result
+
+    def clean(self):
+        self.assertFalse(self.git("ls-remote", "origin", self.ref, "refs/heads/gsd-path/M001"))
+        self.assertFalse(self.git("for-each-ref", self.auth))
+        self.assertFalse(self.pull and self.pull["state"] == "open")
+
+    def finish(self, conclusion):
+        self.runs = [dict(name="ci", id=1, head_sha=self.head, status="completed", conclusion=conclusion)]
+
+    def test_guard_resume_and_integration(self):
+        self.assertEqual(check_handoffs.validate_final(self.repo)["verdict"], "pass")
+        refused = self.fixture.git(self.repo, "push", "origin", f"{self.head}:{self.ref}")
+        self.assertIn("unshipped", refused.stderr)
+        self.check("status", "needs-candidate")
+        self.clean()
+        self.check("publish", "pending", self.head)
+        self.assertEqual(self.git("ls-remote", "origin", self.ref).split()[0], self.head)
+        self.check("status", "unknown")
+        self.finish("success")
+        # A fresh interpreter knows only the Git refs, reviews and GitHub responses.
+        resume = """
+import json, sys
+from tests.test_forge_checks import CandidateTests, Path, forge, integration
+case = CandidateTests()
+case.calls, case.refused, case.required = [], None, ['ci']
+case.pull, case.runs, case.head = json.load(sys.stdin)
+forge.origin = lambda repo: 'open-gsd/demo'
+integration.run_command = case.gh
+print(json.dumps(forge.run(Path(sys.argv[1]), 'status')))
+"""
+        resumed = subprocess.run([sys.executable, "-B", "-c", resume, str(self.repo)],
+                                 input=json.dumps([self.pull, self.runs, self.head]), encoding="utf-8",
+                                 cwd=archive.PROJECT_ROOT, capture_output=True, check=True)
+        self.assertEqual(json.loads(resumed.stdout)["status"], "green", resumed.stdout)
+        self.assertEqual(self.pull["state"], "open")
+        self.check("retire", "retired")
+        self.clean()
+        _, ship = self.fixture.ship_canonical_bound(self.repo)
+        self.assertEqual(self.git("rev-parse", "HEAD^"), self.head)
+
+        def integrate_api(*args):
+            if "POST" in args:
+                self.assertIn("head=gsd-path/M001", args)
+                return subprocess.CompletedProcess(args, 0, json.dumps(self.fixture.awaiting_merge_pull(ship)), "")
+            return self.fixture.github_api([])(*args)
+
+        with mock.patch.object(integration, "github_repository", return_value="open-gsd/demo"), \
+                mock.patch.object(integration, "run_command", side_effect=integrate_api):
+            self.assertEqual(integration.integrate(self.repo, "demo")["status"], "awaiting-merge")
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/gsd-path/M001").split()[0], ship)
+
+    def test_owner_ruling_requires_current_red_and_unclaimed_findings(self):
+        self.check("publish", "pending", self.head)
+        self.finish("failure")
+        self.check("status", "red")
+        self.finish("success")
+        self.check("block", "unknown", self.head)
+        self.finish("failure")
+        patch = self.review / "PATCH-FINDINGS.md"
+        patch.write_bytes(b"another review")
+        self.check("block", "unknown", self.head)
+        self.assertEqual(patch.read_bytes(), b"another review")
+        self.assertEqual(self.pull["state"], "open")
+        patch.unlink()
+        self.check("block", "blocked", self.head)
+        self.clean()
+        finding = 'Required GitHub checks at ' + self.head + ': {"ci": "failure"}'
+        gap = self.review / "final-gap-2.md"
+        self.assertEqual(gap.read_bytes(), integration.abandon_gap_review_text(self.head, finding, 2).encode())
+        self.assertEqual(patch.read_bytes(), integration.abandon_patch_findings_text(
+            self.head, finding, ".project/review/final-gap-2.md").encode())
+        check_handoffs.validate_patch_findings(self.repo)
+
+    def test_no_consent_unreadable_and_refused(self):
+        self.check("publish", "unknown")
+        self.check("publish", "unknown", "b" * 40)
+        self.assertFalse(self.calls)
+        self.required = []
+        self.check("publish", "none-required", self.head)
+        self.assertTrue(all("POST" not in args and "PATCH" not in args for args in self.calls))
+        self.required = ["ci"]
+        for endpoint in ("branches/main", "rules/branches/main", f"commits/{self.head}/check-runs",
+                         f"commits/{self.head}/status"):
+            self.refused = "repos/open-gsd/demo/" + endpoint
+            self.assertNotIn("private details", str(self.check("publish", "unknown", self.head)))
+        self.refused = "POST"
+        self.check("publish", "unknown", self.head)
+        self.clean()
+        self.refused = None
+        hook = self.remote / "hooks/pre-receive"
+        hook.write_bytes(b"#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        self.check("publish", "unknown", self.head)
+        self.clean()
+        final = self.review / "FINAL.md"
+        final.write_bytes(final.read_bytes().replace(self.head.encode(), b"0" * 40))
+        self.check("publish", "unknown", self.head)
+        self.clean()
+
+    def test_moved_branch_and_interrupted_retirement(self):
+        self.check("publish", "pending", self.head)
+        other = self.git("rev-parse", "HEAD^")
+        self.fixture.git(self.remote, "update-ref", self.ref, other)
+        self.check("retire", "unknown")
+        self.assertEqual(self.git("ls-remote", "origin", self.ref).split()[0], other)
+        self.assertEqual(self.pull["state"], "open")
+        self.fixture.git(self.remote, "update-ref", self.ref, self.head)
+        self.git("commit", "-q", "--allow-empty", "-m", "new reviewed head")
+        self.fixture.restamp_final_review(self.repo)
+        self.assertIn("older", self.check("status", "unknown")["reason"])
+        self.refused = "PATCH"
+        self.check("retire", "unknown")
+        self.assertEqual(self.git("rev-parse", self.auth), self.head)
+        self.refused = None
+        self.check("retire", "retired")
+        self.clean()
+
+
+class PolicyTests(unittest.TestCase):
+    def test_rules_and_protection_both_count(self):
+        classic = dict(contexts=["build", "test"], checks=[dict(context="test", app_id=7)])
+        rules = [dict(type="required_status_checks", parameters={
+            "required_status_checks": [dict(context="lint", integration_id=8)]})]
+        branch = dict(protection={"required_status_checks": classic})
+        self.assertEqual(forge.requirements(branch, rules), {("test", 7), ("build", None), ("lint", 8)})
+
+    def test_missing_commit_and_truncated_results(self):
+        path = "repos/open-gsd/demo/commits/" + "a" * 40 + "/check-runs"
+        with mock.patch.object(integration, "run_command") as gh:
+            gh.return_value = subprocess.CompletedProcess([], 1, "", "gh: No commit found for SHA (HTTP 422)")
+            self.assertEqual(forge.pages(path, "check_runs"), [])
+            gh.return_value = subprocess.CompletedProcess([], 0, '[{"check_runs":[],"total_count":1}]', "")
+            with self.assertRaises(forge.Unavailable):
+                forge.pages(path, "check_runs")
+            gh.return_value = subprocess.CompletedProcess([], 0, '[{"sha":"wrong"}]', "")
+            with self.assertRaises(forge.Unavailable):
+                forge.pages("status", "statuses", "a" * 40)
+
+    def test_no_github_contact(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(integration, "run_command") as gh:
+            repo = Path(tmp).resolve()
+            fixture = archive.ArchiveMilestoneTests()
+            fixture.make_repo(repo)
+            fixture.git(repo, "remote", "add", "origin", "https://github.com/open-gsd/demo.git")
+            state = repo / ".project/STATE.md"
+            initial = state.read_bytes()
+
+            def skip():
+                self.assertEqual(forge.run(repo, "status")["status"], "not-applicable")
+                gh.assert_not_called()
+
+            skip()
+            fixture.enable_external_landing_integration(repo)
+            skip()
+            state.write_bytes(initial)
+            fixture.enable_pull_request_integration(repo)
+            self.assertEqual(forge.origin(repo), "open-gsd/demo")
+            fixture.git(repo, "remote", "set-url", "--push", "origin", "https://github.com/other/demo.git")
+            self.assertEqual(forge.run(repo, "publish", "a" * 40)["status"], "unknown")
+            gh.assert_not_called()
+            fixture.git(repo, "remote", "set-url", "origin", "https://example.org/demo.git")
+            skip()
+            fixture.git(repo, "remote", "remove", "origin")
+            skip()
