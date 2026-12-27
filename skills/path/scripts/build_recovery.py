@@ -19,6 +19,7 @@ EVENTS = {
 }
 PLAN_INTENT_EVENT = "plan intent corrections requested"
 MARKER = "build recovery: "
+RENEWAL = "owner renewed plan repair: "
 RECOVERY_KEYS = frozenset({"base", "branch", "kind", "source"})
 
 
@@ -101,7 +102,166 @@ def _closed_recovery_belongs_to_abandoned_milestone(recovery, before, current, t
     return False
 
 
-def context(repo: Path, text: str | None = None) -> dict | None:
+def _rebased_handoff(repo: Path, current, text: str, base: str, target: str) -> bool:
+    """Only the bind-next switch may replace HEAD ancestry with the published replay."""
+    state = runtime()
+    if (current.phase, current.status, current.integration) != ("shipped", "done", "pull-request"):
+        return False
+    handoff = state._bind_next_recovery(repo, current)
+    if not handoff:
+        return False
+    route = handoff["route"]
+    ship, landing = route["ship"], route["landing"]
+    if (route["branch"] != target or state._current_branch(repo) != target
+            or route["stage"] != "retired"
+            or not state._is_ancestor(repo, route["base"], f"refs/remotes/{route['remote_default']}")
+            or not state._is_ancestor(repo, base, ship)
+            or checkpoint_runtime()._git_text_at(repo, ship, ".project/STATE.md") != text):
+        return False
+    # The journal validator proved the ordered replay and the checked-out
+    # base. Bind those SHAs to the same published PR tag that allowed retirement.
+    if __package__:
+        from . import pipeline_git
+    else:
+        import pipeline_git
+    try:
+        return pipeline_git._require_tag_integration_proof(
+            repo, ship, route["base"], current.branch) == landing
+    except pipeline_git.PipelineGitError as error:
+        raise state.PipelineStateError(str(error)) from error
+
+
+def _events(text: str):
+    for line in text.splitlines():
+        parts = line.split(" — ", 2)
+        if len(parts) == 3:
+            yield parts[1], parts[2]
+        elif len(parts) == 2:
+            # The original reader also validated records with no phase field.
+            yield "", parts[1]
+
+
+def check_draft_log(repo: Path, text: str) -> None:
+    """A genuine renewal is already committed when Plan starts."""
+    def renewals(contents):
+        return [line for line in contents.splitlines()
+                if line.split(" — ", 2)[-1].strip().startswith(RENEWAL)]
+
+    committed = checkpoint_runtime()._git_text_at(repo, "HEAD", ".project/STATE.md") or ""
+    if renewals(text) != renewals(committed):
+        raise runtime().PipelineStateError(
+            f"Undo the uncommitted '{RENEWAL.rstrip()}' line change in STATE.md "
+            "and use pipeline_state.py renew-repair with the owner's ruling.")
+
+
+def _record(event: str) -> dict:
+    try:
+        return _parse_recovery_record(json.loads(event[len(MARKER):]))
+    except ValueError as error:
+        raise runtime().PipelineStateError("invalid build recovery record") from error
+
+
+def _cause(text: str) -> str:
+    """Keep the first blocker of this build. Later notes cannot relabel it."""
+    cause = fallback = ""
+    for phase, event in reversed(list(_events(text))):
+        if event.startswith(MARKER) or (phase == "roadmap" and event.startswith("milestone abandoned: ")):
+            break
+        if phase != "build" or event == "build started":
+            continue
+        if event.casefold().startswith("build blocked:"):
+            reason = " ".join(event.partition(":")[2].casefold().split())
+            if reason:
+                cause = reason
+        fallback = event.casefold()
+    return cause or fallback or "unspecified build blocker"
+
+
+def _repair_key(cause: str) -> str:
+    # Modern dispatches prepend the wave. Legacy blockers are already bare.
+    return re.sub(r"^wave \d+:\s*", "", cause)
+
+
+def _tried(repo: Path, base: str, end: str) -> str:
+    paths = runtime()._run_git(
+        repo, "diff", "--name-only", "--no-renames", base, end, "--",
+        ".project/plan/PLAN.md", ".project/tasks").stdout.splitlines()
+    names = [Path(path).name for path in paths]
+    detail = ", ".join(names[:4]) or "plan and tasks unchanged"
+    if len(names) > 4:
+        detail += f" and {len(names) - 4} more"
+    return f"{base[:12]} ({detail})"
+
+
+def repair_stop(repo: Path, current, text: str) -> str | None:
+    """Count committed recoveries through Plan and Define, never retry notes."""
+    state = runtime()
+    committed = checkpoint_runtime()._git_text_at(repo, "HEAD", ".project/STATE.md") or ""
+    records = []
+    previous = ""
+    since_answer = 0
+    for phase, event in _events(committed):
+        if phase == "roadmap" and event.startswith("milestone abandoned: "):
+            records.clear()
+            since_answer = 0
+        if event.startswith(MARKER):
+            record = _record(event)
+            if record["branch"] == current.branch and record["source"] == "build":
+                # The ruling is committed immediately before the matching
+                # marker. This repair is the first in the new window of four.
+                if previous.startswith(f"{RENEWAL}{record['base']}: "):
+                    since_answer = 0
+                records.append(record)
+                since_answer += 1
+        previous = event
+    if len(records) < 2:
+        return None
+    head = state._state_from_text(committed)
+    cause = _cause(committed if (head.phase, head.status) == ("build", "blocked") else text)
+    attempts = []
+    bases = [record["base"] for record in records]
+    for index, (base, record) in enumerate(zip(bases, records)):
+        blocked = checkpoint_runtime()._git_text_at(repo, base, ".project/STATE.md")
+        if (not blocked or not state._is_ancestor(repo, base, "HEAD")
+                or not _recovery_base_proves_milestone(
+                    state._state_from_text(blocked), current, record["source"], active=False)):
+            raise state.PipelineStateError("invalid build repair history")
+        if record["kind"] == "plan" and _repair_key(_cause(blocked)) == _repair_key(cause):
+            attempts.append(index)
+    limits = []
+    if len(attempts) >= 2:
+        limits.append("two repairs for the same fault in this milestone")
+    if since_answer >= 4:
+        limits.append("four repairs through Plan or Define without a fresh owner ruling")
+    if not limits:
+        return None
+    ends = bases[1:] + ["HEAD"]
+    recent = attempts[-2:] if len(attempts) >= 2 else range(len(records) - 2, len(records))
+    tried = [_tried(repo, bases[i], ends[i]) for i in recent]
+    return (f"Repair limit reached: {' and '.join(limits)}. Blocked by {cause}. "
+            f"Changes since the last two blocked bases: {', '.join(tried)}. "
+            "Will you authorize one more repair? Stop until the owner replies in this conversation. "
+            "Only on approval, use renew-repair with the reviewed HEAD and their exact words.")
+
+
+def _renew(repo: Path, base: str, branch: str, expected_head: str, ruling: str) -> None:
+    state = runtime()
+    word = ruling.strip().strip("`'\"[]().!?-_ ").casefold()
+    if (word in {"", "none", "n/a", "na", "null", "tbd", "todo", "placeholder", "reason",
+                 "ruling", "owner ruling", "owner ruling verbatim"}
+            or not any(char.isalnum() for char in ruling)
+            or re.search(r"<[A-Za-z][^<>]*>", ruling)
+            or re.fullmatch(r"\[.*\]|\{.*\}|<.*>|\(.*\)", ruling.strip())
+            or re.search(r"[\x00-\x1f\x7f-\x9f]", ruling)
+            or ruling.splitlines() != [ruling]):
+        raise state.PipelineStateError("--ruling requires the owner's words on one line, without placeholders")
+    if (expected_head != base or state._current_branch(repo) != branch
+            or state._run_git(repo, "rev-parse", "HEAD").stdout.strip() != base
+            or state._worktree_changes(repo)):
+        raise state.PipelineStateError("blocked commit changed, show the new evidence and ask the owner again")
+
+
+def context(repo: Path, text: str | None = None, *, next_branch: str | None = None) -> dict | None:
     state = runtime()
     try:
         current, loaded, _ = state.load_state(repo)
@@ -110,25 +270,36 @@ def context(repo: Path, text: str | None = None) -> dict | None:
             raise
         return None
     text = loaded if text is None else text
+    # A historical inventory checkpoint can predate a later ruling.
+    if text == loaded and RENEWAL in text:
+        check_draft_log(repo, text)
+    if next_branch:
+        committed = checkpoint_runtime()._git_text_at(repo, "HEAD", ".project/STATE.md") or ""
+        if [e for _, e in _events(text) if e.startswith(MARKER)] != [
+            e for _, e in _events(committed) if e.startswith(MARKER)
+        ]:
+            raise state.PipelineStateError("build recovery records differ from the committed handoff")
     recovery = None
-    for line in text.splitlines():
-        if " — " not in line:
-            continue
-        event = line.split(" — ", 2)[-1]
+    previous = ""
+    for _, event in _events(text):
         if event.startswith(MARKER):
-            try:
-                value = _parse_recovery_record(json.loads(event[len(MARKER):]))
-            except ValueError as error:
-                raise state.PipelineStateError("invalid build recovery record") from error
+            value = _record(event)
             recovery = {**value, "active": True} if value["branch"] == current.branch else None
+            prefix = f"{RENEWAL}{value['base']}: "
+            if recovery and value["kind"] == "plan" and previous.startswith(prefix):
+                recovery["ruling"] = previous[len(prefix):]
         elif recovery and recovery.get("active"):
             source = recovery.get("source", "build")
             if source == "build" and event == "build started":
                 recovery["active"] = False
             elif source == "plan" and event == "plan approved":
                 recovery["active"] = False
+        previous = event
     if recovery:
-        if not state._is_ancestor(repo, recovery["base"], "HEAD"):
+        if not state._is_ancestor(repo, recovery["base"], "HEAD") and (
+            recovery["active"] or not next_branch
+            or not _rebased_handoff(repo, current, text, recovery["base"], next_branch)
+        ):
             raise state.PipelineStateError("build recovery base is not an ancestor of HEAD")
         base_text = checkpoint_runtime()._git_text_at(repo, recovery["base"], ".project/STATE.md")
         if base_text is None:
@@ -190,12 +361,15 @@ def _begin_common(repo: Path, before, event: str) -> str:
     state = runtime()
     if before.archive is not None or before.branch != state._current_branch(repo):
         raise state.PipelineStateError("build recovery requires the active bound branch")
-    if state._worktree_changes(repo):
-        raise state.PipelineStateError("checkpoint the blocked build before recovery")
     if any(state.transaction_journals(repo).values()):
         raise state.PipelineStateError("finish pending transactions before build recovery")
     state._read_real_file(repo / ".project/intent/INTENT.md", "INTENT.md")
-    return state._run_git(repo, "rev-parse", "HEAD").stdout.strip()
+    head = state._run_git(repo, "rev-parse", "HEAD").stdout.strip()
+    if state._worktree_changes(repo):
+        if before.phase == "plan" and event == PLAN_INTENT_EVENT:
+            return checkpoint_runtime().checkpoint_draft(repo, head)
+        raise state.PipelineStateError("checkpoint the blocked build before recovery")
+    return head
 
 
 def _settle_build_dispatch(repo: Path) -> None:
@@ -223,7 +397,7 @@ def _verify_done_tasks(repo: Path, tasks: dict[str, tuple[str, dict]], base: str
     verify_landed_task_files(repo, done, ".project/tasks", base)
 
 
-def begin(repo: Path, before, after, event: str) -> dict:
+def begin(repo: Path, before, after, event: str, *, renewal: tuple[str, str] | None = None) -> dict:
     state = runtime()
     if (before.phase, before.status) == ("build", "blocked") and after.phase in EVENTS:
         if event != EVENTS[after.phase]:
@@ -233,6 +407,13 @@ def begin(repo: Path, before, after, event: str) -> dict:
         state._read_real_file(repo / ".project/plan/PLAN.md", "PLAN.md")
         base = _begin_common(repo, before, event)
         _verify_done_tasks(repo, tasks, base)
+        stop = repair_stop(repo, before, state.load_state(repo)[1])
+        if stop and renewal is None:
+            raise state.PipelineStateError(stop)
+        if renewal is not None:
+            if not stop or after.phase != "plan":
+                raise state.PipelineStateError("no repair requires renewed approval")
+            _renew(repo, base, before.branch, *renewal)
         return {"kind": after.phase, "base": base, "branch": before.branch, "source": "build"}
     if (
         before.phase == "plan"
@@ -241,14 +422,17 @@ def begin(repo: Path, before, after, event: str) -> dict:
     ):
         if event != PLAN_INTENT_EVENT:
             raise state.PipelineStateError(f"state transition requires event: {PLAN_INTENT_EVENT}")
+        checkpoint_runtime().check_draft_links(repo)
         state._read_real_file(repo / ".project/plan/PLAN.md", "PLAN.md")
         tasks_dir = repo / ".project/tasks"
         tasks = settled_tasks(repo) if tasks_dir.is_dir() and any(
             path.is_file() and not state._common.is_ignored_junk(path)
             for path in tasks_dir.iterdir()
         ) else {}
+        # Reject invalid landing evidence before a draft can become history.
+        if any(fields["status"] == "done" for _, fields in tasks.values()):
+            _verify_done_tasks(repo, tasks, state._run_git(repo, "rev-parse", "HEAD").stdout.strip())
         base = _begin_common(repo, before, event)
-        _verify_done_tasks(repo, tasks, base)
         return {"kind": "define", "base": base, "branch": before.branch, "source": "plan"}
     raise state.PipelineStateError("build recovery requires build/blocked")
 
@@ -267,7 +451,7 @@ def review_backup(repo: Path, recovery: dict) -> Path:
     return repo / ".project/plan" / f"build-recovery-{recovery['base']}" / "review"
 
 
-def validate_review_backup(repo: Path, recovery: dict, directory: Path) -> None:
+def validate_review_backup(repo: Path, recovery: dict, directory: Path) -> set[str]:
     state = runtime()
     if directory.exists():
         checkpoint_runtime()._tree_digest(directory)  # Reject symlinks and special files before reading.
@@ -298,6 +482,7 @@ def validate_review_backup(repo: Path, recovery: dict, directory: Path) -> None:
             " artifact; remove the extra files and restore the missing or changed ones"
             " to the recovery base's content, then rerun prepare"
         )
+    return set(expected)
 
 
 def prepare(repo: Path) -> dict:

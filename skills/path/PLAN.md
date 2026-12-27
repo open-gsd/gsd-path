@@ -32,7 +32,9 @@ Before dispatch, enter from `decide/done` or `define/done` with
 `--set-phase plan --set-status active`, and event `planning started`. Resume
 `plan/blocked` through the same helper with event `planning resumed`. Require
 the returned track state to be `plan/active`; never edit STATE directly.
-For a blocked build, use the [build recovery contract](references/build-recovery.md).
+For a blocked build or a user correction to approved intent during planning,
+use the [build recovery contract](references/build-recovery.md). Preserve
+the draft before returning to Define with `plan intent corrections requested`.
 The runtime's `build-repair` mode owns structural changes to the remaining task
 inventory and the normal approval checkpoint; it is distinct from append-only
 patch mode. Otherwise later phases block instead of replacing an approved plan.

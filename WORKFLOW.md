@@ -489,6 +489,22 @@ A blocked build returns through the guarded
 approved intent must change or the remaining task inventory needs repair.
 It preserves landed work, re-gates changed contracts, and returns through a new
 plan approval checkpoint. Ship and archived milestones cannot use this path.
+Plan can also return a draft to Define for an explicit intent correction.
+The helper commits only pending planning files. After an interruption,
+retry the transition. Git preserves the commit and any later edits.
+Stop before another repair after two repairs for the same fault in a
+milestone, even across waves, or four returns from a blocked build to Plan
+or Define since the last owner ruling. Corrections during planning do not
+count. Show the cause and prior changes, then ask
+the owner in this conversation. Only after a clear yes, run `renew-repair`
+with the reviewed commit and the owner's exact words. This records one
+additional repair in the log and handoff. It counts as the first of four
+and does not erase the fault history. Unattended runs stop at the question.
+
+After a PR rebase merge, the next milestone transition can prove a closed
+recovery against the original ship commit only at the journaled target base.
+It checks the published tag, the ordered replay and the shipped state.
+Active recoveries still require the recovery base on HEAD.
 
 The build contract is not restated here. Branch binding, the wave loop, task
 isolation and landing, wave review, fix batching, completion, and milestone
