@@ -37,6 +37,8 @@ class VerdictTests(unittest.TestCase):
 
 
 class CandidateTests(unittest.TestCase):
+    suites = ()
+    truncated = False
     pinned = ()
     statuses = ()
     history = ()
@@ -95,6 +97,8 @@ class CandidateTests(unittest.TestCase):
             data = [[]]
         elif path == f"commits/{self.head}/check-runs":
             data = [dict(check_runs=self.runs, total_count=len(self.runs))]
+        elif path == f"commits/{self.head}/check-suites":
+            data = [dict(check_suites=self.suites, total_count=len(self.suites) + int(self.truncated))]
         elif path == f"commits/{self.head}/status":
             data = [dict(sha=self.head, statuses=self.statuses, total_count=len(self.statuses))]
         elif path == f"commits/{self.head}/pulls":
@@ -116,7 +120,8 @@ class CandidateTests(unittest.TestCase):
             self.assertIn("base=main", args)
             self.pull = self.fixture.awaiting_merge_pull(self.head)
             self.pull["head"]["ref"] = self.branch
-            self.pull.update(draft=True, body=next(a[5:] for a in args if a.startswith("body=")))
+            self.pull.update(draft=True, updated_at="2025-01-01T00:00:00Z",
+                             body=next(a[5:] for a in args if a.startswith("body=")))
             data = self.pull
         elif path.startswith("pulls/") and "PATCH" in args:
             self.assertIn("state=closed", args)
@@ -137,7 +142,8 @@ class CandidateTests(unittest.TestCase):
         self.assertFalse(self.pull and self.pull["state"] == "open")
 
     def finish(self, conclusion):
-        self.runs = [dict(name="ci", id=1, head_sha=self.head, status="completed", conclusion=conclusion)]
+        self.runs = [dict(name="ci", app={"id": 1}, id=1, head_sha=self.head,
+                          status="completed", conclusion=conclusion)]
 
     def test_upgrade_only_exempts_rulesets(self):
         self.required = []
@@ -245,6 +251,62 @@ print(json.dumps(forge.run(Path(sys.argv[1]), 'status')))
         self.check("publish", "pending", self.head)
         self.check("retire", "retired")
 
+    def test_ready_skip_waits_for_same_app_then_fails(self):
+        self.check("publish", "pending", self.head)
+        self.finish("skipped")
+        self.check("status", "unknown")
+        self.pull["draft"] = False
+        self.suites = [dict(app={"id": 1}, status="in_progress")]
+        self.assertIn("read again", self.check("status", "pending")["reason"])
+        self.runs.append(dict(self.runs[0], id=2, conclusion="failure"))
+        self.check("status", "red")
+        self.check("retire", "retired")
+
+    def test_ready_skip_waits_one_minute(self):
+        self.check("publish", "pending", self.head)
+        self.pull["draft"] = False
+        self.finish("skipped")
+        with mock.patch.object(forge, "time", return_value=1735689600 + 5) as now:
+            self.check("status", "pending")
+            now.return_value = 1735689600 + 61
+            self.assertEqual(self.check("status", "green")["checks"][0]["result"], "skipped")
+        self.check("retire", "retired")
+
+    def test_ready_skip_ignores_another_apps_queued_suite(self):
+        self.check("publish", "pending", self.head)
+        self.pull["draft"] = False
+        self.finish("skipped")
+        self.suites = [dict(app={"id": 1}, status="completed"), dict(app={"id": 2}, status="queued")]
+        self.check("status", "green")
+        self.check("retire", "retired")
+
+    def test_success_ignores_open_suite(self):
+        self.suites = [dict(app={"id": 1}, status="in_progress")]
+        self.finish("success")
+        self.check("status", "green")
+
+    def test_missing_last_job_never_passes(self):
+        self.check("publish", "pending", self.head)
+        self.suites = [dict(app={"id": 1}, status="in_progress")]
+        self.finish("success")
+        self.runs.append(dict(self.runs[0], name="build", status="in_progress", conclusion=None))
+        last = self.runs.pop(0)
+        self.check("status", "unknown")
+        self.runs.append(last)
+        self.check("status", "green")
+        self.check("retire", "retired")
+
+    def test_ready_skip_needs_readable_complete_suites(self):
+        self.check("publish", "pending", self.head)
+        self.pull["draft"] = False
+        self.finish("skipped")
+        self.refused = f"repos/open-gsd/demo/commits/{self.head}/check-suites"
+        self.check("status", "unknown")
+        self.refused = None
+        self.truncated = True
+        self.check("status", "unknown")
+        self.check("retire", "retired")
+
     def test_ready_skip_and_neutral_remain_visible_after_close(self):
         self.check("publish", "pending", self.head)
         self.pull["draft"] = False
@@ -254,7 +316,7 @@ print(json.dumps(forge.run(Path(sys.argv[1]), 'status')))
         checks = self.check("status", "green")["checks"]
         self.assertEqual([c["result"] for c in checks], ["skipped", "neutral"])
         self.check("retire", "retired")
-        self.check("status", "green")
+        self.resume_green()
 
     def test_draft_skip_never_counts_after_close(self):
         self.check("publish", "pending", self.head)

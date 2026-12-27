@@ -8,7 +8,9 @@ import argparse
 import json
 import re
 from contextlib import nullcontext
+from datetime import datetime
 from pathlib import Path
+from time import time
 from urllib.parse import quote
 
 if __package__:
@@ -89,7 +91,7 @@ def required_status_ids(ids, pull):
     return set()
 
 
-def verdict(head, required, runs, statuses, published, verified=frozenset(), pull=None):
+def verdict(head, required, runs, statuses, published, verified=frozenset(), pull=None, busy=frozenset()):
     checks = []
     for name, app in sorted(required, key=str):
         latest = {}
@@ -107,8 +109,6 @@ def verdict(head, required, runs, statuses, published, verified=frozenset(), pul
             result = run["status"]
             if result == "completed":
                 result = run["conclusion"]
-            elif result not in {"queued", "in_progress", "pending", "waiting", "requested"}:
-                result = "unreadable"
             checks.append(dict(name=name, app=source, result=result, url=run.get("html_url")))
         if legacy:
             status = max(legacy, key=lambda s: int(s["id"]))
@@ -126,6 +126,10 @@ def verdict(head, required, runs, statuses, published, verified=frozenset(), pul
         return dict(status="unknown", checks=checks, reason="GitHub could not confirm the required status app")
     elif skip_unknown:
         state = "unknown"
+    elif "skipped" in results and (
+            any(c["result"] == "skipped" and c["app"] in busy for c in checks)
+            or time() - datetime.fromisoformat(pull["updated_at"].replace("Z", "+00:00")).timestamp() < 60):
+        return dict(status="pending", checks=checks, reason="A real run may still replace the skip, read again.")
     elif results and results <= {"success", "neutral", "skipped"}:
         state = "green"
     elif results & {"queued", "in_progress", "pending", "waiting", "requested", "action_required"}:
@@ -188,10 +192,6 @@ class Candidate:
             raise Unavailable("The candidate pull request changed. Inspect it before retrying.")
         return pull
 
-    @property
-    def marker(self):
-        return f"Temporary GSD Path checks for {self.sha}. Do not merge."
-
     def draft(self):
         pulls = pages(f"{self.root}/pulls?state=open&head={self.repository.split('/')[0]}:{self.branch}")
         if len(pulls) > 1:
@@ -234,10 +234,15 @@ class Candidate:
         pins = {name for name, app in required if app is not None}
         ids = [s["node_id"] for s in statuses if s["context"] in pins and s.get("node_id")]
         skipped = {r["name"] for r in runs if r.get("conclusion") == "skipped"}
-        if not pull and (ids or any(name in skipped for name, _ in required)):
+        has_skip = any(name in skipped for name, _ in required)
+        if not pull and (ids or has_skip):
             pull = self.reviewed_pull(head, commit)
         verified = required_status_ids(ids, pull)
-        info.update(verdict(head, required, runs, statuses, bool(self.sha), verified, pull))
+        busy = set()
+        if has_skip and pull and pull.get("draft") is False:
+            suites = pages(f"{commit}/check-suites", "check_suites")
+            busy = {s["app"]["id"] for s in suites if s["status"] != "completed"}
+        info.update(verdict(head, required, runs, statuses, bool(self.sha), verified, pull, busy))
         if info["status"] == "needs-candidate" or (
                 info["status"] == "unknown" and not self.sha and (not pull or pull["state"] == "closed")
                 and any(c["result"] in {"skipped", "unverified app"} for c in info["checks"])):
@@ -270,7 +275,8 @@ class Candidate:
                 raise Unavailable("Candidate moved before draft creation")
             pull = api(f"{self.root}/pulls", "--method", "POST", "-F", "draft=true",
                        "-f", f"head={self.branch}", "-f", f"base={self.base}",
-                       "-f", f"title=Check {self.branch} before archive", "-f", f"body={self.marker}")
+                       "-f", f"title=Check {self.branch} before archive",
+                       "-f", f"body=Temporary GSD Path checks for {self.sha}. Do not merge.")
             self.validate(pull)
         except Exception:
             self.retire()

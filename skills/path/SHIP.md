@@ -221,9 +221,11 @@ On retries preserve evidence when HEAD and the default base are unchanged.
      On resume, retire an older or interrupted candidate before retrying.
      If `can_publish` is true, offer a fresh draft with the same exact-commit
      consent as above. Never count missing or unreadable checks as passing.
-     Neutral passes. A skipped check passes only when GitHub confirms the
-     PR was ready for review. On a draft, suggest Ready for review on
-     GitHub and read again.
+     Neutral passes. On a draft, suggest Ready for review on GitHub and
+     read again. A skipped check passes only on a PR that left draft mode,
+     and only once the app that reported it has nothing unfinished on H
+     and the PR has been unchanged for a minute. Until then status is
+     `pending`. Read again.
    - `red`: recommend Fix through the patch route. On that ruling run
      `block --owner-approved-head <H>`. Only `blocked` enters step 6's
      patch handoff. The helper rechecks red, retires the draft, writes the

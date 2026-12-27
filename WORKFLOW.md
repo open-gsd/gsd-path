@@ -618,9 +618,11 @@ When checks are missing, you can let ship push the reviewed commit to
 that commit authorizes publication. The draft is never for merging.
 
 Ship shows the base commit, each required result and links for checks waiting
-on someone. Success and neutral count on the reviewed commit. Skipped counts
-only when the PR is known to have left draft mode. For skipped checks on a
-draft, select **Ready for review** on GitHub and read again. You can also
+on someone. Success and neutral count on the reviewed commit H. For skipped
+checks on a draft, select **Ready for review** on GitHub and read again.
+A skipped check passes only on a PR that left draft mode, and only once
+the app that reported it has nothing unfinished on H and the PR has been
+unchanged for a minute. Until then status is `pending`. Read again. You can also
 stop, choose **Archive and ship without forge checks** (logged in STATE), or
 send a failure to patch planning. Member checks are outside this step.
 Ship closes the draft and removes its branch and authorization on exit.
