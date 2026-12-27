@@ -1,4 +1,5 @@
 import contextlib
+import io
 import json
 import re
 import shutil
@@ -7,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from scripts import integration, members
+from scripts import archive_milestone, integration, members
 from scripts.archive_milestone import ArchiveError
 from scripts.pipeline_git import ship_commit_body
 import tests.test_member_integration as member_integration
@@ -170,7 +171,6 @@ class MemberCloseTests(unittest.TestCase):
         self.assertEqual(self.remote_ref(f"refs/tags/{TAG}"), "")
 
     def test_adoption_cli_rejects_a_malformed_member_sha_pair(self) -> None:
-        from scripts import archive_milestone
         for malformed in (f"={'a' * 40}", "web=abc", "web"):
             with self.subTest(item=malformed):
                 code = archive_milestone.main(
@@ -193,12 +193,56 @@ class MemberCloseTests(unittest.TestCase):
         row = json.loads(self.journal.read_text(encoding="utf-8"))["members"][0]
         self.assertEqual((row["name"], row["status"], row["reviewed_head"]), ("web", "pending", self.member_tip))
 
+    def test_accept_auto_merge_member(self) -> None:
+        self.set_integration("pull-request")
+        landing = git(self.member, "commit-tree", f"{self.member_tip}^{{tree}}",
+                      "-p", self.main, "-p", self.member_tip, "-m", "Merge PR")
+        git(self.member, "push", "-q", "origin", f"{landing}:refs/heads/main")
+        pull = {"number": 7, "html_url": "https://github.com/acme/web/pull/7",
+                "body": integration.PR_CREDIT_LINE, "state": "closed",
+                "merged_at": "2026-01-01", "merge_commit_sha": landing}
+        timeline = {
+            "autoMerge": {"nodes": [{"__typename": "AutoMergeEnabledEvent"}]},
+            "mergeQueue": {"nodes": []},
+            "mergeAction": {"nodes": [{"__typename": "MergedEvent", "commit": {"oid": landing},
+                                       "actor": {"__typename": "User", "login": "owner"}}]},
+        }
+        payload = {"data": {"repository": {"pullRequest": timeline}}}
+        with mock.patch.object(integration, "require_github_authentication"), \
+                mock.patch.object(integration, "find_pull_request", return_value=pull), \
+                mock.patch.object(integration, "github_api_json", return_value=payload):
+            with self.assertRaisesRegex(ArchiveError, "auto-merge"):
+                integration.close_members(self.root)
+            with self.assertRaisesRegex(ArchiveError, "landing"):
+                integration.close_members(self.root, accept_auto_merge={"web": self.main})
+            self.assertFalse(self.remote_ref(f"refs/tags/{TAG}"))
+            timeline["mergeQueue"]["nodes"] = [{"__typename": "AddedToMergeQueueEvent"}]
+            with self.assertRaisesRegex(ArchiveError, "merge queue"):
+                integration.close_members(self.root, accept_auto_merge={"web": landing})
+            timeline["mergeQueue"]["nodes"] = []
+            actor = timeline["mergeAction"]["nodes"][0]["actor"]
+            actor["__typename"] = "Bot"
+            with self.assertRaisesRegex(ArchiveError, "human"):
+                integration.close_members(self.root, accept_auto_merge={"web": landing})
+            actor["__typename"] = "User"
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = archive_milestone.main([
+                    "close-members", "--repo", str(self.root), "--accept-auto-merge-member", f"web={landing}",
+                ])
+            self.assertEqual(code, 0)
+            result = json.loads(output.getvalue())
+            self.assertEqual(result["status"], "integrated")
+            self.assertEqual(self.remote_ref(f"refs/tags/{TAG}^{{commit}}"), landing)
+            self.assertIn("Auto-Merge: accepted", git(self.remote, "tag", "-l", TAG, "--format=%(contents)"))
+            self.assertEqual(integration.close_members(self.root), result)
+
     def test_pull_request_member_waits_with_a_pending_journal_row(self) -> None:
         self.set_integration("pull-request")
         waiting = {"status": "awaiting-merge", "pull_request": "https://github.com/acme/web/pull/7"}
         with mock.patch.object(integration, "integrate_member_pull_request", return_value=waiting) as opened:
             result = integration.close_members(self.root)
-        opened.assert_called_once_with(self.root.resolve(), "web", ARCHIVE, self.member_tip)
+        opened.assert_called_once_with(self.root.resolve(), "web", ARCHIVE, self.member_tip, accept_auto_merge=None)
         self.assertEqual((result["status"], result["member"]), ("awaiting-merge", "web"))
         row = json.loads(self.journal.read_text(encoding="utf-8"))["members"][0]
         self.assertEqual((row["status"], row["mode"], row["pull_request"]),

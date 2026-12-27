@@ -5158,6 +5158,13 @@ class RuntimeHotfixRefGuardTests(unittest.TestCase):
             f"--expected-head {'a' * 40} --ruling 'Try one more repair of wave one.'"))
         self.assertEqual(status, 0, error + output)
 
+    def test_agent_cannot_accept_member_auto_merge(self) -> None:
+        command = "python3 scripts/archive_milestone.py close-members --repo . --accept-auto-merge-member"
+        for invocation in (f"{command} web={'a' * 40}", f"sh -c '{command}=web={'a' * 40}'"):
+            status, output, error = run_guard(self.event(invocation))
+            self.assertEqual(status, 2, error + output)
+            self.assertIn("operator-only", output)
+
     def test_agent_cannot_run_runtime_hotfix_in_any_command_shape(self) -> None:
         tail = f"runtime-hotfix --repo . --task-id T001 --runtime {'1' * 64} --authorized-by x"
         for command in (
