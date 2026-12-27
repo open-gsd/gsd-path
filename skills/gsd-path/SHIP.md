@@ -455,8 +455,8 @@ The persisted `STATE.archive` field is the transaction identity.
      repository's milestone tag records `Auto-Merge: accepted` for its
      own landing. If interrupted before publication, the owner must
      repeat the command. After publication, resume normally and check
-     `validate-integrated`. After acceptance and until `bind-next`, each
-     change a colleague makes to a file the milestone touched requires
+     `validate-integrated`. After acceptance and until `bind-next`, a later
+     change that the landing proof lists under `Changed later` requires
      the owner to approve that version with `--accept-later <path>`.
      While awaiting-merge, a red required forge check may instead be rolled
      back before anything is merged or tagged (#457): when the user rules the
