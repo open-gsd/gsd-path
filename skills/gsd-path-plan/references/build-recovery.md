@@ -1,14 +1,42 @@
 # Return a blocked build to its contract owner
 
-Use this contract only for an active milestone at `build/blocked`: a documented
-structural plan defect, or an explicit user ruling that changes approved intent.
-It does not reopen ship, archived milestones, or lookahead. Build owns entry;
+Use this contract for a documented structural plan defect at `build/blocked`,
+or an explicit user ruling that changes approved intent during Plan or a blocked
+build. It does not reopen ship, archived milestones, or lookahead.
+The phase holding the work owns entry.
 Define owns intent corrections; Plan owns the replacement task inventory and
 approval. Routing remains a caller handoff under AGENTS.md.
+
+## Plan: preserve a draft before correcting intent
+
+At `plan/active` or `plan/blocked` on the active track, keep the draft
+`plan/PLAN.md` and settle task ownership. Require the existing approved
+intent. Run `pipeline_state.py transition` with all current fields expected,
+`--set-phase define --set-status active` and the exact event
+`plan intent corrections requested`. The helper checkpoints pending STATE,
+intent, research, PLAN.md, task briefs and plan panel records before entry.
+On a repeated correction it also verifies the active review backup against
+the recovery base and includes the files moved by `prepare-build-recovery`.
+Undo any uncommitted edits to an `owner renewed plan repair:` line in
+STATE before retrying. Only `pipeline_state.py renew-repair` records a ruling.
+The checkpoint checks staged file modes and rejects links and submodules.
+Product edits, archives, links and junctions block the checkpoint. Use
+`isolation.py checkpoint` for separate project bookkeeping. If a hook
+rejects the commit and HEAD has not moved, the helper restores the index.
+Fix the draft and retry the same transition. After an interruption, retry
+that transition directly. It commits any pending edits or uses the clean HEAD.
+
+Only older versions leave a `plan-draft` journal. When routed, run
+`pipeline_state.py resume-checkpoint --repo <root>`. The helper returns
+`retry` if the commit never landed or `checkpointed` for a verified draft
+commit. In either case, retry the correction with the current files.
+The checkpoint leaves the plan unapproved. Follow Define preparation below.
 
 ## Build: checkpoint and enter
 
 1. Record the finding or verbatim user ruling in STATE through its helper.
+   For plan defects use the event `build blocked: wave <N>: <cause>` with
+   the same short cause on recurrence. Keep changing details in the task log.
    Stop dispatch. Use the normal recovery and retirement procedures until
    every task is either unstarted `pending` with null dispatch metadata or
    proven `done`. Preserve owned uncommitted work before any retirement.
@@ -20,7 +48,39 @@ approval. Routing remains a caller handoff under AGENTS.md.
    recovery does not retire sidecars itself. Never infer that a timed-out child
    stopped. Checkpoint the blocked state and artifacts using the Build
    bookkeeping contract; the primary must be clean.
-2. Run `pipeline_state.py transition` with the complete current state expected,
+2. Check `route` again. Stop after two plan repairs of the same fault in
+   this milestone, regardless of wave, or four returns from a blocked build
+   to Plan or Define since the last owner ruling or milestone start.
+   Corrections during planning do not count. The handoff identifies
+   the limit. Do not retry Build or enter Define to get around the stop.
+   Read `status` and save its full
+   `git.head` before asking. Show the person the cause and what was tried,
+   including the blocked bases and changed files in the handoff. Ask whether
+   to try one more repair. An unattended run stops here. Never write the
+   answer yourself, infer it from a prior approval or change the cause to
+   restart the count. Factory mode cannot supply a ruling.
+
+   Only after the person explicitly approves in this conversation, pass
+   their exact words as one argument with the commit they reviewed.
+
+   ```sh
+   python3 <absolute-path-to-pipeline_state.py> renew-repair --repo <absolute-root> \
+     --expected-head <reviewed-commit> --ruling '<owner ruling verbatim>'
+   ```
+
+   In Windows PowerShell 5.1, preserve double quotes by using
+   `--ruling-file <path>` in place of `--ruling`. Supply a single line of
+   UTF-8 text in a plain file outside the worktree, at most 64 KiB.
+
+   If HEAD changed, show the new evidence and ask again. Never reuse an
+   earlier answer. The command commits the ruling and entry into Plan
+   together in STATE.md and shows the ruling in the handoff. Use the new
+   HEAD for plan approval. That repair counts as the first
+   of four. Prior repairs of the same fault still count, so each further
+   retry of that fault needs a fresh answer. Resume at step 3. Normal plan
+   approval is still required.
+
+   Otherwise run `pipeline_state.py transition` with the complete current state expected,
    `--set-status active`, and the matching target and event:
 
    | Cause | Target | Exact event |

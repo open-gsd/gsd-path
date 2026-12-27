@@ -30,6 +30,7 @@ from typing import Iterator, Mapping, Optional, Sequence
 if __package__:
     from .isolation import (
         IsolationError,
+        _is_link_like,
         authorized_task_worktree,
         checkpoint as isolation_checkpoint,
         collect_artifact_recoveries,
@@ -40,6 +41,7 @@ else:
     try:
         from isolation import (
             IsolationError,
+            _is_link_like,
             authorized_task_worktree,
             checkpoint as isolation_checkpoint,
             collect_artifact_recoveries,
@@ -51,6 +53,7 @@ else:
             raise
         from scripts.isolation import (
             IsolationError,
+            _is_link_like,
             authorized_task_worktree,
             checkpoint as isolation_checkpoint,
             collect_artifact_recoveries,
@@ -800,6 +803,8 @@ def phase_handoff(state: Mapping[str, object], route: Mapping[str, object], path
     else:
         next_action = router_next = f"{action}: {route['reason']}"
     outcome = f"{state['phase']}/{state['status']}"
+    if route.get("repair_ruling"):
+        outcome += f". Owner authorized one more plan repair: {route['repair_ruling']}"
     if completion["status"] == "unverified":
         outcome = f"Unverified: {outcome}"
     handoff = {
@@ -1122,6 +1127,7 @@ def _bind_next_journal_recovery(
         {
             "previous_branch": previous,
             "branch": branch,
+            "stage": stage,
             "ship": ship,
             "remote_default": transaction["remote_default"],
             "base": base,
@@ -1202,6 +1208,8 @@ def route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]:
                 route["mode"] = "corrections"
             elif route.get("phase") == "plan" and recovery.get("source", "build") == "build":
                 route["mode"] = "build-repair"
+                if recovery.get("ruling"):
+                    route["repair_ruling"] = recovery["ruling"]
     if route["action"] == "run-phase" and result["state"]["archive"] is None:
         reason = _pending_discussion_block(_repo_root(repo), route.get("phase"))
         if reason:
@@ -1212,7 +1220,7 @@ def route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]:
 def _route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]:
     """Return the next deterministic pipeline action for one state track."""
     resolved = _repo_root(repo)
-    state, _, _ = load_state(resolved, project_dir)
+    state, state_text, _ = load_state(resolved, project_dir)
     track = _track_root(resolved, project_dir)
     project = _track_root(resolved, ".project")
     lookahead = PurePosixPath(project_dir) == PurePosixPath(".project/next")
@@ -1266,7 +1274,8 @@ def _route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]
                 result = _route_result(
                     state,
                     "resume-checkpoint",
-                    reason="a journaled plan or roadmap approval is incomplete",
+                    reason=("a planning draft checkpoint is incomplete" if transaction["kind"] == "plan-draft"
+                            else "a journaled plan or roadmap approval is incomplete"),
                 )
                 result["route"].update(
                     {
@@ -1469,6 +1478,10 @@ def _route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]
             reason="approved plan and branch binding are ready",
         )
     if phase == "build":
+        if status == "blocked" and not lookahead:
+            stop = _build_recovery().repair_stop(resolved, state, state_text)
+            if stop:
+                return _route_result(state, "block", reason=stop)
         return _route_result(
             state,
             "run-phase",
@@ -1542,8 +1555,10 @@ def _append_event(
     phase: str,
     event: str,
     event_date: Optional[str] = None,
+    *,
+    verbatim: bool = False,
 ) -> str:
-    cleaned = " ".join(event.split())
+    cleaned = event if verbatim else " ".join(event.split())
     if not cleaned or "\n" in event or "\r" in event:
         raise PipelineStateError("state event must be one non-empty line")
     if "## Log" not in text:
@@ -1824,8 +1839,12 @@ def transition_state(
     changes: Mapping[str, Optional[str]],
     event: str,
     project_dir: str = ".project",
+    *,
+    renewal: Optional[tuple[str, str]] = None,
 ) -> dict[str, object]:
     """Atomically apply a state change only when expected fields still match."""
+    if " ".join(event.split()).startswith(("owner renewed plan repair:", "build recovery:")):
+        raise PipelineStateError("recovery records are written only by the recovery helper")
     resolved = _repo_root(repo)
     project = _track_root(resolved, project_dir)
     unsupported = (set(expected) | set(changes)) - set(STATE_FIELDS)
@@ -1852,7 +1871,15 @@ def transition_state(
             event,
             project_dir,
         )
-        recovery_context = _build_recovery().context(resolved, text) if project_dir == ".project" else None
+        if (project_dir == ".project" and state.phase == "plan"
+                and _run_git(resolved, "rev-parse", "--git-dir", check=False).returncode == 0):
+            pending = _git_path(resolved, CHECKPOINT_JOURNAL_NAME)
+            if pending.exists() and _read_json(pending).get("kind") == "plan-draft":
+                raise PipelineStateError(
+                    "finish the draft with pipeline_state.py resume-checkpoint --repo <root> before changing STATE")
+        target = after.branch if state.phase == "shipped" and after.phase in {"inspect", "define"} else None
+        recovery_context = _build_recovery().context(
+            resolved, text, next_branch=target) if project_dir == ".project" else None
         if recovery_context and recovery_context["active"]:
             if (state.milestone, state.branch, state.archive) != (after.milestone, after.branch, after.archive):
                 raise PipelineStateError("build recovery must preserve milestone identity")
@@ -1887,23 +1914,43 @@ def transition_state(
                 and (after.phase, after.status) == ("build", "active")):
             _program().gate(resolved, "build")
             _lock_build_members(resolved)
+        if ((state.phase, state.status) == ("build", "blocked")
+                and (after.phase, after.status) == ("build", "active")):
+            stop = _build_recovery().repair_stop(resolved, state, text)
+            if stop:
+                raise PipelineStateError(stop)
+        recovery = None
         if state.phase == "build" and after.phase in {"define", "plan"}:
-            recovery = _build_recovery().begin(resolved, state, after, event)
-            rendered = _append_event(
-                rendered, after.phase,
-                _build_recovery().MARKER + json.dumps(recovery, sort_keys=True),
-            )
+            recovery = _build_recovery().begin(resolved, state, after, event, renewal=renewal)
         elif (
             state.phase == "plan"
             and state.status in {"active", "blocked"}
             and (after.phase, after.status) == ("define", "active")
         ):
+            if project_dir != ".project":
+                raise PipelineStateError("intent correction requires the active track")
             recovery = _build_recovery().begin(resolved, state, after, event)
+        if recovery:
+            if renewal is not None:
+                _, ruling = renewal
+                rendered = _append_event(
+                    rendered, "plan", f"{_build_recovery().RENEWAL}{recovery['base']}: {ruling}", verbatim=True)
             rendered = _append_event(
                 rendered, after.phase,
                 _build_recovery().MARKER + json.dumps(recovery, sort_keys=True),
             )
         _atomic_write(path, rendered)
+        if recovery and renewal is not None:
+            base = recovery["base"]
+            try:
+                isolation_checkpoint(resolved, base, "build: renew plan repair",
+                                     "Why: owner authorized one more repair", [".project/STATE.md"])
+            except IsolationError as error:
+                # Entry required a clean tree. Roll back only our own failed write.
+                if (_run_git(resolved, "rev-parse", "HEAD").stdout.strip() == base
+                        and _read_real_file(path, "STATE.md") == rendered):
+                    _run_git(resolved, "restore", "--staged", "--worktree", "--", ".project/STATE.md")
+                raise PipelineStateError(f"renewal checkpoint failed: {error}") from error
     return {
         "schema": STATE_SCHEMA,
         "status": "transitioned",
@@ -2253,19 +2300,36 @@ def _replace_roadmap_field(
         raise PipelineStateError(str(error)) from error
 
 def _git_path(repo: Path, name: str) -> Path:
-    value = _run_git(repo, "rev-parse", "--git-path", name).stdout.strip()
-    path = Path(value)
-    if not path.is_absolute():
-        path = repo / path
-    return path.resolve()
+    # Git knows the private admin directory of a linked worktree. Never
+    # resolve the journal itself: a later unlink must still address this name.
+    directory = Path(_run_git(repo, "rev-parse", "--absolute-git-dir").stdout.strip())
+    path = directory / name
+    if any(os.path.lexists(p) and _is_link_like(p.lstat()) for p in (repo / ".git", directory, path)):
+        raise PipelineStateError(f"transaction journal path must not use links or junctions: {path}")
+    return path
+
+
+def _plain_bytes(path: Path, label: str, limit: Optional[int] = None) -> bytes:
+    try:
+        initial = path.lstat()
+        if not stat.S_ISREG(initial.st_mode) or _is_link_like(initial) or initial.st_nlink != 1:
+            raise PipelineStateError(f"{label} must be a plain file: {path}")
+        flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with open(path, "rb", opener=lambda name, mode: os.open(name, mode | flags)) as stream:
+            if not os.path.samestat(initial, os.fstat(stream.fileno())):
+                raise PipelineStateError(f"{label} changed while opening: {path}")
+            data = stream.read() if limit is None else stream.read(limit + 1)
+    except OSError as error:
+        raise PipelineStateError(f"cannot read {label}: {error}") from error
+    if limit is not None and len(data) > limit:
+        raise PipelineStateError(f"{label} exceeds {limit} bytes")
+    return data
 
 
 def _read_json(path: Path) -> dict[str, object]:
-    if path.is_symlink() or not path.is_file():
-        raise PipelineStateError(f"transaction journal must be a real file: {path}")
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        value = json.loads(_plain_bytes(path, "transaction journal").decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as error:
         raise PipelineStateError(f"transaction journal is unreadable: {path}: {error}") from error
     if not isinstance(value, dict):
         raise PipelineStateError(f"transaction journal must contain an object: {path}")
@@ -2519,6 +2583,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     extension = subparsers.add_parser("program-extension")
     extension.add_argument("--repo", required=True, type=Path)
     transition = subparsers.add_parser("transition")
+    renewal = subparsers.add_parser("renew-repair", help="record the owner's ruling for one more plan repair")
+    renewal.add_argument("--repo", required=True, type=Path)
+    renewal.add_argument("--expected-head", required=True, help="full blocked commit shown to the owner")
+    words = renewal.add_mutually_exclusive_group(required=True)
+    words.add_argument("--ruling", help="owner's exact reply authorizing this repair")
+    words.add_argument("--ruling-file", type=Path, help="UTF-8 file containing the owner's exact reply")
     transition.add_argument("--repo", required=True, type=Path)
     transition.add_argument("--project-dir", default=".project")
     transition.add_argument("--event", required=True)
@@ -2618,6 +2688,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.project_dir != ".project":
                 raise PipelineStateError("build recovery requires the active track")
             result = _build_recovery().prepare(args.repo)
+        elif args.command == "renew-repair":
+            current, _, _ = load_state(args.repo)
+            ruling = args.ruling
+            if args.ruling_file is not None:
+                try:
+                    raw = _plain_bytes(args.ruling_file, "--ruling-file", 64 * 1024)
+                    ruling = raw.decode("utf-8-sig").removesuffix("\n").removesuffix("\r")
+                except UnicodeError as error:
+                    raise PipelineStateError(f"cannot read --ruling-file: {error}") from error
+            result = transition_state(
+                args.repo, {"phase": "build", "status": "blocked", "branch": current.branch, "archive": None},
+                {"phase": "plan", "status": "active"}, _build_recovery().EVENTS["plan"],
+                renewal=(args.expected_head, ruling))
         elif args.command == "transition":
             result = transition_state(
                 args.repo,

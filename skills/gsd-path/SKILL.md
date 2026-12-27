@@ -295,7 +295,11 @@ Never enter phase work while this recovery remains. A
 interrupted; rerun `pipeline_state.py record-shipment` with the returned exact
 archive and event, require its typed `recorded` result, then rerun `route`.
 The journal owns recovery even when one or both files already contain their
-shipped values. A `resume-checkpoint` result means a plan or roadmap approval journal exists;
+shipped values. For a legacy `plan-draft` journal, run
+`pipeline_state.py resume-checkpoint --repo <absolute-root>`. On
+`checkpointed` or `retry`, retry the original Plan to Define correction
+with the current draft. This step grants no approval.
+For a plan or roadmap approval journal,
 run `pipeline_state.py resume-checkpoint --repo <absolute-root>`, require its
 typed `approved` result and current commit, then rerun `route`. The journal
 owns recovery even when STATE or ROADMAP.md already contains the approved
@@ -371,11 +375,15 @@ Follow its `route.action`, `phase`, and `mode` fields exactly. `run-phase`
 selects the matching bundled phase contract, `validate-integrated` enters the
 shipped validator, `wait` leaves an approved lookahead track ready for
 promotion, `resume-next-handoff` resumes the verified `bind-next` transaction,
-`resume-checkpoint` runs the approval recovery command above,
+`resume-checkpoint` runs the draft or approval recovery command above,
 `resume-shipment` runs the shipment recovery command above,
 `resume-promotion` reruns the returned `promote-next` transaction, and
 `resume-undo` invokes `$gsd-path-undo` with the returned kind and expected HEAD,
-`block` stops with the returned reason. `bind-initial`
+`block` stops with the returned reason. For a repeated plan repair, show
+the cause and what was tried. Ask the person in this conversation whether
+to try once more. Follow the [renewal procedure](references/build-recovery.md)
+only with their explicit reply. An unattended run stops and never supplies
+the owner's words. `bind-initial`
 means initialization is complete and phase work must wait for the initial
 router binding: resolve the exact fetched `origin/<default_branch>` SHA, call `bind-initial` as
 above with `route.branch`, then persist its returned branch with

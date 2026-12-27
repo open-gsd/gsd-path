@@ -33,14 +33,25 @@ summaries), and then from the milestone registry in `STATE.md`. When a
 `gsd.db-shm`, as any reader does; the change watch ignores that file, so the
 card's activity time is gsd-pi's own.
 
-- **Phase strip**: the same five steps as a gsd-core card. The STATE.md
-  `**Phase:**` value maps onto them (for example `executing` is execute and
-  `completing-milestone` is verify). Without it, the open slice decides:
+- **Phase strip**: the same five steps as a gsd-core card. The running unit
+  from `.gsd/auto.lock` takes priority while its process is alive and the
+  `.gsd.lock` heartbeat is no more than two minutes old. During
+  pre-planning, the next action distinguishes discussion, research, and
+  planning. Otherwise, the STATE.md `**Phase:**` value maps onto the strip
+  (for example `executing` is execute and `completing-milestone` is verify).
+  Without it, the open slice decides:
   no tasks is plan, open tasks is execute, all tasks closed is verify. When
   every slice is closed, the step is verify.
 - **Waves and tasks**: the slices of the active milestone are waves, and their
   tasks are tasks (`S02-T01`).
 - **Milestones**: every milestone, with its vision as the goal.
+- **Spend**: completed units in `.gsd/metrics.json` contribute their recorded
+  tokens and cost to the milestone named by the unit. Indexed Claude Code and
+  Codex turns in the folder contribute to project totals with no milestone
+  assignment. Recognized Claude adapter transcripts and their subagents count
+  through the ledger only when they uniquely account for a recorded Claude
+  unit's tokens. When a unit switches models and the ledger cannot establish
+  coverage, the Claude transcript stays visible and may overlap the unit.
 - **Reviews and verify ledger**: `assessments` rows are reviews, and
   `verification_evidence` rows are the verify ledger, for the active milestone.
 - **Attention**: items under the STATE.md `Blockers` heading, blocked tasks
@@ -673,6 +684,7 @@ unsupported platforms report that limitation instead of using an unsafe fallback
 
 **Records & sources → Load full records** loads the full recorded pipeline
 usage, verification ledger, daemon activity, and indexed host turns on demand.
+The desktop app reports an error if the response exceeds 64 MiB.
 Data coverage distinguishes available files, loaded records, invalid JSONL
 lines, missing files, and unverified runtime state. A gsd-pi or gsd-core card
 lists its own records as sources and its verify ledger, with no GSD Path usage

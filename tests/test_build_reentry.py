@@ -1,6 +1,7 @@
 """Behavioral proof for returning a blocked build to its contract owner."""
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -15,6 +16,80 @@ from tests.test_task_briefs import PLAN_WAVE, TASK_TEMPLATE, git
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "pipeline_state.py"
+
+
+class RecoveryHandoffTests(unittest.TestCase):
+    def test_closed_recovery_survives_verified_rebase_handoff(self):
+        from scripts import integration, pipeline_git
+        from tests.test_archive_milestone import ArchiveMilestoneTests
+
+        fixture = ArchiveMilestoneTests()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "primary"
+            repo.mkdir()
+            fixture.make_publishable_bound_repo(repo, root / "origin.git")
+            fixture.enable_pull_request_integration(repo)
+            path = repo / ".project/STATE.md"
+            shipping = path.read_text(encoding="utf-8")
+            blocked = shipping.replace("phase: ship\n", "phase: build\n").replace(
+                "status: active\n", "status: blocked\n")
+            path.write_bytes(blocked.encode())
+            git(repo, "add", ".project/STATE.md")
+            git(repo, "commit", "-qm", "build: checkpoint blocked build")
+            base = git(repo, "rev-parse", "HEAD")
+            marker = json.dumps({"branch": "gsd-path/M001", "base": base, "kind": "plan"})
+            path.write_bytes((shipping.rstrip() + f"\n- 2026-01-01 — plan — build recovery: {marker}"
+                              "\n- 2026-01-02 — build — build started\n").encode())
+            fixture.restamp_final_review(repo)
+            _, ship = fixture.ship_canonical_bound(repo)
+            git(repo, "push", "-q", "origin", "gsd-path/M001")
+            landing = fixture.rebase_merge(repo, ship, moved=True)
+            pull = fixture.merged_pull_request(ship, landing)
+            with mock.patch.object(integration, "github_repository", return_value="open-gsd/demo"), \
+                    mock.patch.object(integration, "run_command", side_effect=fixture.github_api([pull])):
+                result = integration.integrate(repo, "demo")
+            pipeline_git.bind_next_milestone_branch(
+                repo, "gsd-path/M002", "gsd-path/M001", ship, "origin/main", landing, landing,
+                allow_remote_absent=True)
+
+            def transition():
+                return fixture.run_command(
+                    sys.executable, "-B", str(SCRIPT), "transition", "--repo", str(repo),
+                    "--expect-phase", "shipped", "--expect-status", "done",
+                    "--expect-branch", "gsd-path/M001", "--expect-archive", result["archive"],
+                    "--expect-milestone", "demo", "--set-phase", "inspect", "--set-status", "active",
+                    "--set-branch", "gsd-path/M002", "--set-archive", "null",
+                    "--set-milestone", "null", "--event", "bound M002", cwd=repo)
+
+            original = path.read_bytes()
+            for changed in (
+                original.replace(base.encode(), b"0" * 40),
+                original.replace(base.encode(), ship.encode()),
+                original.replace(b'"branch": "gsd-path/M001"', b'"branch": "gsd-path/M009"'),
+                original.replace(b"build started", b"still active"),
+                original.replace(b'"kind": "plan"', b'"kind": "define"'),
+            ):
+                self.assertNotEqual(changed, original)
+                path.write_bytes(changed)
+                self.assertNotEqual(transition().returncode, 0)
+                self.assertEqual(path.read_bytes(), changed)
+            path.write_bytes(original)
+            journal = repo / ".git/gsd-path-bind-next/M002.json"
+            transaction = journal.read_bytes()
+            for field, value in (("ship", base), ("stage", "switched"), ("landing", ship)):
+                journal.write_text(json.dumps({**json.loads(transaction), field: value}), encoding="utf-8")
+                self.assertNotEqual(transition().returncode, 0)
+            journal.write_bytes(transaction)
+            git(repo, "commit", "--allow-empty", "-qm", "foreign commit")
+            self.assertIn("journal base", transition().stderr)
+            foreign = git(repo, "rev-parse", "HEAD")
+            journal.write_text(json.dumps({**json.loads(transaction), "base": foreign}), encoding="utf-8")
+            self.assertNotEqual(transition().returncode, 0)
+            journal.write_bytes(transaction)
+            git(repo, "reset", "--soft", landing)
+            moved = transition()
+            self.assertEqual(moved.returncode, 0, moved.stderr)
 
 
 class BuildReentryTests(unittest.TestCase):
@@ -440,6 +515,557 @@ class BuildReentryTests(unittest.TestCase):
         self.cli("prepare-build-recovery")
         self.cli("approve", "--kind", "plan", "--expected-head", self.base)
         self.move("build", "active", "build started")
+
+    def blocked_after_repairs(self, *causes, kind="plan"):
+        """Seed committed legacy records and the next blocked build, without a live dispatch."""
+        log = self.project / "STATE.md"
+        for index, cause in enumerate(causes):
+            lines = []
+            if index:
+                marker = json.dumps(dict(branch="gsd-path/M001", base=self.base, kind=kind))
+                lines += [f"{kind} — build recovery: {marker}", "plan — plan approved", "build — build started"]
+            lines.append(f"build — build blocked: {cause}")
+            with log.open("a", encoding="utf-8", newline="\n") as output:
+                for line in lines:
+                    output.write(f"- 2026-01-01 — {line}\n")
+            self.base = self.commit()
+
+    def test_planning_corrections_do_not_spend_build_repairs(self):
+        self.rewrite_state(phase="plan", status="active")
+        log = self.project / "STATE.md"
+        for _ in range(4):
+            base = self.commit()
+            marker = json.dumps(dict(branch="gsd-path/M001", base=base, kind="define", source="plan"))
+            with log.open("a", encoding="utf-8", newline="\n") as output:
+                output.write(f"- 2026-01-01 — define — build recovery: {marker}\n")
+                output.write("- 2026-01-01 — plan — planning started\n")
+        with log.open("a", encoding="utf-8", newline="\n") as output:
+            output.write("- 2026-01-01 — plan — plan approved\n")
+        self.rewrite_state(phase="plan", status="done")
+        self.move("build", "active", "build started")
+        self.move("build", "blocked", "build blocked: wave 1: first blocker")
+        self.commit()
+        self.assertEqual(self.cli("route")["route"]["action"], "run-phase")
+        self.reopen("plan")
+
+    def test_define_laps_count_toward_four_repairs(self):
+        self.blocked_after_repairs("a", "b", "c", "d", "e", kind="define")
+        self.assertIn("four", self.cli("status")["handoff"]["router_next"])
+        self.assertIn("four", self.move("define", "active", "build intent corrections requested", success=False))
+        self.assertIn("four", self.move("plan", "active", "build plan repair requested", success=False))
+
+    def test_repair_limit_ignores_new_wave_numbers(self):
+        self.blocked_after_repairs("bad graph", "wave 2: bad graph", "wave 3: bad graph")
+        self.assertIn("same fault", self.cli("status")["handoff"]["router_next"])
+        self.assertIn("same fault", self.move("plan", "active", "build plan repair requested", success=False))
+
+    def test_repair_limit_survives_later_reason_and_define(self):
+        self.blocked_after_repairs(*(["wave 1: bad graph"] * 3))
+        self.assertEqual(self.cli("route")["route"]["action"], "block")
+        self.move("build", "blocked", "build blocked: wave 1: bad graph (again)")
+        self.assertEqual(self.cli("route")["route"]["action"], "block")
+        self.commit()
+        self.assertIn("same fault", self.move("define", "active", "build intent corrections requested", success=False))
+        self.assertIn("same fault", self.move("plan", "active", "build plan repair requested", success=False))
+        self.assertIn("same fault", self.move("build", "active", "build started", success=False))
+
+    def test_alternating_causes_hit_milestone_limit(self):
+        self.blocked_after_repairs("one", "two", "one", "two", "another")
+        self.assertIn("four", self.cli("status")["handoff"]["router_next"])
+        self.assertIn("four", self.move("define", "active", "build intent corrections requested", success=False))
+        self.assertIn("four", self.move("plan", "active", "build plan repair requested", success=False))
+
+    def test_reworded_faults_and_four_fresh_repairs_after_answer(self):
+        self.blocked_after_repairs("bad graph", "wrong dependencies", "cycle", "task order", "bad edge")
+        self.assertIn("four", self.cli("status")["handoff"]["router_next"])
+        ruling = 'Try once more with "T002" first.'
+        with tempfile.TemporaryDirectory() as directory:
+            reply = Path(directory) / "reply.txt"
+            reply.write_bytes((ruling + "\r\n").encode("utf-8-sig"))
+            args = ["renew-repair", "--expected-head", self.base, "--ruling-file", str(reply)]
+            self.assertEqual(self.cli(*args)["status"], "transitioned")
+        self.assertIn(ruling, self.cli("status")["handoff"]["outcome"])
+        self.assertIn(ruling, (self.project / "STATE.md").read_text(encoding="utf-8"))
+        # The authorized repair is the first of four since the answer.
+        for index in range(4):
+            if index:
+                self.assertEqual(self.cli("route")["route"]["action"], "run-phase")
+                self.reopen("plan")
+            self.cli("prepare-build-recovery")
+            self.cli("approve", "--kind", "plan", "--expected-head", git(self.repo, "rev-parse", "HEAD"))
+            self.move("build", "active", "build started")
+            self.move("build", "blocked", f"build blocked: wave {index + 1}: new reason {index}")
+            self.base = self.commit()
+        self.assertIn("four", self.cli("status")["handoff"]["router_next"])
+        self.assertIn("four", self.move("plan", "active", "build plan repair requested", success=False))
+
+    def test_third_repair_requires_a_person_across_processes(self):
+        event = "build blocked: wave 1: dependency deadlock"
+        # An older single-wave dispatch did not include the wave number.
+        self.move("build", "blocked", "build blocked: dependency deadlock")
+        self.base = self.commit()
+        bases = []
+        for _ in range(2):
+            bases.append(self.base)
+            self.close_plan_repair()
+            self.move("build", "blocked", event)
+            self.base = self.commit()
+        self.assertEqual(self.cli("route")["route"]["action"], "block")
+        status = self.cli("status")
+        handoff = status["handoff"]["router_next"]
+        for detail in ("wave 1", "dependency deadlock", "plan and tasks unchanged",
+                       *(base[:12] for base in bases)):
+            self.assertIn(detail, handoff)
+        self.assertIn("renew-repair", self.move(
+            "plan", "active", "build plan repair requested", success=False))
+        self.assertIn("renew-repair", self.move("build", "active", "build started", success=False))
+        self.assertIn("only by the recovery helper", self.move(
+            "build", "blocked", "owner renewed plan repair: fake", success=False))
+        blocked = status["git"]["head"]
+        ruling = "Yes, try once more.  Keep T001's interface."
+        args = ["renew-repair", "--expected-head", blocked]
+        log = self.project / "STATE.md"
+        original = log.read_bytes()
+        self.assertIn("--ruling", self.cli(*args, success=False))
+        self.assertIn("--expected-head", self.cli("renew-repair", "--ruling", ruling, success=False))
+        for invalid in ("", "  ", "TBD", "<owner ruling>", "[placeholder]", "...", "yes\nbuild started",
+                        "[insert actual reply here]", "{user approval}", "yes\x01", "yes\tgo"):
+            with self.subTest(invalid=invalid):
+                self.assertIn("ruling", self.cli(*args, "--ruling", invalid, success=False))
+        self.assertEqual(log.read_bytes(), original)
+        git(self.repo, "commit", "--allow-empty", "-qm", "HEAD changed while asking")
+        self.assertIn("blocked commit", self.cli(*args, "--ruling", ruling, success=False))
+        self.assertEqual(log.read_bytes(), original)
+        self.assertEqual(self.cli("route")["route"]["action"], "block")
+        self.base = self.cli("status")["git"]["head"]
+        args = ["renew-repair", "--expected-head", self.base, "--ruling", ruling]
+        self.assertEqual(self.cli(*args)["status"], "transitioned")
+        self.cli(*args, success=False)
+        recorded = log.read_text(encoding="utf-8")
+        self.assertEqual(recorded.count(ruling), 1)
+        self.assertIn(f"owner renewed plan repair: {self.base}: {ruling}", recorded)
+        self.assertIn(ruling, self.cli("status")["handoff"]["outcome"])
+        self.assertEqual(self.cli("route")["route"]["mode"], "build-repair")
+        self.cli("prepare-build-recovery")
+        self.cli("approve", "--kind", "plan", "--expected-head", git(self.repo, "rev-parse", "HEAD"))
+        self.move("build", "active", "build started")
+        self.move("build", "blocked", event)
+        self.commit()
+        self.assertNotIn(ruling, self.cli("status")["handoff"]["outcome"])
+        self.assertIn("blocked commit", self.cli(*args, success=False))
+        self.assertEqual(self.cli("route")["route"]["action"], "block")
+        for other in ("wave 2: dependency deadlock", "wave 1: blocked recovery"):
+            self.move("build", "blocked", f"build blocked: {other}")
+            self.assertEqual(self.cli("route")["route"]["action"], "block")
+        blocked = self.commit()
+        self.cli("renew-repair", "--expected-head", blocked, "--ruling", "Try a different split.")
+        history = git(self.repo, "show", "HEAD:.project/STATE.md")
+        self.assertEqual(history.count("owner renewed plan repair:"), 2)
+        self.assertIn(f"owner renewed plan repair: {blocked}: Try a different split.", history)
+
+    def test_second_planning_correction_checkpoints_only_prepared_reviews(self):
+        self.rewrite_state(phase="plan", status="active")
+        self.move("define", "active", "plan intent corrections requested")
+        backup = Path(self.cli("prepare-build-recovery")["path"])
+        intent = self.project / "intent/INTENT.md"
+        intent.write_bytes(intent.read_bytes() + b"\n## Corrections\n\nUser: change the demo output.\n")
+        self.move("define", "done", "milestone intent approved")
+        self.move("plan", "active", "planning started")
+        for extra in (backup / "extra.md", backup.parent / "unexpected.md"):
+            extra.write_bytes(b"foreign")
+            self.move("define", "active", "plan intent corrections requested", success=False)
+            extra.unlink()
+        self.move("define", "active", "plan intent corrections requested")
+        saved = (backup / "PLAN-PANEL.md").relative_to(self.repo.resolve()).as_posix()
+        self.assertIn("Old plan approval", git(self.repo, "show", f"HEAD:{saved}"))
+        self.assertEqual(self.cli("route")["recovery"]["source"], "plan")
+        self.cli("prepare-build-recovery")
+
+    def retry_failed_correction(self, edit):
+        self.rewrite_state(phase="plan", status="active")
+        self.commit()
+        log = self.project / "STATE.md"
+        draft = self.project / "plan/PLAN.md"
+        if edit:
+            draft.write_bytes(draft.read_bytes() + b"\nEdited plan\n")
+        event = "plan intent corrections requested"
+        if sys.platform == "win32":
+            with log.open("rb"):
+                self.assertIn("PermissionError", self.move("define", "active", event, success=False))
+        else:
+            # POSIX allows replacing open files. Occupy the atomic writer's scratch path instead.
+            (self.repo / ".git/info").mkdir(exist_ok=True)
+            with (self.repo / ".git/info/exclude").open("a") as exclude:
+                exclude.write("\n.STATE.md.gsd-path-tmp\n")
+            scratch = self.project / ".STATE.md.gsd-path-tmp"
+            scratch.touch()
+            self.assertIn("atomic-write", self.move("define", "active", event, success=False))
+            scratch.unlink()
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        if edit:
+            self.assertIn("Edited plan", git(self.repo, "show", "HEAD:.project/plan/PLAN.md"))
+        self.assertEqual(self.move("define", "active", event)["state"]["phase"], "define")
+
+    def test_retry_clean_correction_after_failed_write(self):
+        self.retry_failed_correction(False)
+
+    def test_retry_edited_correction_after_failed_write(self):
+        self.retry_failed_correction(True)
+
+    def test_repeat_correction_after_checkout(self):
+        self.rewrite_state(phase="plan", status="active")
+        self.commit()
+        self.move("define", "active", "plan intent corrections requested")
+        git(self.repo, "checkout", "HEAD", "--", ".project/STATE.md")
+        self.move("define", "active", "plan intent corrections requested")
+        self.assertEqual(self.cli("route")["recovery"]["source"], "plan")
+
+    def test_draft_refuses_handwritten_renewal_until_undone(self):
+        self.rewrite_state(phase="plan", status="active")
+        self.base = self.commit()
+        log = self.project / "STATE.md"
+        event = f"owner renewed plan repair: {self.base}: continue"
+        log.write_bytes(log.read_bytes() + f"- 2026-01-01 — plan — {event}\r\n".encode())
+        for failure in (self.move("define", "active", "plan intent corrections requested", success=False),
+                        self.cli("approve", "--kind", "plan", "--expected-head", self.base, success=False)):
+            self.assertIn("owner renewed plan repair:", failure)
+            self.assertIn("use pipeline_state.py renew-repair", failure)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.base)
+        git(self.repo, "checkout", "HEAD", "--", ".project/STATE.md")
+        self.move("define", "active", "plan intent corrections requested")
+
+    def test_renewal_commits_once_in_linked_worktree_with_crlf(self):
+        self.blocked_after_repairs("graph", "graph", "graph")
+        primary = self.repo
+        git(primary, "checkout", "-qb", "other")
+        with tempfile.TemporaryDirectory() as directory:
+            self.repo = Path(directory).resolve() / "linked"
+            git(primary, "worktree", "add", "-q", str(self.repo), "gsd-path/M001")
+            self.project = self.repo / ".project"
+            args = ["renew-repair", "--expected-head", self.base, "--ruling", "Proceed once."]
+            self.cli(*args)
+            renewed = git(self.repo, "rev-parse", "HEAD")
+            self.assertEqual(git(self.repo, "rev-parse", "HEAD^"), self.base)
+            self.assertEqual(git(self.repo, "diff", "--name-only", self.base), ".project/STATE.md")
+            self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+            self.cli(*args, success=False)
+            self.assertEqual(git(self.repo, "rev-parse", "HEAD"), renewed)
+            self.assertEqual(git(self.repo, "show", "HEAD:.project/STATE.md").count("Proceed once."), 1)
+            self.assertEqual(git(primary, "rev-parse", "HEAD"), self.base)
+            self.cli("prepare-build-recovery")
+            log = self.project / "STATE.md"
+            log.write_bytes(log.read_text(encoding="utf-8").replace("\n", "\r\n").encode())
+            self.move("define", "active", "plan intent corrections requested")
+
+    def test_rejected_renewal_commit_can_retry(self):
+        self.blocked_after_repairs("graph", "graph", "graph")
+        hook = self.repo / ".git/hooks/pre-commit"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_bytes(b"#!/bin/sh\necho 'reject renewal' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        args = ["renew-repair", "--expected-head", self.base, "--ruling", "One more time."]
+        self.assertIn("reject renewal", self.cli(*args, success=False))
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual(self.cli("route")["route"]["action"], "block")
+        hook.unlink()
+        self.cli(*args)
+        self.assertIn("One more time.", git(self.repo, "show", "HEAD:.project/STATE.md"))
+
+    def test_draft_refuses_nonregular_index_entries(self):
+        self.rewrite_state(phase="plan", status="active")
+        draft = self.project / "plan/PLAN.md"
+        draft.write_bytes(draft.read_bytes() + b"\nstaged draft\n")
+        git(self.repo, "add", ".project/plan/PLAN.md")
+        index = git(self.repo, "write-tree")
+        # Model the index Git produces when the file changes at add time.
+        # Use Git modes directly so Windows needs no symlink privilege.
+        for mode, oid in (("120000", git(self.repo, "rev-parse", "HEAD:.project/plan/PLAN.md")),
+                          ("160000", self.base)):
+            with self.subTest(mode=mode):
+                script = f"""
+import sys, subprocess
+sys.path.insert(0, {str(SCRIPT.parent)!r})
+import isolation, pipeline_state
+stage = isolation._stage_paths
+def switched(repo, flag, paths):
+    stage(repo, flag, paths)
+    if paths:
+        subprocess.run(["git", "update-index", "--add", "--cacheinfo",
+                        "{mode},{oid},.project/plan/PLAN.md"], cwd=repo, check=True)
+isolation._stage_paths = switched
+sys.exit(pipeline_state.main())
+"""
+                result = subprocess.run([
+                    sys.executable, "-B", "-c", script, "transition", "--repo", str(self.repo),
+                    "--expect-phase", "plan", "--expect-status", "active", "--expect-branch", "gsd-path/M001",
+                    "--expect-archive", "null", "--set-phase", "define", "--set-status", "active",
+                    "--event", "plan intent corrections requested"], capture_output=True, encoding="utf-8")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("link or submodule", result.stderr)
+                self.assertEqual(git(self.repo, "write-tree"), index)
+                self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.base)
+
+    @staticmethod
+    def file_link(link, target):
+        try:
+            link.symlink_to(target)
+        except OSError:
+            if sys.platform != "win32":
+                raise
+            os.link(target, link)
+
+    def test_linked_journal_is_not_read_or_removed(self):
+        journal = self.legacy_draft()
+        with tempfile.TemporaryDirectory() as directory:
+            outside = Path(directory) / "outside.json"
+            journal.replace(outside)
+            self.file_link(journal, outside)
+            try:
+                failure = self.cli("resume-checkpoint", success=False)
+                self.assertIn("journal", failure)
+                self.assertTrue(outside.is_file())
+                self.assertTrue(os.path.lexists(journal))
+            finally:
+                journal.unlink(missing_ok=True)
+
+    def test_journal_directory_cannot_redirect(self):
+        link = self.repo / ".git/gsd-path-bind-next"
+        with tempfile.TemporaryDirectory() as directory:
+            if sys.platform == "win32":
+                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), directory],
+                               check=True, capture_output=True)
+            else:
+                link.symlink_to(directory, target_is_directory=True)
+            try:
+                self.assertIn("journal", self.cli("route", success=False))
+            finally:
+                link.rmdir() if sys.platform == "win32" else link.unlink()
+
+    def test_linked_worktree_checks_its_own_journal(self):
+        primary = self.repo
+        with tempfile.TemporaryDirectory() as directory:
+            self.repo = Path(directory).resolve() / "linked"
+            git(primary, "worktree", "add", "-qb", "gsd-path/M002", str(self.repo))
+            self.project = self.repo / ".project"
+            self.rewrite_state(phase="plan", status="active", branch="gsd-path/M002")
+            admin = Path(git(self.repo, "rev-parse", "--absolute-git-dir"))
+            journal = admin / "gsd-path-state-checkpoint.json"
+            outside = Path(directory) / "journal.json"
+            outside.write_text(json.dumps(dict(
+                schema="gsd-path/state-checkpoint/v1", repo=str(self.repo), kind="plan-draft",
+                project_dir=".project", branch="gsd-path/M002", expected_head=self.base,
+                artifact_digest="a" * 64)), encoding="utf-8")
+            self.file_link(journal, outside)
+            try:
+                self.assertIn("journal", self.cli("resume-checkpoint", success=False))
+                self.assertTrue(outside.is_file())
+            finally:
+                journal.unlink(missing_ok=True)
+            shutil.copyfile(outside, journal)
+            self.assertEqual(self.cli("resume-checkpoint")["status"], "retry")
+            self.assertFalse(journal.exists())
+
+    def test_ruling_file_is_bounded_and_regular(self):
+        self.blocked_after_repairs("graph", "graph", "graph")
+        args = ["renew-repair", "--expected-head", self.base, "--ruling-file"]
+        with tempfile.TemporaryDirectory() as directory:
+            reply = Path(directory) / "reply"
+            link = Path(directory) / "linked"
+            reply.write_bytes(b"Try one more repair.")
+            self.file_link(link, reply)
+            self.assertIn("ruling-file", self.cli(*args, str(link), success=False))
+            link.unlink()
+            reply.write_bytes(b"x" * 65537)
+            self.assertIn("ruling-file", self.cli(*args, str(reply), success=False))
+            reply.write_bytes(b"x" * 65536)
+            self.assertEqual(self.cli(*args, str(reply))["status"], "transitioned")
+
+    def test_draft_hook_can_format_and_stage(self):
+        self.rewrite_state(phase="plan", status="active")
+        draft = self.project / "plan/PLAN.md"
+        draft.write_bytes(draft.read_bytes() + b"\nDraft\n")
+        hook = self.repo / ".git/hooks/pre-commit"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_bytes(b"#!/bin/sh\necho formatted >> .project/plan/PLAN.md\ngit add .project/plan/PLAN.md\n")
+        hook.chmod(0o755)
+        self.move("define", "active", "plan intent corrections requested")
+        self.assertIn("formatted", git(self.repo, "show", "HEAD:.project/plan/PLAN.md"))
+        self.assertEqual(self.cli("status")["state"]["phase"], "define")
+        self.assertFalse((self.repo / ".git/gsd-path-state-checkpoint.json").exists())
+
+    def interrupt_draft(self, after):
+        self.rewrite_state(phase="plan", status="active")
+        # Exit the CLI process on either side of the real Git checkpoint,
+        # without unwinding Python locks or running cleanup handlers.
+        script = f"""
+import os, sys
+sys.path.insert(0, {str(SCRIPT.parent)!r})
+import pipeline_state, state_checkpoint
+checkpoint = state_checkpoint._commit_draft
+def crash(*args):
+    if {after}:
+        checkpoint(*args)
+    os._exit(73)
+state_checkpoint._commit_draft = crash
+sys.exit(pipeline_state.main())
+"""
+        result = subprocess.run([
+            sys.executable, "-B", "-c", script, "transition", "--repo", str(self.repo),
+            "--expect-phase", "plan", "--expect-status", "active", "--expect-branch", "gsd-path/M001",
+            "--expect-archive", "null", "--set-phase", "define", "--set-status", "active",
+            "--event", "plan intent corrections requested"], capture_output=True)
+        self.assertEqual(result.returncode, 73, result.stderr)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD") != self.base, after)
+        draft = self.project / "plan/PLAN.md"
+        draft.write_bytes(draft.read_bytes() + b"\nEdited after exit\n")
+        self.assertEqual(self.cli("status")["state"]["phase"], "plan")
+        self.move("define", "active", "plan intent corrections requested")
+        self.assertIn("Edited after exit", git(self.repo, "show", "HEAD:.project/plan/PLAN.md"))
+        self.assertEqual(self.cli("route")["recovery"]["base"], git(self.repo, "rev-parse", "HEAD"))
+
+    def test_draft_exit_before_commit(self):
+        self.interrupt_draft(False)
+
+    def test_draft_exit_after_commit(self):
+        self.interrupt_draft(True)
+
+    def test_failed_draft_hook_restores_index_and_allows_retry(self):
+        self.rewrite_state(phase="plan", status="active")
+        draft = self.project / "plan/PLAN.md"
+        draft.write_bytes(draft.read_bytes() + b"\nstaged version\n")
+        git(self.repo, "add", ".project/plan/PLAN.md")
+        staged = git(self.repo, "write-tree")
+        draft.write_bytes(draft.read_bytes() + b"unstaged edit\n")
+        hook = self.repo / ".git/hooks/pre-commit"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_bytes(b"#!/bin/sh\necho revised >> .project/plan/PLAN.md\necho 'fix the draft title' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        failure = self.move("define", "active", "plan intent corrections requested", success=False)
+        self.assertIn("fix the draft title", failure)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.base)
+        self.assertFalse((self.repo / ".git/gsd-path-state-checkpoint.json").exists())
+        self.assertEqual(git(self.repo, "write-tree"), staged)
+        self.assertIn(b"unstaged edit\nrevised", draft.read_bytes())
+        self.assertEqual(self.cli("status")["state"]["phase"], "plan")
+        hook.unlink()
+        draft.write_bytes(draft.read_bytes() + b"corrected\n")
+        self.move("define", "active", "plan intent corrections requested")
+        self.assertIn("corrected", git(self.repo, "show", "HEAD:.project/plan/PLAN.md"))
+
+    def test_draft_refuses_junction_or_symlink_to_outside(self):
+        self.rewrite_state(phase="plan", status="active")
+        link = self.project / "research"
+        with tempfile.TemporaryDirectory() as other:
+            outside = Path(other)
+            (outside / "foreign.md").write_bytes(b"foreign research")
+            if sys.platform == "win32":
+                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(outside)],
+                               check=True, capture_output=True)
+            else:
+                link.symlink_to(outside, target_is_directory=True)
+            try:
+                error = self.move("define", "active", "plan intent corrections requested", success=False)
+                self.assertIn("link", error)
+                self.assertIn("research", error)
+                self.assertNotIn("member Prepare", error)
+                self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.base)
+                self.assertFalse((self.repo / ".git/gsd-path-state-checkpoint.json").exists())
+            finally:
+                if sys.platform == "win32":
+                    link.rmdir()
+                else:
+                    link.unlink()
+
+    def legacy_draft(self):
+        from scripts import pipeline_state, state_checkpoint
+        self.rewrite_state(phase="plan", status="active")
+        path = self.repo / ".git/gsd-path-state-checkpoint.json"
+        path.write_text(json.dumps(dict(
+            schema=pipeline_state.CHECKPOINT_SCHEMA, repo=str(self.repo.resolve()), kind="plan-draft",
+            project_dir=".project", branch="gsd-path/M001", expected_head=self.base,
+            artifact_digest=state_checkpoint._checkpoint_artifact_digest(self.project, set()),
+        )), encoding="utf-8")
+        return path
+
+    def test_legacy_draft_before_commit_can_retry_edited_files(self):
+        journal = self.legacy_draft()
+        draft = self.project / "plan/PLAN.md"
+        draft.write_bytes(draft.read_bytes() + b"\nEdited before commit\n")
+        self.assertIn("resume-checkpoint", self.move("plan", "blocked", "planning blocked", success=False))
+        self.assertEqual(self.cli("route")["route"]["action"], "resume-checkpoint")
+        self.assertEqual(self.cli("resume-checkpoint")["status"], "retry")
+        self.assertFalse(journal.exists())
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.base)
+        self.move("plan", "blocked", "planning blocked")
+        self.move("define", "active", "plan intent corrections requested")
+        self.assertIn("Edited before commit", git(self.repo, "show", "HEAD:.project/plan/PLAN.md"))
+
+    def test_draft_bookkeeping_names_checkpoint_helper(self):
+        self.rewrite_state(phase="plan", status="blocked")
+        for name in ("discuss/log.md", "REPOSITORY.md", "MEMBERS.md", "config.json", "LESSONS.md"):
+            path = self.project / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"{}")
+            with self.subTest(name=name):
+                error = self.move("define", "active", "plan intent corrections requested", success=False)
+                self.assertIn("isolation.py checkpoint", error)
+                self.assertIn(name, error)
+            path.unlink()
+
+    def test_draft_correction_checkpoints_without_approval(self):
+        self.rewrite_state(phase="plan", status="active")
+        draft = self.project / "plan/PLAN.md"
+        draft.write_bytes(draft.read_bytes() + b"\nDraft changes\n")
+        self.move("define", "active", "plan intent corrections requested")
+        base = git(self.repo, "rev-parse", "HEAD")
+        self.assertNotEqual(base, self.base)
+        self.assertIn("Draft changes", git(self.repo, "show", "HEAD:.project/plan/PLAN.md"))
+        committed = git(self.repo, "show", "HEAD:.project/STATE.md")
+        self.assertIn("phase: plan", committed)
+        self.assertNotIn("plan approved", committed)
+        self.assertEqual(self.cli("route")["recovery"]["base"], base)
+        self.cli("prepare-build-recovery")
+
+    def test_plan_draft_refuses_staged_and_untracked_nonplanning_files(self):
+        self.rewrite_state(phase="plan", status="blocked")
+        for name in ("app.py", ".project/archive/001-demo/foreign.md", ".project/build/output"):
+            path = self.repo / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(b"foreign")
+            if name == "app.py":
+                git(self.repo, "add", name)
+            self.assertIn(name, self.move("define", "active", "plan intent corrections requested", success=False))
+            self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.base)
+            self.assertFalse((self.repo / ".git/gsd-path-state-checkpoint.json").exists())
+            if name == "app.py":
+                git(self.repo, "restore", "--staged", "--worktree", name)
+            else:
+                path.unlink()
+
+    def test_legacy_draft_after_formatted_commit_preserves_later_edits(self):
+        journal = self.legacy_draft()
+        draft = self.project / "plan/PLAN.md"
+        draft.write_bytes(draft.read_bytes() + b"\nformatted\n")
+        git(self.repo, "add", ".project")
+        git(self.repo, "commit", "-qm", "build: checkpoint planning draft",
+            "-m", "Why: preserve the unapproved plan before intent correction")
+        head = git(self.repo, "rev-parse", "HEAD")
+        draft.write_bytes(draft.read_bytes() + b"later edit\n")
+        self.assertEqual(self.cli("status")["route"]["kind"], "plan-draft")
+        result = self.cli("resume-checkpoint")
+        self.assertEqual(result["commit"], head)
+        self.assertFalse(journal.exists())
+        self.assertIn(b"later edit", draft.read_bytes())
+        self.assertNotIn("later edit", git(self.repo, "show", "HEAD:.project/plan/PLAN.md"))
+        self.move("define", "active", "plan intent corrections requested")
+        self.assertIn("later edit", git(self.repo, "show", "HEAD:.project/plan/PLAN.md"))
+
+    def test_interrupted_draft_rejects_a_foreign_commit(self):
+        journal = self.legacy_draft()
+        foreign = self.commit()
+        self.assertIn("primary HEAD differs", self.cli("resume-checkpoint", success=False))
+        self.assertTrue(journal.exists())
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), foreign)
 
     def test_naming_a_legacy_milestone_after_recovery_closes_keeps_status_alive(self):
         from scripts import dispatch_driver

@@ -6,6 +6,8 @@ Sources:
   gives one usage record per model response, ``task_started`` gives timing.
 - Claude Code transcripts (``~/.claude/projects/*/*.jsonl``): each assistant
   record carries ``message.model`` and ``message.usage``.
+- gsd-pi project ledgers (``.gsd/metrics.json``): completed units include their
+  own tokens and cost.
 
 Cost is tokens × a per-model price table (USD per million tokens) from the
 daemon config. A model without a price contributes tokens only.
@@ -14,8 +16,10 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 import os
 import re
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +30,13 @@ SKILL_RE = re.compile(r"\$gsd-path-[a-z][a-z-]*")
 TASK_RE = re.compile(r"\bT\d{3,}\b")
 HEAD_BYTES = 65536
 RECENT_LIMIT = 20
+# The SDK wrapper identifies a candidate adapter transcript. It does not
+# identify the unit or prove that the ledger captured its usage.
+GSD_PI_CLAUDE_PROMPT = (
+    "Respond only to the final user message below. Do not emit <user_message>, "
+    "<assistant_message>, or <prior_system_context> tags in your response.\n\n"
+    "<tool_context>\nYou are running inside Claude Code. Use these exact tool names"
+)
 
 DEFAULT_SESSION_DIRS = (
     "~/.codex/sessions",
@@ -79,7 +90,8 @@ def cost_for(prices: dict, model: Optional[str], tokens_in: int, cached: int, to
             + tokens_out * float(price.get("output", 0))) / 1e6
 
 
-def parse_session(path: Path) -> Tuple[Optional[str], List[dict]]:
+def parse_session(path: Path, *, mark_adapters: bool = False,
+                  message_ids: Optional[Dict[int, str]] = None) -> Tuple[Optional[str], List[dict]]:
     """Return (cwd, records) for one Codex rollout or Claude transcript."""
     cwd: Optional[str] = None
     records: List[dict] = []
@@ -87,6 +99,7 @@ def parse_session(path: Path) -> Tuple[Optional[str], List[dict]]:
     task: Optional[str] = None
     model: Optional[str] = None
     host = "codex"
+    gsd_pi_adapter = False
     turn_started: Dict[str, float] = {}
     last_at: Dict[str, float] = {}
     try:
@@ -106,6 +119,7 @@ def parse_session(path: Path) -> Tuple[Optional[str], List[dict]]:
                     message = record["message"]
                     text = _text_of(message.get("content"))
                     if kind == "user":
+                        gsd_pi_adapter = gsd_pi_adapter or text.lstrip().startswith(GSD_PI_CLAUDE_PROMPT)
                         skill = skill or _first(SKILL_RE, text)
                         task = task or _first(TASK_RE, text)
                         continue
@@ -120,6 +134,9 @@ def parse_session(path: Path) -> Tuple[Optional[str], List[dict]]:
                         "tokens_out": _num(usage.get("output_tokens")), "duration_s": None,
                         "subagent": bool(record.get("isSidechain")),
                     })
+                    message_id = message.get("id")
+                    if message_ids is not None and isinstance(message_id, str) and message_id:
+                        message_ids[id(records[-1])] = message_id
                     continue
                 if not isinstance(payload, dict):
                     continue
@@ -160,6 +177,8 @@ def parse_session(path: Path) -> Tuple[Optional[str], List[dict]]:
         agent = f"{agent} · {task}"
     for entry in records:
         entry["agent"] = agent + (" · subagent" if entry.pop("subagent", False) else "")
+        if mark_adapters and gsd_pi_adapter:
+            entry["_gsd_pi_adapter"] = True
     return cwd, records
 
 
@@ -176,11 +195,14 @@ def _add(slot: dict, tokens: int, cost: Optional[float], duration: Optional[floa
 def _finish(slot: dict) -> dict:
     """Round the cost, or drop it when no turn in the slot had a price."""
     out = dict(slot)
-    out["cost"] = round(slot["cost"], 2) if slot.pop("priced", 0) else None
-    out.pop("priced", None)
+    out["cost"] = _rounded_cost(slot["cost"], 2) if out.pop("priced", 0) else None
     if "duration_s" in out:
         out["duration_s"] = round(out["duration_s"], 1)
     return out
+
+
+def _rounded_cost(cost: Optional[float], digits: int) -> Optional[float]:
+    return round(cost, digits) if cost is not None and math.isfinite(cost) else None
 
 
 def _first(pattern: "re.Pattern", text: str) -> Optional[str]:
@@ -203,6 +225,111 @@ def _read_head_cwd(path: Path) -> Optional[str]:
         return match.group(1)
 
 
+def _metric_number(value) -> bool:
+    return type(value) in (int, float) and 0 <= value <= sys.float_info.max
+
+
+def _parent_transcript(path: Path) -> Optional[Path]:
+    if path.parent.name == "subagents":
+        session = path.parent.parent
+        return session.with_name(session.name + ".jsonl")
+    return None
+
+
+def _token_counts(records: List[dict]) -> Tuple[int, ...]:
+    return tuple(sum(record[key] for record in records)
+                 for key in ("tokens_in", "tokens_cached", "tokens_out"))
+
+
+def _model_name(record: dict) -> str:
+    model = record.get("model")
+    return model.rsplit("/", 1)[-1] if isinstance(model, str) else ""
+
+
+def _covered_transcripts(groups: Dict[str, List[dict]], units: List[dict],
+                         message_ids: Dict[int, str]) -> set:
+    """Match whole sessions to units without relying on a time window alone."""
+    windows = []
+    for index, unit in enumerate(units):
+        model, usage = _model_name(unit), _token_counts([unit])
+        if model.startswith("claude-") and any(usage):
+            start = _epoch(unit["at"])
+            windows.append((index, model, start, start + unit["duration_s"], usage))
+    candidates: Dict[int, List[str]] = {}
+    matches: Dict[str, List[int]] = {}
+    counts = {}
+    for name, records in groups.items():
+        # Claude repeats usage on each content block. Only the last line per
+        # message participates in matching, leaving the displayed logs intact.
+        messages = {message_ids.get(id(record), id(record)): record for record in records}
+        records = list(messages.values())
+        usage = counts[name] = _token_counts(records)
+        timestamps = [_epoch(record.get("at")) for record in records]
+        if not any(usage) or any(at is None for at in timestamps):
+            continue
+        first, last = min(timestamps), max(timestamps)
+        parent_models = {_model_name(record) for record in records if record.get("_gsd_pi_adapter")}
+        for index, model, start, finish, recorded in windows:
+            if (parent_models == {model} and start <= first <= last <= finish
+                    and all(actual <= limit for actual, limit in zip(usage, recorded))):
+                matches.setdefault(name, []).append(index)
+                candidates.setdefault(index, []).append(name)
+
+    covered = set()
+    for index, names in candidates.items():
+        # Even if a subset could balance the ledger, competing candidates
+        # could have supplied those tokens. Keep the raw sessions in that case.
+        if any(len(matches[name]) != 1 for name in names):
+            continue
+        combined = tuple(map(sum, zip(*(counts[name] for name in names))))
+        if combined == _token_counts([units[index]]):
+            covered.update(names)
+    return covered
+
+
+def _gsd_pi_records(root: str, milestone_ids: set) -> List[dict]:
+    try:
+        ledger = json.loads((Path(root) / ".gsd" / "metrics.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return []
+    units = ledger.get("units") if isinstance(ledger, dict) else None
+    if not isinstance(units, list):
+        return []
+    by_unit: Dict[tuple, dict] = {}
+    for unit in units:
+        if not isinstance(unit, dict):
+            continue
+        kind, unit_id = unit.get("type"), unit.get("id")
+        start, finish = unit.get("startedAt"), unit.get("finishedAt")
+        if not all(isinstance(part, str) and part for part in (kind, unit_id)):
+            continue
+        # Bound timestamps to the range datetime can represent.
+        if not all(_metric_number(ts) and ts < 253402300799000 for ts in (start, finish)) or finish < start:
+            continue
+        key = (kind, unit_id, start)
+        previous = by_unit.get(key)
+        if previous is None or previous["finishedAt"] <= finish:
+            by_unit[key] = unit
+
+    records = []
+    for (kind, unit_id, start), unit in by_unit.items():
+        tokens = unit.get("tokens")
+        tokens = tokens if isinstance(tokens, dict) else {}
+        counts = {name: _num(value) for name, value in tokens.items() if _metric_number(value)}
+        model, cost = unit.get("model"), unit.get("cost")
+        milestone = unit_id.split("/", 1)[0]
+        records.append({
+            "host": "gsd-pi", "agent": f"gsd-pi {kind}", "model": model if isinstance(model, str) else None,
+            "at": _iso(start / 1000), "turn": f"gsd-pi:{kind}:{unit_id}:{start}",
+            "tokens_in": counts.get("input", 0) + counts.get("cacheWrite", 0),
+            "tokens_cached": counts.get("cacheRead", 0), "tokens_out": counts.get("output", 0),
+            "duration_s": (unit["finishedAt"] - start) / 1000,
+            "milestone": milestone if milestone in milestone_ids else None,
+            "reported_cost": cost if _metric_number(cost) else None,
+        })
+    return records
+
+
 class SessionIndex:
     """Incrementally parsed session files, keyed by path; only files whose cwd
     lies under a watched root are parsed in full."""
@@ -216,7 +343,7 @@ class SessionIndex:
         # does not re-read the head of every session file on the machine.
         self._cwd: Dict[str, Optional[str]] = self._load_cache()
         self._unresolved: Dict[str, Tuple[int, int]] = {}
-        self._parsed: Dict[str, Tuple[Tuple[int, float], List[dict]]] = {}
+        self._parsed: Dict[str, Tuple[Tuple[int, float], List[dict], Dict[int, str]]] = {}
 
     def set_dirs(self, patterns: Iterable[str]) -> None:
         """Use new session folders and forget records parsed from folders no longer listed."""
@@ -291,7 +418,11 @@ class SessionIndex:
                     else:
                         self._unresolved.pop(key, None)
                     new_heads += 1
-            root = self._owner(self._cwd[key], roots)
+            cwd = self._cwd[key]
+            parent = _parent_transcript(path) if not cwd else None
+            if parent is not None:
+                cwd = self._cwd.get(str(parent)) or _read_head_cwd(parent)
+            root = self._owner(cwd, roots)
             if root is None:
                 continue
             try:
@@ -302,30 +433,60 @@ class SessionIndex:
             cached = self._parsed.get(key)
             if cached is not None and cached[0] == stamp:
                 continue
-            cwd, records = parse_session(path)
+            message_ids: Dict[int, str] = {}
+            cwd, records = parse_session(path, mark_adapters=True, message_ids=message_ids)
             if cwd and self._cwd[key] is None:
                 self._cwd[key] = cwd
-            self._parsed[key] = (stamp, records)
+            self._parsed[key] = (stamp, records, message_ids)
         if new_heads:
             self._save_cache()
 
     def records_for(self, root: str) -> List[dict]:
+        return self._project_records(root)
+
+    def _project_records(self, root: str, *, units: Optional[List[dict]] = None) -> List[dict]:
         root = os.path.abspath(root)
         out: List[dict] = []
-        for key, (_stamp, records) in self._parsed.items():
-            if self._owner(self._cwd.get(key), [root]) == root:
+        groups: Dict[str, List[dict]] = {}
+        group_message_ids: Dict[int, str] = {}
+        for key, (_stamp, records, message_ids) in self._parsed.items():
+            parent = _parent_transcript(Path(key)) if units is not None else None
+            parent_key = str(parent) if parent is not None else key
+            cwd = self._cwd.get(key) or self._cwd.get(parent_key)
+            if self._owner(cwd, [root]) != root:
+                continue
+            parent_records = self._parsed.get(parent_key, (None, [], {}))[1]
+            if units is not None and records and any(entry.get("_gsd_pi_adapter") for entry in parent_records):
+                groups.setdefault(parent_key, []).extend(records)
+                group_message_ids.update(message_ids)
+            elif self._cwd.get(key):
                 out.extend(records)
+        if units is not None:
+            covered = _covered_transcripts(groups, units, group_message_ids)
+            for name, records in groups.items():
+                if name not in covered:
+                    out.extend(records)
+        out = [{key: value for key, value in entry.items() if key != "_gsd_pi_adapter"}
+               if entry.get("_gsd_pi_adapter") else entry for entry in out]
         out.sort(key=lambda r: r.get("at") or "")
         return out
 
-    def spend_for(self, root: str, milestones: List[dict], current: Optional[str]) -> Optional[dict]:
+    def spend_for(self, root: str, milestones: List[dict], current: Optional[str], *,
+                  gsd_pi: bool = False) -> Optional[dict]:
         """Aggregate usage for a project.
 
         ``milestones`` are roadmap entries with ``number`` and optional
         ``manifest.shipped`` dates; a record dated on or before a shipped date
         belongs to the earliest such milestone, later records to ``current``.
+        For gsd-pi, only ledger units identify a milestone. Folder sessions
+        contribute to project totals without a milestone assignment.
         """
-        records = self.records_for(root)
+        if gsd_pi:
+            units = _gsd_pi_records(root, {m["number"] for m in milestones})
+            records = self._project_records(root, units=units) + units
+            records.sort(key=lambda r: r.get("at") or "")
+        else:
+            records = self.records_for(root)
         if not records:
             return None
         boundaries = sorted(
@@ -334,13 +495,17 @@ class SessionIndex:
         )
         totals = {"turns": 0, "prompts": set(), "tokens_in": 0, "tokens_cached": 0, "tokens_out": 0, "cost": 0.0, "priced": 0,
                   "duration_s": 0.0, "timed": 0}
-        models: Dict[str, dict] = {}
+        models: Dict[tuple, dict] = {}
         agents: Dict[str, dict] = {}
         by_milestone: Dict[str, dict] = {}
         unpriced: List[str] = []
         for entry in records:
-            cost = cost_for(self.prices, entry.get("model"), entry["tokens_in"], entry["tokens_cached"], entry["tokens_out"])
-            entry["cost"] = round(cost, 4) if cost is not None else None
+            cost = entry.get("reported_cost")
+            if cost is None:
+                cost = cost_for(self.prices, entry.get("model"), entry["tokens_in"], entry["tokens_cached"], entry["tokens_out"])
+            if cost is not None and not math.isfinite(cost):
+                cost = None
+            entry["cost"] = _rounded_cost(cost, 4)
             tokens = entry["tokens_in"] + entry["tokens_cached"] + entry["tokens_out"]
             totals["turns"] += 1
             totals["prompts"].add(entry.get("turn"))
@@ -356,18 +521,21 @@ class SessionIndex:
             else:
                 totals["cost"] += cost
                 totals["priced"] += 1
-            model_slot = models.setdefault(entry.get("model") or "unknown", {"model": entry.get("model") or "unknown", "host": entry["host"], "turns": 0, "tokens": 0, "cost": 0.0, "priced": 0})
+            model = entry.get("model") or "unknown"
+            model_key = (entry["host"] if gsd_pi else None, model)
+            model_slot = models.setdefault(model_key, {"model": model, "host": entry["host"], "turns": 0, "tokens": 0, "cost": 0.0, "priced": 0})
             _add(model_slot, tokens, cost)
             agent_slot = agents.setdefault(entry["agent"], {"agent": entry["agent"], "models": [], "turns": 0, "tokens": 0, "cost": 0.0, "priced": 0})
             _add(agent_slot, tokens, cost, entry.get("duration_s"))
             if entry.get("model") and entry["model"] not in agent_slot["models"]:
                 agent_slot["models"].append(entry["model"])
-            day = (entry.get("at") or "")[:10]
-            number = current
-            for shipped, candidate in boundaries:
-                if day and day <= shipped:
-                    number = candidate
-                    break
+            number = entry.get("milestone") if gsd_pi else current
+            if not gsd_pi:
+                day = (entry.get("at") or "")[:10]
+                for shipped, candidate in boundaries:
+                    if day and day <= shipped:
+                        number = candidate
+                        break
             if number:
                 _add(by_milestone.setdefault(number, {"turns": 0, "tokens": 0, "cost": 0.0, "priced": 0}), tokens, cost)
         return {
@@ -376,7 +544,7 @@ class SessionIndex:
             "tokens_in": totals["tokens_in"],
             "tokens_cached": totals["tokens_cached"],
             "tokens_out": totals["tokens_out"],
-            "cost": round(totals["cost"], 2) if totals["priced"] else None,
+            "cost": _rounded_cost(totals["cost"], 2) if totals["priced"] else None,
             "priced_turns": totals["priced"],
             "duration_s": round(totals["duration_s"], 1),
             "timed_turns": totals["timed"],

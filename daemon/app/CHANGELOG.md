@@ -6,6 +6,9 @@ The app has its own version and `app-v<version>` tags, separate from the
 
 ## [Unreleased]
 
+### Fixed
+- Read the gsd-pi lock heartbeat beside linked project state and match Claude transcript usage to a recorded unit using the last line of each message.
+
 ## [0.1.4] - 2026-12-26
 
 ### Fixed

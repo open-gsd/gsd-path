@@ -8,8 +8,10 @@ milestone registry in STATE.md.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
+import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -34,6 +36,14 @@ REGISTRY_RE = re.compile(r"^-\s+(✅|🔄|⏸️|⬜)\s+\*\*" + ID_RE + r":\*\*\
 REGISTRY_STATUS = {"✅": "complete", "🔄": "active", "⏸️": "parked", "⬜": "pending"}
 SLICE_LINE_RE = re.compile(r"^-\s+\[([ xX])\]\s+\*\*(S\d+):\s*(.+?)\*\*", re.MULTILINE)
 TASK_LINE_RE = re.compile(r"^-\s+\[([ xX])\]\s+\*\*(T\d+):\s*(.+?)\*\*", re.MULTILINE)
+UNIT_PREFIXES = {
+    "discuss": ("discuss-", "workflow-preferences"),
+    "research": ("research-",),
+    "plan": ("plan-", "refine-", "replan-", "reassess-", "gate-evaluate"),
+    "execute": ("execute-", "reactive-execute", "quick-task"),
+    "verify": ("run-uat", "validate-", "complete-", "worktree-merge", "rewrite-docs"),
+}
+LOCK_FRESH_SECONDS = 120
 
 
 def _text(path: Path) -> str:
@@ -41,6 +51,57 @@ def _text(path: Path) -> str:
         return path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return ""
+
+
+def _unit_step(unit: object) -> Optional[str]:
+    if isinstance(unit, str):
+        return next((step for step, prefixes in UNIT_PREFIXES.items() if unit.startswith(prefixes)), None)
+    return None
+
+
+def _pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        # os.kill(pid, 0) is a termination request on Windows.
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED
+        try:
+            return kernel.WaitForSingleObject(handle, 0) == 258  # WAIT_TIMEOUT: still running
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def live_unit_step(base: Path) -> Optional[str]:
+    try:
+        base = base.resolve()
+        lock = json.loads(_text(base / "auto.lock"))
+        pid = lock.get("pid")
+        step = _unit_step(lock.get("unitType"))
+        # proper-lockfile refreshes this mtime every ten seconds. A PID alone
+        # can belong to a different process since the metadata was written.
+        heartbeat_age = time.time() - base.with_name(base.name + ".lock").stat().st_mtime
+    except (ValueError, AttributeError, OSError, RuntimeError):
+        return None
+    if (step and abs(heartbeat_age) <= LOCK_FRESH_SECONDS
+            and type(pid) is int and 0 < pid <= 2**31 - 1 and _pid_alive(pid)):
+        return step
+    return None
 
 
 def _query(connection: sqlite3.Connection, *queries: str) -> List[dict]:
@@ -147,7 +208,7 @@ def read(status: ProjectStatus, base: Path) -> List[dict]:
     try:
         nxt = json.loads(_text(base / "state.json") or "{}").get("next") or {}
         status.next_skill = nxt.get("command") if isinstance(nxt.get("command"), str) else None
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, RecursionError):
         status.next_skill = None
 
     raw_phase = (_field(state_text, "Phase") or "").lower() or None
@@ -192,7 +253,13 @@ def read(status: ProjectStatus, base: Path) -> List[dict]:
     if status.current_wave is None:
         status.current_wave = next((index[s["id"]] for s in slices if (s["status"] or "").lower() not in CLOSED), None)
 
-    if raw_phase in STEP_OF:
+    live_step = live_unit_step(base)
+    if live_step:
+        status.phase = live_step
+    elif raw_phase == "pre-planning":
+        action = re.match(r"(discuss|research|plan)\b", (status.intent or "").lower())
+        status.phase = action.group(1) if action else STEP_OF[raw_phase]
+    elif raw_phase in STEP_OF:
         status.phase = STEP_OF[raw_phase]
     elif current is not None:
         # No STATE.md phase: derive it from the open slice's tasks.
@@ -212,7 +279,9 @@ def read(status: ProjectStatus, base: Path) -> List[dict]:
              if item.strip("*_ .").lower() not in ("none", "none yet")]
 
     all_closed = bool(milestones) and all((m["status"] or "").lower() in CLOSED for m in milestones)
-    if raw_phase == "complete" or all_closed:
+    if live_step:
+        status.workflow = {"state": "active", "label": f"In {live_step}"}
+    elif raw_phase == "complete" or all_closed:
         status.workflow = {"state": "shipped", "label": "Shipped"}
     elif raw_phase == "blocked":
         status.workflow = {"state": "blocked", "label": "Blocked", "reason": "STATE.md phase is blocked."}

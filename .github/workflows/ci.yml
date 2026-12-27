@@ -115,7 +115,12 @@ jobs:
         run: npm run test:daemon
 
   app:
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os == 'ubuntu-latest' && 'app' || 'app (Windows)' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
         working-directory: daemon/app
@@ -131,12 +136,13 @@ jobs:
         run: npm run build
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Linux build packages
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
       # The shell embeds the built frontend, so this runs after the build.
       - name: Shell tests
-        run: cargo test
+        run: cargo test --locked --bin gsd-path-app
         working-directory: daemon/app/src-tauri
 
   # The App release workflow runs only on an app-v* tag, so its upload script is

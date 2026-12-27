@@ -1128,7 +1128,7 @@ class Round:
         try:
             state, _, _ = pipeline_state.load_state(self.primary, self.project_dir)
             transition(self.primary, self.project_dir, self.receipt, state, {"status": "blocked"},
-                       f"build blocked: {cause}")
+                       f"build blocked: wave {self.options.wave}: {cause}")
             self.receipt["checkpoint"] = checkpoint_project(
                 self.primary, self.receipt, f"build: record {cause}", f"Why: {last['reason']}")
         except STOP_ERRORS as inner:
