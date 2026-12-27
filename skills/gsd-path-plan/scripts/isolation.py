@@ -1920,8 +1920,10 @@ def _finish_member_landing(
 def merge_member_upstream(coordinator: Path, member: str) -> Dict[str, object]:
     """Bring a member's recorded default into its bound checkout without moving any landing."""
     if __package__:
+        from . import members
         from .pipeline_state import load_state, PipelineStateError
     else:
+        import members
         from pipeline_state import load_state, PipelineStateError
     coordinator = require_directory(coordinator, "coordinator")
     with _member_landing_lock(coordinator):
@@ -1941,8 +1943,20 @@ def merge_member_upstream(coordinator: Path, member: str) -> Dict[str, object]:
         branch = entry["branch"]
         if branch != f"gsd-path/{project}-{state.branch.split('/')[-1]}":
             raise IsolationError(f"member {member} is locked to the wrong branch: {branch}")
-        default = member_default_branch(coordinator, member)
-        ref = f"refs/remotes/origin/{default}" if git_output(checkout, "remote") else f"refs/heads/{default}"
+        try:
+            recorded = {row["name"]: row for row in members.read_members(coordinator)}[member]
+        except members.MembersError as error:
+            raise IsolationError(str(error)) from error
+        except KeyError as error:
+            raise IsolationError(f"member {member} is not in MEMBERS.md") from error
+        default = members.default_branch(recorded)
+        if git_output(checkout, "remote"):
+            origin = run_git(checkout, "config", "--get-all", "remote.origin.url")
+            if origin.returncode or origin.stdout.partition("\n")[0] != recorded["remote"]:
+                raise IsolationError(f"member {member} origin does not match MEMBERS.md")
+            ref = f"refs/remotes/origin/{default}"
+        else:
+            ref = f"refs/heads/{default}"
         upstream = require_commit(checkout, ref)
         bound = Path(member_bound_checkout(coordinator, member)["checkout"])
         merge_head = Path(git_output(bound, "rev-parse", "--absolute-git-dir")) / "MERGE_HEAD"

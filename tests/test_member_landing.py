@@ -720,7 +720,8 @@ class MemberUpstreamTests(unittest.TestCase):
         origin = self.root / "origin.git"
         git(self.root, "clone", "--bare", "--no-local", str(self.member), str(origin))
         git(origin, "config", "uploadpack.allowFilter", "true")
-        git(self.member, "remote", "set-url", "origin", origin.as_uri())
+        recorded = git(self.member, "config", "--get", "remote.origin.url")
+        git(self.member, "config", f"url.{origin.as_uri()}.insteadOf", recorded)
         git(self.member, "config", "remote.origin.promisor", "true")
         (self.member / ".git/objects" / blob[:2] / blob[2:]).unlink()
         with mock.patch.dict(os.environ, {"GIT_NO_LAZY_FETCH": "0"}):
@@ -754,6 +755,16 @@ class MemberUpstreamTests(unittest.TestCase):
         self.assertNotIn("git commit", error)
         self.assertIn("merge aborted", error)
         self.assertNotEqual(isolation.run_git(self.bound, "rev-parse", "--verify", "MERGE_HEAD").returncode, 0)
+
+    def test_changed_origin_cannot_supply_a_descendant(self):
+        git(self.member, "remote", "set-url", "origin", "https://github.com/fork/web.git")
+        self.advance()
+        self.merge("web.*origin.*MEMBERS.md")
+
+    def test_other_remote_cannot_authorize_a_stale_origin_ref(self):
+        git(self.member, "remote", "rename", "origin", "other")
+        self.advance()
+        self.merge("web.*origin.*MEMBERS.md")
 
     def test_missing_remote_ref_does_not_merge_local_work(self):
         self.advance()
