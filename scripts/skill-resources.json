@@ -211,6 +211,7 @@
     "gsd-path-ship": [
       "references/runtime-selection.md",
       "references/operating-rules.md",
+      "references/build-recovery.md",
       "references/dispatch.md",
       "references/model-policy.md",
       "references/reviewer.md",

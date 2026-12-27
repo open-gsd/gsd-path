@@ -1716,6 +1716,10 @@ def review_brief(state: Dict[str, object], options: argparse.Namespace, primary:
         if task.get("status") == "withdrawn":
             lines.append(f"  The owner withdrew {task['task_id']} after it landed. Head it too. Its acceptance criteria "
                          "bind nobody; judge what is in the code now, removed or kept, against the owner's ruling in its Log.")
+    approved = contracts.approved_intent(primary, contracts.DEFAULT_PROJECT_DIR)
+    if approved:
+        lines.append("The owner corrected the approved intent. Judge the wave against INTENT.md as it is now, and write "
+                     f"the line `{contracts.APPROVED_INTENT_FIELD} {approved}` under `Depth:`.")
     if refused:
         lines.append(f"The last report for this cycle was not accepted: {' '.join(refused.split())}")
     if previous is not None:

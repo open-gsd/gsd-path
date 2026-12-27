@@ -16,6 +16,10 @@ Review scope: final
      from PLAN.md's Surface contract; put walkthrough detail in Check and Observed.
      The `- ✅` line may summarize Observed; do not omit it. -->
 
+<!-- After a corrected intent only, add this line under Depth with the value
+     from the brief; it says which approved text the wave was judged against:
+Approved intent: <value> -->
+
 Wave verdict: <pass | blocked — blocked if any task fails>
 Cycle: <C>
 Depth: <full | deep | verify-only — verify-only is orchestrator-written from

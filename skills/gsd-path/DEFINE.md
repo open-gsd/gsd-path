@@ -39,10 +39,12 @@ ROADMAP.md exists), `roadmap/done`
 lookahead track at `define/active|blocked` also requires both current-track
 inspection artifacts and a Log entry proving `inspect/done` for the same
 milestone after its latest activation; otherwise route to inspect.
-For an intent correction from Plan or a blocked build, use the
+For an intent correction from Plan, a blocked build, or a blocked ship, use the
 [build recovery contract](references/build-recovery.md). Follow its preparation
 and corrections procedure when the runtime returns mode `corrections`; keep
-the existing milestone identity and approval gate. Otherwise
+the existing milestone identity and approval gate. A correction from a blocked
+ship needs a new numbered entry before approval; when the owner refuses it,
+return to the blocked ship as that contract says. Otherwise
 `define/done` or any later phase blocks rather than overwriting approved
 intent and leaving downstream artifacts stale. When an active router supplies
 the lookahead track root `.project/next/`, require its STATE.md to be a regular
@@ -293,7 +295,7 @@ question. The rules change for every primary mode:
    question with approve first as `(recommended)` only when the evidence
    supports it. Record corrections verbatim under `## Corrections`, update the
    file, and present the new link before asking again. When STATE records a new
-   new-GitHub REPOSITORY.md binding, include its remote, default checkout, GSD
+   GitHub REPOSITORY.md binding, include its remote, default checkout, GSD
    Path branch, and primary worktree under `## Constraints`. Recompute and write
    the lane after every correction before relinking the file.
 

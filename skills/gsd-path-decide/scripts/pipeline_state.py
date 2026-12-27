@@ -19,6 +19,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 
 # Runtime helpers must not modify their immutable installation.
 sys.dont_write_bytecode = True
@@ -154,6 +155,8 @@ CROSS_PHASE_TRANSITIONS = {
     ("build", "active", "roadmap", "active"),
     ("build", "blocked", "roadmap", "active"),
     ("ship", "blocked", "plan", "active"),
+    ("ship", "blocked", "define", "active"),
+    ("define", "active", "ship", "blocked"),
     ("shipped", "done", "ship", "blocked"),
     ("shipped", "done", "define", "active"),
     ("shipped", "done", "inspect", "active"),
@@ -802,6 +805,9 @@ def phase_handoff(state: Mapping[str, object], route: Mapping[str, object], path
         router_next = f"Continue with {route['phase']}; honor its input and approval gates."
     else:
         next_action = router_next = f"{action}: {route['reason']}"
+    if route.get("offer"):
+        next_action, router_next = (
+            f"{text.rstrip('.')}. {route['offer']}" for text in (next_action, router_next))
     outcome = f"{state['phase']}/{state['status']}"
     if route.get("repair_ruling"):
         outcome += f". Owner authorized one more plan repair: {route['repair_ruling']}"
@@ -882,6 +888,179 @@ def _valid_patch_findings(repo: Path) -> bool:
         encoding="utf-8", errors="replace",
     )
     return result.returncode == 0
+
+
+TAKEOVER_JOURNAL_NAME = "gsd-path-adopt-repository.json"
+TAKEOVER_OFFER = (
+    "This project is not on GitHub yet: Path can create the repository, or use an empty one that you already have, after "
+    "it shows you every file that goes online and you approve; your state and your files stay as they are."
+)
+PUBLISH_OFFER = (
+    "This project is not on GitHub yet and holds work that is not Path's own ({}), so Path does not publish it. "
+    "Before you publish it yourself, look through the history: private files deleted later are still in it. Then commit "
+    "your work, create an empty GitHub repository as origin, push the default branch with all its commits, and run the "
+    "router again."
+)
+# What Path itself writes, by exact name. A folder name proves nothing: a file of the owner can be in any folder.
+_OWN_ROOTS = frozenset("agents claude cursor github grok kimi-code kiro opencode qwen".split())
+_OWN_SKILLS = frozenset(["path", "gsd-path", *("gsd-path-" + name for name in (
+    "build decide define discuss docs-audit forensics inspect loop migrate plan research roadmap ship undo").split())])
+_OWN_SKILL_FILES = frozenset([
+    "SKILL.md", "VERSION", "agents/openai.yaml", "examples/ci-repair.LOOP.md",
+    *(f"{name}.md" for name in "BUILD DECIDE DEFINE DOCS-AUDIT INSPECT PLAN RESEARCH ROADMAP SHIP".split()),
+    *(f"references/{name}.md" for name in (
+        "build-abandon build-native build-recovery codebase-mapper coder config decider dispatch docs-auditor "
+        "jev-review model-policy operating-rules planner researcher reviewer-final reviewer-panel "
+        "reviewer-skeptic reviewer-wave reviewer roadmapper runtime-selection spec-probes").split()),
+    *(f"scripts/{name}.py" for name in (
+        "_common archive_milestone bootstrap_repository build_recovery build_state check_docs_audit "
+        "check_handoffs check_task_briefs check_update core_hook_gate core_hook_settings detect_project "
+        "discussion_records discussion_validate dispatch_driver factory_status git_guard integration isolation "
+        "jev_review lean_verification loop_run members migrate_core model_policy path_config pipeline_diagnose "
+        "pipeline_git pipeline_state pipeline_undo program promote_lookahead review_findings review_panel roadmap "
+        "state_checkpoint state_promote status_runtime task_context token_budget workflow_run worktree_paths").split()),
+    *(f"templates/{name}.md" for name in (
+        "answers archive-manifest charter codebase dialogue docs-audit evidence examples/final-review "
+        "examples/gap-review examples/wave-review final-review gap-review intent loop patch-findings plan-panel "
+        "plan repository research-handoff roadmap skeptic state synthesis task wave-panel wave-review").split()),
+])
+_OWN_FILES = frozenset([
+    ".cursor/agents/gsd-path.md",
+    *(f".gsd-path/{name}" for name in "config.json git_guard.py guard_hook.py runtime.json status_runtime.py".split()),
+    *(f".project/{name}" for name in (
+        "STATE.md CHARTER.md ROADMAP.md SYNTHESIS.md LESSONS.md MEMBERS.md REPOSITORY.md config.json model-policy.json "
+        "intent/INTENT.md research/RESEARCH.md research/SYNTHESIS.md research/DOCS-AUDIT.md "
+        "research/evidence-codebase.md discuss/DIALOGUE.md discuss/ANSWERS.md").split()),
+])
+# The installer keeps the owner's text beside its own, so these count only when nothing else is in them.
+_OWN_CONTRACTS = {
+    "AGENTS.md": re.compile(r"\s*<!-- gsd-path:begin -->\n(?:(?!<!-- gsd-path:).)*<!-- gsd-path:end -->\s*", re.S),
+    "WORKFLOW.md": re.compile(r"# WORKFLOW\.md — GSD Path Pipeline SOP\n.*", re.S),
+    ".claude/CLAUDE.md": re.compile(r"@\.\./AGENTS\.md\n@\.\./WORKFLOW\.md\n"),
+}
+_HOOK_SETTINGS = frozenset({".claude/settings.json", ".codex/hooks.json", ".cursor/hooks.json"})
+
+
+def _own_file(path: str, read) -> bool:
+    """Whether Path wrote this file, and nothing of the owner is in it."""
+    if path in _OWN_CONTRACTS:
+        try:
+            return _OWN_CONTRACTS[path].fullmatch(read().replace("\r\n", "\n")) is not None
+        except (OSError, ValueError):
+            return False
+    if path not in _HOOK_SETTINGS:
+        root, _, rest = path.partition("/skills/")
+        skill, _, name = rest.partition("/")
+        return path in _OWN_FILES or (
+            root[:1] == "." and root[1:] in _OWN_ROOTS and skill in _OWN_SKILLS and name in _OWN_SKILL_FILES)
+    commands: list[str] = []
+
+    def pairs(items):
+        commands.extend(value for key, value in items if key.startswith("command") and isinstance(value, str))
+        return dict(items)
+
+    try:
+        settings = json.loads(read(), object_pairs_hook=pairs)
+    except (OSError, ValueError):
+        return False
+    return (isinstance(settings, dict) and set(settings) <= {"hooks", "version"} and bool(commands)
+            and all(re.search(r"\.gsd-path[/\\]+guard_hook\.py", command) for command in commands))
+
+
+def _through_link(repo: Path, path: str) -> bool:
+    """A link or junction shows a file of another folder under a name in this one."""
+    current = repo
+    for part in PurePosixPath(path).parts:
+        current /= part
+        if os.path.lexists(current) and _is_link_like(current.lstat()):
+            return True
+    return False
+
+
+def origin_address(repo: Path) -> Optional[str]:
+    """The address of origin as its owner wrote it, before Git rewrites anything."""
+    if not (repo / ".git").exists():
+        return None
+    listed = _run_git(repo, "config", "--get-all", "remote.origin.url", check=False).stdout.splitlines()
+    return listed[0] if listed else None
+
+
+def _origin_commits(repo: Path) -> Optional[set[str]]:
+    """The commits that origin names, from the last fetch or from origin itself; None when it cannot be read."""
+    tracked = _run_git(repo, "for-each-ref", "--format=%(objectname)", "refs/remotes/origin").stdout.split()
+    if tracked:
+        return set(tracked)
+    if origin_address(repo) is None:
+        return set()
+    try:
+        listed = subprocess.run(
+            _common.git_command(repo, "ls-remote", "origin"), capture_output=True, encoding="utf-8", errors="replace",
+            timeout=20, env={**_common.git_environment(), "GIT_TERMINAL_PROMPT": "0"})
+    except subprocess.TimeoutExpired:
+        return None
+    return {line.split("\t")[0] for line in listed.stdout.splitlines()} if listed.returncode == 0 else None
+
+
+def adoption_published(repo: Path) -> bool:
+    """Whether origin holds exactly the commit that a stopped adoption was approved to publish."""
+    journal = repo / ".git" / TAKEOVER_JOURNAL_NAME
+    try:
+        commit = json.loads(journal.read_text(encoding="utf-8"))["preview"]["commit"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return not journal.is_symlink() and _origin_commits(repo) == {commit}
+
+
+def repository_takeover(repo: Path) -> Optional[dict[str, object]]:
+    """Whether Path may create the GitHub repository of this unbound project; None when bind-initial applies.
+
+    The proof is a history without commits, or with commits of Path's own files
+    only, and no file of anyone else in the folder. It changes nothing.
+    """
+    git_dir = repo / ".git"
+    commits: list[str] = []
+    if git_dir.is_symlink() or git_dir.is_file():
+        return None  # a linked worktree or a submodule belongs to another repository
+    listing = ("ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    if git_dir.exists():
+        if adoption_published(repo):
+            return {"mode": "adopt-repository", "offer": TAKEOVER_OFFER}
+        if _origin_commits(repo) != set():
+            return None
+        head = _optional_rev(repo, "HEAD")
+        commits = _run_git(repo, "--no-replace-objects", "rev-list", "--all", *([head] if head else [])).stdout.split()
+        listed = _run_git(repo, *listing).stdout
+    else:
+        if _run_git(repo, "rev-parse", "--git-dir", check=False).returncode == 0:
+            return None  # a folder inside another repository
+        with tempfile.TemporaryDirectory(prefix="gsd-path-adopt-") as store:
+            # The same listing as after `git init`, without making a Git directory in the folder.
+            _run_git(Path(store), "init", "-q")
+            environment = {**_common.git_environment(), "GIT_DIR": str(Path(store) / ".git"),
+                           "GIT_WORK_TREE": str(repo)}
+            result = _common.run_git(repo, *listing, env=environment)
+            if result.returncode != 0:
+                raise PipelineStateError(f"could not list the project files: {result.stderr.strip()}")
+            listed = result.stdout
+    paths = sorted(set(listed.split("\0")) - {""})
+    foreign = [path for path in paths
+               if _through_link(repo, path) or not _own_file(path, lambda: (repo / path).read_text(encoding="utf-8"))]
+    for commit in commits:
+        if foreign:
+            break
+        tree = _run_git(repo, "--no-replace-objects", "ls-tree", "-r", "-z", commit).stdout
+        for entry in filter(None, tree.split("\0")):
+            fields, path = entry.split("\t", 1)
+            if fields.split()[0] not in {"100644", "100755"} or not _own_file(
+                    path, lambda: _run_git(repo, "--no-replace-objects", "show", f"{commit}:{path}").stdout):
+                foreign.append(path)
+    if foreign:
+        return {"mode": "publish-first", "foreign": foreign,
+                "offer": PUBLISH_OFFER.format(json.dumps(foreign[0]) + (", …" if len(foreign) > 1 else ""))}
+    return {
+        "mode": "adopt-repository", "offer": TAKEOVER_OFFER, "commits": commits, "paths": paths,
+        "files": [path for path in paths if not path.startswith(".project/") and (repo / path).is_file()],
+    }
 
 
 def _selected_initial_branch(project: Path, state: PipelineState) -> str:
@@ -1221,6 +1400,12 @@ def route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]:
         reason = _pending_discussion_block(_repo_root(repo), route.get("phase"))
         if reason:
             result["route"] = {"action": "block", "reason": reason}
+            return result
+    if project_dir == ".project" and (result["state"]["phase"], result["state"]["status"]) == ("ship", "blocked"):
+        resolved = _repo_root(repo)
+        if (route["action"] in {"run-phase", "block"} and _current_branch(resolved) == result["state"]["branch"]
+                and _build_recovery().ship_correction_open(resolved, load_state(resolved)[0])):
+            route["offer"] = _build_recovery().SHIP_OFFER
     return result
 
 
@@ -1337,6 +1522,9 @@ def _route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]
             reason="active state has no router-owned branch binding",
         )
         result["route"]["branch"] = _selected_initial_branch(project, state)
+        takeover = repository_takeover(resolved)
+        if takeover is not None:
+            result["route"].update({key: takeover[key] for key in ("mode", "offer")})
         return result
 
     if state.branch is not None:
@@ -1829,6 +2017,8 @@ def _validate_transition(
         ("plan", "active", "define", "active"): {"plan intent corrections requested"},
         ("plan", "blocked", "define", "active"): {"plan intent corrections requested"},
         ("ship", "blocked", "plan", "active"): {"patch plan reopened"},
+        ("ship", "blocked", "define", "active"): {_build_recovery().SHIP_INTENT_EVENT},
+        ("define", "active", "ship", "blocked"): {_build_recovery().SHIP_DECLINED_EVENT},
         ("ship", "active", "shipped", "done"): {
             "archive preflight passed; shipment recorded",
             "archive preflight passed; shipment recorded; program complete",
@@ -1850,7 +2040,8 @@ def transition_state(
     renewal: Optional[tuple[str, str]] = None,
 ) -> dict[str, object]:
     """Atomically apply a state change only when expected fields still match."""
-    if " ".join(event.split()).startswith(("owner renewed plan repair:", "build recovery:")):
+    if " ".join(event.split()).startswith((
+            "owner renewed plan repair:", "build recovery:", "corrected intent approved:")):
         raise PipelineStateError("recovery records are written only by the recovery helper")
     resolved = _repo_root(repo)
     project = _track_root(resolved, project_dir)
@@ -1897,6 +2088,13 @@ def transition_state(
             if reason:
                 raise PipelineStateError(reason)
         leaving_define = (state.phase, after.phase, after.status) == ("define", "define", "done")
+        approval = None
+        if project_dir == ".project" and leaving_define and recovery_context and recovery_context["active"]:
+            _build_recovery().require_correction(resolved, recovery_context)
+            approval = _build_recovery().record_approval(resolved, recovery_context, text, after.branch)
+        elif (project_dir == ".project" and state.phase in {"define", "research", "decide", "plan", "build"}
+                and after.phase in {"research", "decide", "plan", "build", "ship"} and after.status != "blocked"):
+            _build_recovery().require_approved_intent(resolved)
         if leaving_define or (state.phase in {"research", "decide"} and (
             after.phase != state.phase or after.status == "done"
         )):
@@ -1927,16 +2125,15 @@ def transition_state(
             if stop:
                 raise PipelineStateError(stop)
         recovery = None
-        if state.phase == "build" and after.phase in {"define", "plan"}:
-            recovery = _build_recovery().begin(resolved, state, after, event, renewal=renewal)
-        elif (
-            state.phase == "plan"
-            and state.status in {"active", "blocked"}
-            and (after.phase, after.status) == ("define", "active")
-        ):
-            if project_dir != ".project":
+        if (state.phase == "build" and after.phase in {"define", "plan"}) or (
+                state.phase in {"plan", "ship"} and after.phase == "define"):
+            if state.phase != "build" and project_dir != ".project":
                 raise PipelineStateError("intent correction requires the active track")
-            recovery = _build_recovery().begin(resolved, state, after, event)
+            recovery = _build_recovery().begin(resolved, state, after, event, renewal=renewal)
+        elif (state.phase, after.phase) == ("define", "ship"):
+            _build_recovery().decline(resolved, recovery_context)
+        if approval:
+            rendered = _append_event(rendered, "define", approval)
         if recovery:
             if renewal is not None:
                 _, ruling = renewal

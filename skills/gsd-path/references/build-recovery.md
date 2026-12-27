@@ -1,8 +1,9 @@
 # Return a blocked build to its contract owner
 
 Use this contract for a documented structural plan defect at `build/blocked`,
-or an explicit user ruling that changes approved intent during Plan or a blocked
-build. It does not reopen ship, archived milestones, or lookahead.
+or an explicit user ruling that changes approved intent during Plan, a blocked
+build, or the blocked ship of a single milestone. It does not reopen an active
+ship, archived milestones, or lookahead.
 The phase holding the work owns entry.
 Define owns intent corrections; Plan owns the replacement task inventory and
 approval. Routing remains a caller handoff under AGENTS.md.
@@ -94,6 +95,51 @@ The checkpoint leaves the plan unapproved. Follow Define preparation below.
 3. Return to the router or name the selected explicit skill. The route names
    `corrections` for Define and `build-repair` for Plan. Other blocked-build
    failures continue through ordinary Build recovery.
+
+## Ship: correct the intent of a blocked single milestone
+
+At `ship/blocked` the route carries `offer` when this way is open: no
+CHARTER.md or ROADMAP.md, no archive transaction, and no abandoned
+integration. A program and a blocked build keep their own ways. Use it only
+when the owner wants to put a criterion off, or to accept a finding with a
+reason. A finding that must be fixed goes to patch planning.
+
+1. Ask the owner which criterion or finding it is and why. Run
+   `pipeline_state.py transition` with all current fields expected,
+   `--set-phase define --set-status active`, and the exact event
+   `ship intent corrections requested`. The helper commits the blocked final
+   review, PATCH-FINDINGS.md, STATE.md and the verify ledger first, and
+   refuses any other uncommitted file. It also refuses a staged version that
+   differs from the file on disk, and names the file; ask the owner which one
+   to keep. After an interruption, run the same transition again.
+2. Follow the Define preparation below. Append the owner's words as the next
+   `- C<n> <date>: <words>` entry. Keep the number of every criterion: restate
+   a criterion that is put off as what this milestone now promises, and name
+   the correction, such as `Put off by C1: <what waits, and for what>`. For an
+   accepted finding, quote the finding in the entry; the criteria stay.
+3. Approval refuses an intent without a new entry, and an intent that changes
+   an earlier entry. Finished tasks stay as they are. Plan the work that the
+   correction needs, if any, as new pending tasks. INTENT.md changed, so every
+   wave is reviewed again, and the final review starts from nothing. The
+   approval keeps the owner's words: Plan, Build and ship refuse an INTENT.md
+   with other words until the owner approves them in Define.
+4. When the owner refuses the correction before approval, run the transition
+   back with `--set-phase ship --set-status blocked` and the exact event
+   `ship intent corrections declined`. The helper puts the approved INTENT.md,
+   the blocked reviews and the staged files back, and keeps the refused draft as
+   `plan/build-recovery-<base>/declined-intent-<n>.md`. The milestone is
+   blocked as before, with the same two ways out.
+
+### Reviews after a changed intent
+
+A review counts only for the intent that it was made for. After an approval that
+changed INTENT.md, plan approval returns `recovery_reviews.approved_intent`, and
+every new wave review has the line `Approved intent: <that value>` under
+`Depth:`. `dispatch_driver.py review` gives the line to the reviewer; write it
+yourself in a `verify-only` review. The wave gate, build completion and the
+archive refuse a review without it as a review of an earlier version, and name
+the command that reviews the wave again. Never add the line to an older review
+or copy a review back from the recovery backup: judge the wave again.
 
 ## Define and Plan: prepare before editing
 

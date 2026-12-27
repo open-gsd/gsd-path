@@ -32,6 +32,12 @@ re-run PLAN.md's project Verify; cite the orchestrator's recorded
 project-verify sidecar output. `pass`
 requires every criterion to be `met`.
 
+Judge the intent as its numbered `## Corrections` leave it. A criterion that a
+correction puts off is `met` when the delivered work does not claim the part
+that waits; cite `C<n>` in Reference. A finding that a correction accepts does
+not block: name it and `C<n>` in Observed. Only the owner's entry accepts a
+finding, and only that finding; a wider, worse, or different one still blocks.
+
 When INTENT.md `## Edge coverage` or `## Prohibitions` tags a criterion with a
 `held-out` edge or a `judgment` prohibition, grade that criterion on cited
 evidence for every tag (see the [spec-reach probes](spec-probes.md)). Name
@@ -52,3 +58,5 @@ Use only gap-review.md. A filled-in passing gap review is
 cross-wave risk in the brief against the
 running system in the supplied verify sidecar at the exact reviewed HEAD.
 Record evidence and `pass` or `blocked`; an unverified risk is blocked.
+A finding that a numbered INTENT.md correction accepts passes: name it and
+`C<n>` in Found. Any other finding still blocks.

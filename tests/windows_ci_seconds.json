@@ -1,5 +1,6 @@
 {
   "npm test": 378,
+  "test_adopt_repository.py": 120.0,
   "test_archive_milestone.py": 796.1,
   "test_blocked_wave_repair_ready.py": 1.2,
   "test_bootstrap_repository.py": 24.1,
@@ -133,6 +134,7 @@
   "test_reviewed_head_covers.py": 3.5,
   "test_router_contract.py": 3.7,
   "test_runtime_lifecycle.py": 87.8,
+  "test_ship_correction.py": 320.0,
   "test_skill_commands.py": 13.5,
   "test_superseded_wave_cycles.py": 0.1,
   "test_sync_skill_resources.py": 13.7,

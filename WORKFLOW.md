@@ -220,6 +220,36 @@ unowned collision blocks without deletion. The journal is removed only after
 both artifacts are durable. Existing repositories do not pass through this
 transaction.
 
+A project can have its state before it is on GitHub. While STATE.md names no
+branch and origin is missing or empty, Path can publish it, but only when Path
+itself wrote every file in the folder and in every commit. Path knows its files
+by exact name or by content; no whole folder counts as its own.
+
+- **What goes online.** `adopt-preview` shows it before anything happens: every
+  commit with its author and message, and every file with the size of its largest
+  version. Without a commit, Path builds the first one from its installed files,
+  such as the skills and AGENTS.md. With commits, all of them go online as they
+  are, also earlier versions and files that were deleted later. Uncommitted
+  `.project/` files stay on your computer.
+- **What is created.** Either a new GitHub repository with the name, owner and
+  visibility you gave, or nothing: an empty repository that already exists is
+  used, and the preview says so. On your computer, Path adds the milestone
+  branch, `.project/REPOSITORY.md` and the branch name in STATE.md. Your files
+  and what you staged stay as they are.
+- **What your approval covers.** That one commit, at that one address. When a
+  file, the state, the branch or the staged files change before the push, or
+  when somebody else creates the repository first, Path stops and shows a new
+  preview. Git settings that send the push to another place are refused.
+- **Where it works.** On github.com only. An origin on another host, and an
+  address with a user name or token in it, are refused before anything is asked
+  or made. Sign in with `gh auth login` instead of a token in the address.
+
+When the folder or a commit holds anything else, Path does not publish it.
+Look through the history first: private files deleted later are still in it.
+Then commit your work, create an empty GitHub repository, add it as origin, push
+the default branch, and run the router again. When origin already has content,
+run `git fetch origin` and then the router.
+
 ## Phase 0 — Inspect (`gsd-path-inspect`)
 
 **Input:** an existing codebase with no `.project/STATE.md`, or owned v2 state
@@ -488,7 +518,15 @@ A blocked build returns through the guarded
 [build recovery contract](https://github.com/open-gsd/gsd-path/blob/main/skills/gsd-path/references/build-recovery.md) when
 approved intent must change or the remaining task inventory needs repair.
 It preserves landed work, re-gates changed contracts, and returns through a new
-plan approval checkpoint. Ship and archived milestones cannot use this path.
+plan approval checkpoint. An active ship and archived milestones cannot use
+this path. A single milestone at `ship/blocked` can: the owner puts a criterion
+off or accepts a finding with a reason, as a numbered correction in INTENT.md.
+Finished tasks stay finished. Every wave is reviewed again and the final review
+is made again, because a review counts only for the intent that it was made for:
+each new wave review names the approved text, and Path refuses an older review
+file. Path keeps the approved words, and other words need a new approval in
+Define. The owner can also refuse the correction, which restores the blocked
+ship. A program at `ship/blocked` keeps its patch plan.
 Plan can also return a draft to Define for an explicit intent correction.
 The helper commits only pending planning files. After an interruption,
 retry the transition. Git preserves the commit and any later edits.
