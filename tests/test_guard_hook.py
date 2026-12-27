@@ -5204,6 +5204,9 @@ class RuntimeHotfixRefGuardTests(unittest.TestCase):
             f"python3 {base} --ac {'a' * 40}",
             f"sh -c 'python3 {base} --accept-auto-merge {'a' * 40}'",
             f"python3 -m scripts.archive_milestone integrate --accept-auto-merge {'a' * 40}",
+            f"python3 {base} $'--accept-auto-merge' {'a' * 40}",
+            f"python3 scripts/archive_milestone.py $'integrate' --accept-auto-merge {'a' * 40}",
+            f"cd /tmp && python3 {self.repo}/scripts/archive_milestone.py </dev/null integrate --accept-auto-merge {'a' * 40}",
         ):
             with self.subTest(command=command):
                 status, output, error = run_guard(self.event(command))
@@ -5211,6 +5214,10 @@ class RuntimeHotfixRefGuardTests(unittest.TestCase):
                 self.assertIn("operator-only", output)
         status, output, error = run_guard(self.event(f"python3 {base}"))
         self.assertNotIn("operator-only", output + error)
+        status, output, error = run_guard(self.event(
+            "git tag -a -m 'Auto-Merge: accepted' milestone/001-demo HEAD"))
+        self.assertEqual(status, 2, error + output)
+        self.assertIn("only integrate writes", output)
 
     def test_agent_cannot_push_or_fetch_into_path_owned_refs(self) -> None:
         ref = f"refs/gsd-path/runtime-hotfix/T001-{'a' * 40}"
