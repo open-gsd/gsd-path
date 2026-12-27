@@ -2009,7 +2009,8 @@ def merge_member_upstream(coordinator: Path, member: str) -> Dict[str, object]:
         if run_git(bound, "merge-base", "--is-ancestor", upstream, before).returncode == 0:
             return dict(result, state="current", bound=before)
         message = f"merge: member default branch {default} into {branch}\n\nUpstream: {upstream}"
-        merged = run_git(bound, "merge", "--no-ff", "--no-verify", "--no-edit", "--no-overwrite-ignore",
+        merged = run_git(bound, "-c", "merge.directoryRenames=conflict", "merge",
+                         "--no-ff", "--no-verify", "--no-edit", "--no-overwrite-ignore",
                          "--no-autostash", "--commit", "-m", message, upstream,
                          env={**_common.git_environment(), "LC_ALL": "C"})
         if merged.returncode != 0:

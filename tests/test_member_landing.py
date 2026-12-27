@@ -60,6 +60,8 @@ class MemberLandingTests(unittest.TestCase):
         (self.member / "app.py").write_bytes(getattr(self, "initial_app", b"v1\n"))
         if hasattr(self, "initial_helper"):
             (self.member / "helper.py").write_bytes(self.initial_helper)
+            (self.member / "src/old").mkdir(parents=True)
+            (self.member / "src/old/base.py").write_bytes(b"base\n")
         git(self.member, "add", "-A")
         git(self.member, "commit", "-q", "-m", "init")
         git(self.member, "remote", "add", "origin", "https://github.com/acme/web.git")
@@ -686,10 +688,31 @@ class MemberUpstreamTests(unittest.TestCase):
         git(self.member, "update-ref", "refs/remotes/origin/main", "HEAD")
         self.merge("T001.*app.py.*src/nested/new.py")
 
+    def test_upstream_directory_move_preserves_running_task_path(self):
+        git(self.member, "config", "merge.directoryRenames", "true")
+        self.edit("src/old/local.py", "first\n")
+        first = self.land()
+        task = self.prepare_second_task("src/old/local.py", b"second\n")
+        git(self.member, "mv", "src/old", "src/new")
+        git(self.member, "commit", "-qm", "move directory")
+        git(self.member, "update-ref", "refs/remotes/origin/main", "HEAD")
+        self.merge("conflict.*local.py")
+        self.assertEqual(git(self.member, "config", "merge.directoryRenames"), "true")
+        isolation.land_member(self.coordinator, "web", "T002", "Add config", task, self.second_base, first["landing"])
+        self.assertEqual(git(self.bound, "show", "HEAD:src/old/local.py"), "second")
+        self.assertEqual(self.verdicts(), {"T001": "recovered", "T002": "recovered"})
+
+    def test_landed_directory_move_does_not_relocate_upstream_addition(self):
+        git(self.member, "config", "merge.directoryRenames", "true")
+        (self.sidecar / "src/old").rename(self.sidecar / "src/new")
+        self.land()
+        self.advance("src/old/added.py")
+        self.merge("conflict.*added.py")
+        self.assertFalse((self.bound / "src/new/added.py").exists())
+
     def test_upstream_edit_follows_landed_rename(self):
         git(self.member, "config", "diff.renameLimit", "1")
         git(self.member, "config", "merge.renameLimit", "1000")
-        (self.sidecar / "src").mkdir()
         service = self.initial_app.replace(b"line 50\n", b"service\n")
         (self.sidecar / "app.py").unlink()
         (self.sidecar / "helper.py").unlink()
