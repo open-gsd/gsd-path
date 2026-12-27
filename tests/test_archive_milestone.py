@@ -5966,8 +5966,9 @@ Waves checked: 1
                 self.git(other, "push", "-q", "origin", "HEAD:main")
                 with self.assertRaisesRegex(archive_milestone.ArchiveError, "first-parent"):
                     integration.integrate(repo, "demo", adopt_landed=ship_sha)
-                # An unpublished local tag is no approval.
-                with self.assertRaisesRegex(archive_milestone.ArchiveError, f"--adopt-landed {landing}"):
+                # The refused push left no local tag, and a rerun without the ruling adopts nothing.
+                self.assertEqual(self.git(repo, "tag", "--list", "milestone/*").stdout, "")
+                with self.assertRaisesRegex(archive_milestone.ArchiveError, "closed without merging"):
                     integration.integrate(repo, "demo")
                 resumed = integration.integrate(repo, "demo", adopt_landed=landing)
                 with self.assertRaisesRegex(archive_milestone.ArchiveError, "already records landing"):

@@ -82,7 +82,7 @@
   "test_isolation.py": 226.5,
   "test_issue_374.py": 0.0,
   "test_jev_review.py": 16.9,
-  "test_landing_proof.py": 200.0,
+  "test_landing_proof.py": 420.0,
   "test_lean_verification.py": 39.2,
   "test_loop_run.py": 22.0,
   "test_member_activation.py": 69.4,

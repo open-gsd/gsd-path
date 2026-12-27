@@ -2,6 +2,7 @@
 
 import copy
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -77,13 +78,16 @@ class SmallRepository:
         for flag, paths in (("+x", executable), ("-x", plain)):
             if paths:
                 self.git("update-index", f"--chmod={flag}", *paths)
-        self.git("commit", "-qm", message)
+        self.git("commit", "-qm", message, "--allow-empty")
         return self.git("rev-parse", "HEAD")
 
     def squash(self) -> str:
         self.git("merge", "-q", "--squash", "work")
         self.git("commit", "-qm", "squash")
         return self.git("rev-parse", "HEAD")
+
+    def accept(self, *paths: str, landing=None) -> list:
+        return _common.landed_changes(self.root, self.ship, landing or self.landing, "main", paths)
 
     def problem(self, landing=None, tip="main"):
         return _common.landed_changes_problem(self.root, self.ship, landing or self.landing, tip)
@@ -107,12 +111,30 @@ class WorkInCommitTests(unittest.TestCase):
         return repository
 
     def names(self, problem: str) -> set:
-        """The product files of the small repository that a refusal names."""
+        """The files that a refusal names, in either list."""
         self.assertIsNotNone(problem)
-        listed = problem.split(": ", 1)[1].split(". ")
-        files = ("impl.py", "edited.py", "short.py", "gone.py", "original.py", "moved.py", "blob.bin",
-                 "run.sh", "old.sh", "upstream.py", "renamed.py")
-        return {name for name in files if name in ". ".join(listed[:2])}
+        return {name for listed in re.findall(r"(?:landing \w+|later): (.*?)\. (?=Changed|Put)", problem)
+                for name in listed.split(", ")}
+
+    def synced(self, before=lambda small: None, resolve=None, after=lambda small: None) -> SmallRepository:
+        """A milestone that merged main once before its ship and then landed as one squash.
+
+        `before` works on main; `resolve` changes files inside the merge; `after` works on the milestone.
+        """
+        small = self.small()
+        small.git("reset", "-q", "--hard", small.start)
+        before(small)
+        small.git("switch", "-q", "work")
+        small.git("reset", "-q", "--hard", small.worked)
+        subprocess.run(["git", "merge", "-q", "--no-ff", "--no-commit", "main"], cwd=small.root, capture_output=True)
+        small.commit(resolve or {}, message="sync")
+        after(small)
+        small.ship = small.commit({".project/archive/001-demo/MANIFEST.md": "shipped\n"},
+                                  message="ship\n\nArchive: .project/archive/001-demo")
+        small.git("switch", "-q", "main")
+        small.landing = small.squash()
+        self.assertIsNone(small.problem())
+        return small
 
     def test_work_that_is_still_there_counts(self) -> None:
         small = self.small()
@@ -150,10 +172,10 @@ class WorkInCommitTests(unittest.TestCase):
             with self.subTest(label):
                 tip = small.commit(files, plain=plain)
                 problems = [small.problem() or "accepted as landed"]
-                self.assertIn("after the landing", problems[0])
+                self.assertIn("Changed later: ", problems[0])
                 if number < 4:  # the same question about the landing itself
                     problems.append(small.problem(landing=tip) or "accepted as landed")
-                    self.assertIn(f"{tip} does not hold", problems[1])
+                    self.assertIn(f"Not in the landing {tip}: ", problems[1])
                 for problem in problems:
                     self.assertIn(named, self.names(problem))
                     self.assertLessEqual(self.names(problem), {named, "original.py", "moved.py"}
@@ -161,25 +183,82 @@ class WorkInCommitTests(unittest.TestCase):
             small.git("reset", "-q", "--hard", small.landing)
 
     def test_work_of_the_default_branch_in_the_milestone_is_not_the_milestones(self) -> None:
-        small = self.small()
-        small.git("reset", "-q", "--hard", small.start)
-        # A part of the milestone lands early, and upstream has work of its own.
-        small.git("checkout", "-q", small.worked, "--", "run.sh")
-        small.commit({"upstream.py": "two\n", "short.py": "first\nupstream\nlast\n"})
-        small.git("switch", "-q", "work")
-        small.git("reset", "-q", "--hard", small.worked)
-        # The sync conflicts in short.py and is resolved by hand.
-        subprocess.run(["git", "merge", "-q", "main"], cwd=small.root, capture_output=True)
-        small.commit({"short.py": "first\nfeature\nlast\n"}, message="sync")
-        small.ship = small.commit({".project/archive/001-demo/MANIFEST.md": "shipped\n"},
-                                  message="ship\n\nArchive: .project/archive/001-demo")
-        small.git("switch", "-q", "main")
-        small.landing = small.squash()
-        self.assertIsNone(small.problem())
-        small.commit({"upstream.py": "one\n"})
+        def upstream(small):
+            # A part of the milestone lands early, and upstream has work of its own.
+            small.git("checkout", "-q", small.worked, "--", "run.sh")
+            small.commit({"upstream.py": "two\n", "theirs.py": "theirs\n", "short.py": "first\nupstream\nlast\n",
+                          "edited.py": text(l18="upstream\n")})
+
+        small = self.synced(upstream, {"short.py": "first\nfeature\nlast\n"})
+        small.commit({"upstream.py": "one\n", "theirs.py": None})
         self.assertIsNone(small.problem())
         small.commit({"run.sh": None})
         self.assertEqual(self.names(small.problem()), {"run.sh"})
+        # In a file that both changed, upstream's part counts too: a person decides, and that leads on.
+        small.git("checkout", "-q", small.ship, "--", "run.sh")
+        tip = small.commit({"edited.py": text(**SHIPPED)})
+        self.assertEqual(self.names(small.problem()), {"edited.py"})
+        self.assertEqual(self.names(small.problem(landing=tip)), {"edited.py"})
+        self.assertEqual(len(small.accept("edited.py")), 1)
+
+    def test_a_part_that_landed_alone_and_left_main_again_is_missing(self) -> None:
+        def upstream(small):
+            small.git("merge", "-q", "--no-ff", "-m", "the product part", small.worked)
+            small.commit({"run.sh": "echo run\necho more\n"})
+
+        # Without the milestone's work in main, that sync is a modify/delete conflict.
+        small = self.synced(upstream)
+        tip = small.commit({"run.sh": None})
+        self.assertIn("Changed later: run.sh. ", small.problem())
+        self.assertIn(f"Not in the landing {tip}: run.sh. ", small.problem(landing=tip))
+
+    def test_all_that_the_milestone_brought_in_is_its_own(self) -> None:
+        def by_hand(small):
+            small.commit({"upstream.py": "two\n"})
+
+        def branch(small):
+            small.git("switch", "-qc", "task", small.worked)
+            small.commit({"task.py": "task\n"})
+            small.git("switch", "-q", "work")
+            small.git("merge", "-q", "--no-ff", "-m", "merge the task", "task")
+
+        def renamed(small):
+            small.git("checkout", "-q", small.worked, "--", "edited.py")
+            small.commit({})
+            small.commit({"edited.py": None, "renamed.py": text(**SHIPPED)})
+
+        def rewritten(small):
+            small.git("checkout", "-q", small.worked, "--", "edited.py")
+            small.commit({})
+            small.commit({"edited.py": None, "renamed.py": "nothing like it\n" * 5})
+
+        for label, options, lost in (
+            ("a change made inside the sync", {"before": by_hand, "resolve": {"upstream.py": "both\n"}}, "upstream.py"),
+            ("a branch other than main", {"before": by_hand, "after": branch}, "task.py"),
+            ("a file that the sync renamed", {"before": renamed}, "renamed.py"),
+            ("a file whose new name is unsure", {"before": rewritten, "resolve": {"edited.py": None}}, "renamed.py"),
+        ):
+            with self.subTest(label):
+                small = self.synced(**options)
+                small.commit({lost: "one\n" if lost == "upstream.py" else None})
+                self.assertEqual(self.names(small.problem()), {lost})
+
+    def test_names_are_real_paths_and_each_can_be_accepted(self) -> None:
+        small = self.small()
+        partial = small.commit({"run.sh": None})
+        small.commit({"impl.py": None, "edited.py": None, "renamed.py": text(l3=SHIPPED["l3"])})
+        small.commit({"impl.py/part.py": "# header\nimplementation\n", "short.py": "first\nother\nlast\n"})
+        problem = small.problem(landing=partial)
+        self.assertIn(f"Not in the landing {partial}: run.sh. Changed later: impl.py, renamed.py, short.py. ", problem)
+        for made_up in ("impl.py~theirs", "impl.py/part.py", "run.sh~theirs"):
+            with self.assertRaisesRegex(ValueError, f"need no decision: {made_up}"):
+                small.accept(made_up, landing=partial)
+        with self.assertRaisesRegex(ValueError, "Changed later: impl.py. Put"):
+            small.accept("run.sh", "renamed.py", "short.py", landing=partial)
+        lines = small.accept("run.sh", "impl.py", "renamed.py", "short.py", landing=partial)
+        self.assertEqual(lines[:2], [
+            'Accepted: absent "run.sh"',
+            f'Accepted: 040000 tree {small.git("rev-parse", "main:impl.py")} "impl.py"'])
 
     def test_milestone_work_pushed_straight_to_main_is_measured_from_the_start(self) -> None:
         # The default branch then shares the first milestone commits, so a plain
@@ -274,7 +353,7 @@ class WorkInCommitTests(unittest.TestCase):
 class Shipment:
     """A shipped milestone that added, edited, deleted, renamed and chmodded files."""
 
-    def __init__(self, root: Path, default: str = "main") -> None:
+    def __init__(self, root: Path, default: str = "main", syncs: int = 0) -> None:
         self.fixture = test_archive_milestone.ArchiveMilestoneTests()
         self.default = default
         self.validated: dict = {}
@@ -300,6 +379,7 @@ class Shipment:
         self.run(self.repo, "update-index", "--chmod=+x", "src/tool.sh")
         self.run(self.repo, "commit", "-qm", "T001: product work")
         self.run(self.repo, "config", "core.fileMode", "false")
+        self.sync(syncs)
         self.fixture.restamp_final_review(self.repo)
         self.archive, self.ship = self.fixture.ship_canonical_bound(self.repo)
         self.run(self.repo, "push", "-q", "origin", BOUND)
@@ -308,6 +388,27 @@ class Shipment:
             self.run(self.other, "config", key, value)
         self.pull = {**self.fixture.merged_pull_request(self.ship, ""),
                      "base": {"ref": default}, "merged_at": None, "merge_commit_sha": None}
+
+    def sync(self, syncs: int) -> None:
+        """Merge main into the milestone before the ship, last after the product commit landed there alone.
+
+        With two syncs the last one has two merge bases.
+        """
+        product = self.run(self.repo, "rev-parse", "HEAD")
+        for left in range(syncs, 0, -1):
+            self.run(self.repo, "switch", "-q", self.default)
+            if left == 1:
+                self.run(self.repo, "merge", "-q", "--no-ff", "-m", "the product part", product)
+            path = self.repo / ("src/added.py" if left == 1 else "other.txt")
+            path.write_bytes((path.read_bytes() if path.exists() else b"") + b"work on main\n")
+            self.run(self.repo, "add", str(path))
+            self.run(self.repo, "commit", "-qm", "work on main")
+            self.run(self.repo, "push", "-q", "origin", self.default)
+            self.run(self.repo, "switch", "-q", BOUND)
+            if left == 1:
+                bases = self.run(self.repo, "merge-base", "--all", BOUND, self.default).split()
+                assert len(bases) == syncs, bases
+            self.run(self.repo, "merge", "-q", "--no-ff", "-m", "sync main", self.default)
 
     def copy_to(self, root: Path) -> "Shipment":
         """The same shipment in a new directory; building one takes far longer than a copy."""
@@ -412,6 +513,11 @@ class Shipment:
         return pipeline_git.bind_next_milestone_branch(
             self.repo, "gsd-path/M002", BOUND, self.ship, f"origin/{self.default}", base, landing, **options)
 
+    def tag_objects(self) -> tuple:
+        """The milestone tag on origin and in the local repository."""
+        return tuple(self.run(repo, "for-each-ref", "--format=%(objectname)", "refs/tags/milestone")
+                     for repo in (self.remote, self.repo))
+
     def tags(self) -> str:
         return self.run(self.remote, "tag", "--list")
 
@@ -422,15 +528,15 @@ class Shipment:
 class LandingProofTests(unittest.TestCase):
     built: dict = {}
 
-    def shipment(self, default: str = "main") -> Shipment:
-        if default not in self.built:
+    def shipment(self, default: str = "main", syncs: int = 0) -> Shipment:
+        if (default, syncs) not in self.built:
             shared = tempfile.TemporaryDirectory()
             self.addClassCleanup(shared.cleanup)
             self.addClassCleanup(self.built.clear)
-            self.built[default] = Shipment(Path(shared.name).resolve(), default)
+            self.built[default, syncs] = Shipment(Path(shared.name).resolve(), default, syncs)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        return self.built[default].copy_to(Path(directory.name).resolve())
+        return self.built[default, syncs].copy_to(Path(directory.name).resolve())
 
     def refuses(self, action, *names: str) -> str:
         with self.assertRaises((ArchiveError, pipeline_git.PipelineGitError)) as caught:
@@ -477,7 +583,7 @@ class LandingProofTests(unittest.TestCase):
         ship = self.shipment()
         landing = ship.land(*PRODUCT, ".project")
         ship.back(*PRODUCT[:3])
-        self.refuses(lambda: ship.integrate(landing), "after the landing", *PRODUCT[:3])
+        self.refuses(lambda: ship.integrate(landing), "Changed later: " + ", ".join(PRODUCT[:3]))
         self.assertEqual(ship.tags(), "")
         ship.land(*PRODUCT[:3])
         ship.integrate(landing)
@@ -493,8 +599,7 @@ class LandingProofTests(unittest.TestCase):
         ship = self.shipment()
         ship.land(".project", *PRODUCT[1:])
         partial = ship.run(ship.other, "rev-parse", "HEAD")
-        # It never helps when the landing itself lacks work.
-        self.refuses(lambda: ship.integrate(partial, ["src/added.py"]), "does not hold", "src/added.py")
+        self.refuses(lambda: ship.integrate(partial), f"Not in the landing {partial}: src/added.py. ")
         landing = ship.land("src/added.py")
         ship.write("src/edited.py", text(l3="rewritten\n", l12=SHIPPED["l12"]))
         ship.back("src/added.py")
@@ -577,7 +682,7 @@ class LandingProofTests(unittest.TestCase):
         ship.write("other.txt", "one\n")
         landing = ship.merge(ship.update_branch())
         ship.back("src/tool.sh", "src/added.py")
-        self.refuses(ship.integrate, "after the landing", "src/added.py", "src/tool.sh")
+        self.refuses(ship.integrate, "Changed later: src/added.py, src/tool.sh. ")
         self.assertEqual(ship.tags(), "")
         ship.land("src/tool.sh", "src/added.py")
         ship.integrate()
@@ -608,8 +713,7 @@ class LandingProofTests(unittest.TestCase):
         ship.back("src/added.py")
         head = ship.update_branch()
         landing = ship.merge(head)
-        self.refuses(ship.integrate, f"{landing} does not hold", "src/added.py", "--adopt-landed")
-        self.refuses(lambda: ship.integrate(accept=["src/added.py"]), f"{landing} does not hold")
+        self.refuses(ship.integrate, f"Not in the landing {landing}: src/added.py. ", "--adopt-landed")
         self.assertEqual(ship.tags(), "")
         self.refuses(lambda: ship.bind(landing), "integration proof")
         # The way on: land the file, and name the commit that holds everything.
@@ -691,8 +795,7 @@ class LandingProofTests(unittest.TestCase):
 
         def stop(command: str, after: bool):
             def run(project, *arguments, **options):
-                hit = arguments[0] == command and any("tags/milestone" in part or part.startswith("milestone/")
-                                                      for part in arguments)
+                hit = arguments[0] == command
                 if hit and not after:
                     raise KeyboardInterrupt
                 done = real(project, *arguments, **options)
@@ -701,16 +804,15 @@ class LandingProofTests(unittest.TestCase):
                 return done
             return mock.patch.object(integration, "run_git", side_effect=run)
 
-        for command, after in (("tag", False), ("tag", True), ("push", False), ("push", True)):
-            with self.subTest(command=command, after=after), stop(command, after):
-                with self.assertRaises(KeyboardInterrupt):
+        for command, after in (("mktag", True), ("push", False), ("push", True), ("update-ref", False)):
+            with self.subTest(command=command, after=after):
+                with stop(command, after), self.assertRaises(KeyboardInterrupt):
                     ship.integrate(landing)
-            if not after:
-                self.assertEqual(ship.tags(), "")
-            if (command, after) in (("tag", True), ("push", False)):
-                # The local tag alone is no approval, and nobody publishes it.
-                self.refuses(ship.integrate, f"--adopt-landed {landing}")
-                self.assertEqual(ship.tags(), "")
+                published, local = ship.tag_objects()
+                self.assertIn(local, ("", published))  # a fetch brings a published tag along
+                if (command, after) in (("mktag", True), ("push", False)):
+                    self.assertEqual(published, "")
+                    self.refuses(ship.integrate, "closed without merging")
         ship.write("other.txt", "the remote moved meanwhile\n")
         self.assertEqual(ship.integrate(landing)["landing"], landing)
 
@@ -735,6 +837,81 @@ class LandingProofTests(unittest.TestCase):
             self.refuses(lambda: ship.integrate(landing), "src/added.py")
         self.refuses(ship.validate, "src/added.py")
         self.refuses(lambda: ship.bind(landing), "src/added.py")
+
+    def test_a_part_that_landed_early_and_was_taken_out_is_missing(self) -> None:
+        for syncs in (1, 2):
+            with self.subTest("adopted", syncs=syncs):
+                ship = self.shipment(syncs=syncs)
+                ship.run(ship.other, "merge", "-q", "--squash", f"origin/{BOUND}")
+                ship.run(ship.other, "commit", "-qm", "the rest of the milestone")
+                squash = ship.push()
+                ship.run(ship.other, "rm", "-q", "src/added.py")
+                ship.run(ship.other, "commit", "-qm", "take the file out")
+                gone = ship.push()
+                self.refuses(lambda: ship.integrate(gone), f"Not in the landing {gone}: src/added.py. ")
+                self.refuses(lambda: ship.integrate(squash), "Changed later: src/added.py. ")
+                self.assertEqual(ship.tag_objects(), ("", ""))
+                self.refuses(lambda: ship.bind(gone))
+                self.assertEqual(ship.integrate(gone, ["src/added.py"])["landing"], gone)
+                self.assertEqual(ship.bind(gone)["status"], "bound")
+            with self.subTest("updated pull request", syncs=syncs):
+                ship = self.shipment(syncs=syncs)
+                ship.run(ship.other, "rm", "-q", "src/added.py")
+                ship.run(ship.other, "commit", "-qm", "take the file out")
+                ship.push()
+                landing = ship.merge(ship.update_branch())
+                self.refuses(ship.integrate, f"Not in the landing {landing}: src/added.py. ")
+                self.assertEqual(ship.tag_objects(), ("", ""))
+                self.refuses(lambda: ship.bind(landing))
+                self.assertEqual(ship.integrate(accept=["src/added.py"])["landing"], landing)
+                self.assertEqual(ship.bind(landing)["status"], "bound")
+
+    def test_only_the_tag_that_was_looked_at_is_replaced(self) -> None:
+        ship = self.shipment()
+        landing = ship.land(*PRODUCT, ".project")
+        ship.integrate(landing)
+        ship.write("src/edited.py", text(l3="rewritten\n", l12=SHIPPED["l12"]))
+        before = ship.tag_objects()
+        self.assertEqual(before[0], before[1])
+        accept = lambda: ship.integrate(accept=["src/edited.py"])
+
+        def hook(repository: Path, name: str) -> Path:
+            path = repository / "hooks" / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"#!/bin/sh\ncat | grep -q refs/tags/ && { echo tags are protected >&2; exit 1; }\nexit 0\n")
+            path.chmod(0o755)
+            return path
+
+        for repository, name in ((ship.remote, "pre-receive"), (ship.repo / ".git", "pre-push")):
+            with self.subTest(name):
+                refusing = hook(repository, name)
+                try:
+                    self.refuses(accept, "no local tag changed", "tags are protected")
+                finally:
+                    refusing.unlink()
+                self.assertEqual(ship.tag_objects(), before)
+
+        # A colleague moves the tag after the fetch and the proof.
+        ship.run(ship.other, "tag", "--no-sign", "-f", "-a", "-m", "a colleague's", f"milestone/{ship.archive}")
+        ship.run(ship.other, "push", "-q", "origin", "HEAD:refs/heads/kept")
+        theirs = ship.run(ship.other, "rev-parse", f"refs/tags/milestone/{ship.archive}")
+        real = integration.publish_landing_tag
+
+        def publish(*arguments, **options):
+            ship.run(ship.other, "push", "-qf", "origin", f"refs/tags/milestone/{ship.archive}")
+            return real(*arguments, **options)
+
+        with mock.patch.object(integration, "publish_landing_tag", side_effect=publish):
+            self.refuses(accept, "no local tag changed")
+        self.assertEqual(ship.tag_objects(), (theirs, before[1]))
+        ship.run(ship.remote, "update-ref", f"refs/tags/milestone/{ship.archive}", before[0])
+        self.assertEqual(accept()["landing"], landing)
+        after = ship.tag_objects()
+        self.assertEqual(after[0], after[1])
+        self.assertNotEqual(after, before)
+        # The same decision again changes nothing.
+        self.assertEqual(accept()["landing"], landing)
+        self.assertEqual(ship.tag_objects(), after)
 
     def test_a_leftover_local_tag_does_not_block_another_landing(self) -> None:
         ship = self.shipment()

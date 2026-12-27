@@ -1143,6 +1143,8 @@ def integrate_pull_request(
         merge_commit,
     )
     remote_default = refresh_origin(project)["remote_default"]
+    tag_name = f"milestone/{archive_name}"
+    seen = optional_ref(project, f"refs/remotes/origin/tags/{tag_name}")
     accepted = require_pull_request_merge(
         project, merge_commit, ship_commit, remote_default, allow_rebase=True, accept=accept
     )
@@ -1155,14 +1157,13 @@ def integrate_pull_request(
         base=base,
         project=project,
     )
-    tag_name = f"milestone/{archive_name}"
     message = pull_request_tag_message(
         archive_name,
         pull["html_url"],
         ship_commit,
         merge_commit,
     )
-    publish_landing_tag(project, tag_name, merge_commit, message, accepted, renew=bool(accept))
+    publish_landing_tag(project, tag_name, ship_commit, merge_commit, message, accepted, seen)
     return validate_integrated(project, archive_milestone.milestone_slug(state))
 
 
@@ -1264,24 +1265,22 @@ def adopt_coordinator_landing(
     """Record a user-approved landing that reached the default branch in another way (#617).
 
     Git proves the landing first, and again in validate_integrated. Publishes only
-    the milestone tag: no merge, no history rewrite, no branch. An unpublished
-    local tag is no approval: a rerun needs the same --adopt-landed.
+    the milestone tag: no merge, no history rewrite, no branch.
     """
     if state.integration != "pull-request":
         raise ArchiveError(
             f"--adopt-landed applies only to pull-request integration, not {state.integration}"
         )
     tag_name = f"milestone/{archive_name}"
-    tag_ref = f"refs/tags/{tag_name}"
     tracking_ref = f"refs/remotes/origin/tags/{tag_name}"
-    published = optional_ref(project, tracking_ref) is not None
-    if published:
+    seen = optional_ref(project, tracking_ref)
+    if seen is not None:
         recorded = archive_milestone.tag_metadata_fields(project, tracking_ref).get("Landing", "")
         if adopt not in (None, recorded):
             raise ArchiveError(f"the milestone tag already records landing {recorded}, not {adopt}")
         adopt = recorded
     accepted = prove_landing(project, ship_commit, adopt, remote_default, accept)
-    if not published:
+    if seen is None:
         require_github_authentication()
         pull = find_pull_request(
             github_repository(project), state.branch, ship_commit, state.default_branch,
@@ -1294,16 +1293,9 @@ def adopt_coordinator_landing(
             raise ArchiveError("the milestone pull request is merged; run integrate without --adopt-landed")
         require_ship_kept(project, state.branch, ship_commit, remote_default,
                           live_remote_ref(project, f"refs/heads/{state.branch}"))
-        if optional_ref(project, tag_ref) is not None:
-            if archive_milestone.tag_metadata_fields(project, tag_ref).get("Mode") != _common.ADOPTED_LANDING_MODE:
-                raise ArchiveError(f"local tag {tag_name} is not an adopted landing; inspect it first")
-            archive_milestone.require_git_success(
-                run_git(project, "update-ref", "-d", tag_ref, optional_ref(project, tag_ref)),
-                "drop the unpublished tag of an earlier adoption",
-            )
     publish_landing_tag(
-        project, tag_name, adopt, adopted_landing_tag_message(archive_name, ship_commit, adopt),
-        accepted, renew=bool(accept))
+        project, tag_name, ship_commit, adopt, adopted_landing_tag_message(archive_name, ship_commit, adopt),
+        accepted, seen)
     return validate_integrated(project, archive_milestone.milestone_slug(state))
 
 
@@ -1321,41 +1313,39 @@ def landing_tag_message(record: str, accepted: Sequence[str]) -> str:
 
 
 def publish_landing_tag(
-    project: Path, tag_name: str, landing: str, record: str, accepted: Sequence[str], *, renew: bool
+    project: Path, tag_name: str, ship_commit: str, landing: str, record: str, accepted: Sequence[str],
+    seen: Optional[str],
 ) -> None:
-    """Publish the milestone tag with the later changes a person accepted.
+    """Publish the milestone tag with the changes a person accepted.
 
-    The published tag is the record: a local one that differs only in accepted
-    changes gives way. `renew` replaces the published one, under an exact lease.
+    `seen` is the tag object on origin that the proof looked at, or None. Only
+    that object is replaced, and only when it does not record `accepted` yet. No
+    local ref changes before origin holds the tag.
     """
     tag_ref = f"refs/tags/{tag_name}"
     tracking_ref = f"refs/remotes/origin/tags/{tag_name}"
-    published = live_remote_ref(project, tag_ref)
-    if published is not None and not renew:
-        accepted = _common.accepted_changes(project, tracking_ref)
-    message = landing_tag_message(record, accepted)
     local = optional_ref(project, tag_ref)
-    if local not in (None, published):
-        require_annotated_tag(project, tag_ref, landing, f"milestone tag {tag_name}",
-                              landing_tag_message(record, _common.accepted_changes(project, tag_ref)))
+    for ref, label, check in (
+        (tag_ref, "local", local not in (None, seen) and _common.adopted_landing(project, ship_commit) is None),
+        (tracking_ref, "published", seen is not None),
+    ):
+        if check:
+            require_annotated_tag(project, ref, landing, f"{label} milestone tag {tag_name}",
+                                  landing_tag_message(record, _common.accepted_changes(project, ref)))
+    tag_object = seen
+    if seen is None or not set(accepted) <= set(_common.accepted_changes(project, tracking_ref)):
+        tagger = archive_milestone.require_git_success(
+            run_git(project, "var", "GIT_COMMITTER_IDENT"), "read the Git identity for the milestone tag")
+        tag_object = archive_milestone.require_git_success(
+            run_git(project, "mktag", input=f"object {landing}\ntype commit\ntag {tag_name}\ntagger {tagger}\n\n"
+                                            f"{landing_tag_message(record, accepted)}\n"), "create milestone tag")
         archive_milestone.require_git_success(
-            run_git(project, "update-ref", "-d", tag_ref, local), "drop the unpublished milestone tag")
-    if published is None or not renew:
-        tag_object, done = ensure_integration_tag(project, tag_name, landing, message)
-        if done:
-            return
-    else:
-        require_annotated_tag(project, tracking_ref, landing, f"published milestone tag {tag_name}",
-                              landing_tag_message(record, _common.accepted_changes(project, tracking_ref)))
-        archive_milestone.require_git_success(
-            run_git(project, "tag", "--no-sign", "-f", "-a", "-m", message, tag_name, landing),
-            "record the accepted later changes")
-        tag_object = optional_ref(project, tag_ref)
+            run_git(project, "push", f"--force-with-lease={tag_ref}:{seen or ''}", "origin",
+                    f"{tag_object}:{tag_ref}"),
+            "push milestone tag (no local tag changed; the tag moved on origin, or a rule or hook refused it)")
     archive_milestone.require_git_success(
-        run_git(project, "push", f"--force-with-lease={tag_ref}:{published or ''}", "origin",
-                f"{tag_ref}:{tag_ref}"), "push milestone tag")
-    archive_milestone.require_git_success(
-        run_git(project, "update-ref", tracking_ref, tag_object), "refresh local milestone-tag ref")
+        run_git(project, "update-ref", "--stdin", input=f"update {tracking_ref} {tag_object}\n"
+                f"update {tag_ref} {tag_object} {local or '0' * 40}\n"), "set the local milestone tag")
 
 
 def pull_request_landing_problem(
@@ -1460,11 +1450,6 @@ def integrate(
     if adopted or adopt_landed is not None:
         return adopt_coordinator_landing(
             project, state, archive_name, ship_commit, remote_default, adopt_landed, accept_later)
-    unpublished = _common.adopted_landing(project, ship_commit)
-    if unpublished is not None:
-        raise ArchiveError(
-            "an earlier adoption stopped before its tag was published; rerun integrate with "
-            f"--adopt-landed {unpublished}")
     if state.integration == "pull-request":
         return integrate_pull_request(
             project,

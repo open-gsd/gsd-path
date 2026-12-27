@@ -740,11 +740,12 @@ A `pull-request` milestone whose work reached `main` in another way, such as
 split squash merges with the milestone PR closed, can be adopted on the user's
 explicit ruling with `integrate --adopt-landed <SHA>`. Git must prove that the
 work is there: merging the ship commit once more into that commit of `main`,
-from the milestone's start, changes no product file. The current `main` must
-pass the same test, at each validation and before the next milestone binds; a
-refusal names the files. When the landing passed and a later change of a file is
-wanted, the user may accept exactly that content with
-`integrate --accept-later <path>`; the milestone tag records it. The
+from the milestone's start, changes no file that the milestone touched. The
+current `main` must pass the same test, at each validation and before the next
+milestone binds. A refusal names the files that are not in the landing and the
+files that changed later. When a file of either list is right as it is, the user
+may accept exactly that content with `integrate --accept-later <path>`; the
+milestone tag records it. The
 [ship contract](https://github.com/open-gsd/gsd-path/blob/main/skills/gsd-path-ship/SKILL.md)
 owns the rules.
 

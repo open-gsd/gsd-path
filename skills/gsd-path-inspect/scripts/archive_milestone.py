@@ -2340,8 +2340,8 @@ def parser() -> argparse.ArgumentParser:
         default=[],
         metavar="PATH",
         help=(
-            "a file that the default branch changed after a proven landing, when a person "
-            "looked and wants that change; repeat for each file. The milestone tag records "
+            "a file of the milestone that a refusal named, when a person looked and wants "
+            "what the default branch holds; repeat for each file. The milestone tag records "
             "the content: another change of the file asks again"
         ),
     )

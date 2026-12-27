@@ -447,24 +447,28 @@ The persisted `STATE.archive` field is the transaction identity.
 
    The proof for an adopted landing and for an updated PR: Git merges the ship
    commit once more into the landing, with the commit where the milestone branch
-   left `main` as merge base. That merge must change no product file, no file
-   mode, and have no conflict. The current `main` must pass the same test. The
-   proof runs at `integrate`, `validate-integrated`, `bind-next`, and handoff
-   recovery; the tag is only the record. A refusal names the files. If the
-   landing fails, land the files, or name the earlier commit that held
-   everything. If only the current `main` fails, the files were changed after
-   the landing: taken back, or rewritten on or next to the milestone's lines; any
-   later edit of a file that the milestone added counts too. Show the user
-   `git diff <landing> origin/main -- <path>` for each file and ask: put the
-   work back (recommended when it was lost), or keep the later change. Only the
-   user may decide to keep it; never decide this yourself. Then rerun the same
-   `integrate` with `--accept-later <path>`, once for each file. The milestone
-   tag records the accepted content; another change of that file asks again. The
-   option never helps a landing that itself fails.
+   left `main` as merge base. That merge must change no file that the milestone
+   touched, no mode of one, and have no conflict in one. The current `main` must
+   pass the same test. Files that only a merge of `main` brought into the
+   milestone do not count; a file that such a merge changed by hand, or renamed
+   from a file of the milestone, does. The proof runs at `integrate`,
+   `validate-integrated`, `bind-next`, and handoff recovery; the tag is only the
+   record. A refusal has two lists. `Not in the landing`: the named commit lacks
+   the work. `Changed later`: `main` took it back, or rewrote it on or next to
+   the milestone's lines; any later edit of a file that the milestone added, and
+   of upstream's part in a file that both changed, counts too. Show the user
+   `git diff <ship commit> <landing> -- <path>` for the first list and
+   `git diff <landing> origin/main -- <path>` for the second, and ask for each
+   file: put the work back (recommended when it was lost), or keep what `main`
+   has. When the landing lacks a file, land it and adopt the commit that holds
+   everything. Only the user may decide to keep what `main` has; never decide
+   this yourself. Then rerun the same `integrate` with `--accept-later <path>`,
+   once for each file of either list. The milestone tag records the accepted
+   content and mode; another change of that file asks again. The published tag
+   is replaced only when it is still the one that the proof looked at.
    Adoption makes no merge and publishes only an `adopted-landing` tag. It needs
    the ship commit on origin's bound branch, or in `main`, and no open milestone
-   PR. After an interruption, rerun the same command with the same SHA; a local
-   tag is no approval. `bind-next` keeps the previous bound branch when `main`
+   PR. After an interruption, rerun the same command with the same SHA. `bind-next` keeps the previous bound branch when `main`
    does not contain the ship commit, because no other ref reaches it.
 
    A passing run returns the same proof exposed by `validate-integrated`.
