@@ -679,20 +679,24 @@ def _remove_worktree(primary: Path, destination: Path, force: bool) -> None:
                                                     _worktree_leftovers(primary, destination)))
         return detail
 
+    def require_clean(detail: str) -> None:
+        status = run_git(destination, "status", "--porcelain", "--untracked-files=all")
+        if status.returncode != 0 or status.stdout.strip():
+            raise IsolationError(detail)
+
     detail = failure("--force") if force else failure()
     if not detail:
         return
-    if not force and destination.is_dir() and "containing submodules" in detail.lower():
-        status = run_git(
-            destination, "status", "--porcelain", "--untracked-files=all"
-        )
-        if status.returncode != 0 or status.stdout.strip():
-            raise IsolationError(detail or "git worktree remove failed")
+    if (not force and destination.is_dir()
+            and detail == "fatal: working trees containing submodules cannot be moved or removed"):
+        require_clean(detail)
         run_git(destination, "submodule", "deinit", "--all", "--force")
         detail = failure("--force")
         if not detail:
             return
-    if destination.is_dir() and "directory not empty" in detail.lower():
+    if destination.is_dir() and re.fullmatch(r"error: failed to delete '.+': Directory not empty", detail):
+        if not force:
+            require_clean(detail)
         _force_rmtree(destination)
         detail = failure("--force")
     if detail or destination.is_dir() or destination.resolve() in _registered_worktrees(primary):

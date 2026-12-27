@@ -1541,20 +1541,25 @@ class Round:
         tasks = build_state._load_tasks(self.primary, self.project_dir, self.primary / self.project_dir)
         done = {task.task_id for task in tasks if task.status == "done"}
         started = {state["task_id"] for state in in_flight}
-        claimed = {source.task_id for task in tasks if task.task_id in started
-                   for source, *_ in build_state._regression_sources(tasks, task)}
+
+        def regression_sources(task):
+            for record in build_state._regression_sources(tasks, task):
+                source, retired = (record[0], record[2]) if isinstance(record, tuple) else (record, None)
+                yield source.task_id, source.verify_heavy and not retired
+
+        claimed = {source_id for task in tasks if task.task_id in started
+                   for source_id, _ in regression_sources(task)}
         for task in tasks:
             if task.wave != self.options.wave or task.status != "pending" or task.task_id in started:
                 continue
             if not done.issuperset(task.deps):
                 continue
-            sources = build_state._regression_sources(tasks, task)
-            if any(source.task_id in claimed for source, *_ in sources):
+            sources = dict(regression_sources(task))
+            if not claimed.isdisjoint(sources):
                 continue
-            claimed.update(source.task_id for source, *_ in sources)
+            claimed.update(sources)
             yield {"id": task.task_id, "wave": task.wave, "repo": task.repo, "task_file": task.task_file,
-                   "verify_heavy": task.verify_heavy or any(
-                       source.verify_heavy and not retired for source, _, retired, _, _ in sources)}
+                   "verify_heavy": task.verify_heavy or any(sources.values())}
 
     def run(self) -> Dict[str, object]:
         try:

@@ -1,5 +1,6 @@
 """Worktree permission failures must stop the caller before it writes anything."""
 
+import argparse
 import contextlib
 import io
 import json
@@ -131,6 +132,28 @@ class WorktreePreflightTests(test_dispatch_driver.DispatchDriverCase):
                         isolation.retire(self.root, folder, task["branch"], False)
                 self.assertEqual(calls, ["remove"])
                 self.assertEqual(snapshot(self.root), before)
+
+    def test_round_entry_accepts_pinned_regression_source_formats(self):
+        self.fixture(self.root, wave_t002=2, files_t002="src/app.py", verify_t002="test -f src/app.py")
+        first = self.root / ".project/tasks/T001-demo.md"
+        first.write_bytes(first.read_text(encoding="utf-8").replace(
+            "\n## Log", "\nHeavy: yes\n\n## Log").encode("utf-8"))
+        git(self.root, "commit", "-qam", "mark the earlier Verify heavy")
+        self.assertEqual(self.round(self.root, "--wait", "60")["status"], "done")
+        state = dispatch_driver.build_state
+        earlier, _ = state._load_tasks(self.root, ".project", self.root / ".project")
+        wave = dispatch_driver.Round(self.root, argparse.Namespace(project_dir=".project", wave=2))
+        for record, heavy in ((earlier, True), ((earlier, [], None), True),
+                              ((earlier, [], "T002"), False), ((earlier, [], None, earlier.verify), True),
+                              ((earlier, [], "T002", "", []), False)):
+            with self.subTest(record=record), mock.patch.object(state, "_regression_sources", return_value=[record]):
+                candidates = list(wave.entry_candidates([]))
+                self.assertEqual([(task["id"], task["verify_heavy"]) for task in candidates], [("T002", heavy)])
+                self.assertEqual(list(wave.entry_candidates([{"task_id": "T001"}])), [])
+                with deny(self.root) as calls:
+                    receipt = driver(self.root, "round", "--wave", "2", "--child-command", "unused")
+                self.assertEqual(receipt["blocked"][0]["code"], "worktree-refused", receipt)
+                self.assertEqual(calls, ["add"])
 
     def test_pinned_cli_keeps_product_steps_and_host_cleanup_check(self):
         root = self.root
