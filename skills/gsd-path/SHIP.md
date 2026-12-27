@@ -339,9 +339,10 @@ The persisted `STATE.archive` field is the transaction identity.
    `Default branch`); when the command reports
    `remote default must be <recorded>`, stop and report it. When it returns
    `awaiting-merge`, report the member PR
-   link, stop, and rerun the same command after the user merges it; never
-   merge a member PR yourself. When it returns `integrated`, keep its `body`
-   for the ship commit below. When it refuses with
+   link, tell the owner to leave auto-merge off, and stop. Rerun the same
+   command after the user merges it. Never merge a member PR yourself.
+   When it returns `integrated`, keep its `body` for the ship commit below.
+   When it refuses with
    `member reviewed HEAD reached <default> outside Path`, the member's work
    was already published past its reviewed HEAD by an earlier user-approved
    step: present the member, its reviewed HEAD, and the live default-branch
@@ -351,13 +352,19 @@ The persisted `STATE.archive` field is the transaction identity.
    the bound branch and an `adopted-landing` milestone tag at that tip and
    makes no merge. A mismatched or stale SHA is refused, and a later rerun
    validates the adoption without the flag.
-   If auto-merge blocks a member PR, report the PR and stop. Once GitHub
-   reports it merged, give the owner the member name, reviewed HEAD and
-   exact merge SHA. Only the owner may accept that landing by running
-   `close-members --repo <root> --accept-auto-merge-member <member>=<merge SHA>`.
-   The helper requires a human merge outside a merge queue, with the reviewed
-   HEAD as second parent on the default branch's first-parent history.
-   Resume with ordinary `close-members` after the owner publishes the tag.
+   If GitHub recorded auto-merge, even briefly, stop and report the PR.
+   Once merged, show the owner the member name, reviewed HEAD and full
+   landing SHA. Only the owner may run this in their own terminal, with
+   the placeholders filled in. Never run it for them.
+
+   ```bash
+   python3 <absolute archive_milestone.py> close-members --repo <root> --accept-auto-merge <member>=<40-hex landing SHA>
+   ```
+
+   The PR must have a human merger, no merge queue, and a two-parent
+   merge on the default branch's first-parent history with the reviewed
+   HEAD as second parent. Each member needs its own decision. Once the
+   tag is published, resume with ordinary `close-members`.
 5. Only after preflight passes, record shipment through the journaled helper;
    for a program it atomically replaces both ROADMAP.md and STATE.md, setting
    the current entry to `Status: shipped` with the exact `Archive:` pointer:
@@ -430,20 +437,25 @@ The persisted `STATE.archive` field is the transaction identity.
      PR is open, the helper returns `status: awaiting-merge`. Present
      **Outcome**, link
      the returned PR as **Review**, and state in **Next** that the user must
-     merge it with GitHub's merge-commit or rebase method, and must not
-     enable auto-merge: GitHub records it permanently and integration rejects
-     the PR. Stop this ship invocation; Path never enables auto-merge or
-     merges the PR, and no agent may do either for it.
-     If auto-merge was enabled anyway and the PR has already merged, the
-     recovery is operator-only: never run it yourself. Ask the user to run
-     `python3 <absolute archive_milestone.py> integrate --repo <root> --slug <STATE.milestone> --accept-auto-merge <40-hex landing SHA>`
-     in their own terminal, with every placeholder filled in. A crash-recovery
-     rerun keeps the option; after it succeeds, check with
-     `validate-integrated`, not plain `integrate`. The helper requires
-     that SHA to be the merged PR's landing, a two-parent merge with the ship
-     commit as second parent on `origin/main` first-parent history (never a
-     rebase merge). Every other check still applies, and the milestone tag
-     records `Auto-Merge: accepted`, which later validation honors.
+     merge it with GitHub's merge-commit or rebase method and leave
+     auto-merge off. Stop this ship invocation. Never merge the PR or
+     enable auto-merge for the user.
+     If GitHub recorded auto-merge, even before a manual merge, stop.
+     Once merged, report the PR, ship commit and full landing SHA. Only
+     the owner may accept that landing by running the following command
+     in their own terminal. Fill in every placeholder and stop.
+
+     ```bash
+     python3 <absolute archive_milestone.py> integrate --repo <root> --slug <STATE.milestone> --accept-auto-merge <40-hex landing SHA>
+     ```
+
+     The same merge checks apply as for a member, with the exact ship
+     commit as PR head and second parent. The landing proof needs Git
+     2.38 or later. Neither a squash nor a rebase qualifies. Each
+     repository's milestone tag records `Auto-Merge: accepted` for its
+     own landing. If interrupted before publication, the owner must
+     repeat the command. After publication, resume normally and check
+     `validate-integrated`.
      While awaiting-merge, a red required forge check may instead be rolled
      back before anything is merged or tagged (#457): when the user rules the
      failing check must be fixed rather than merged, run
