@@ -413,7 +413,8 @@ The persisted `STATE.archive` field is the transaction identity.
      milestone that was rebase-merged before this support existed recovers by
      rerunning ship. GitHub's "Update branch" is allowed before the merge: the
      PR head may be the ship commit plus merges of `main`, when the helper makes
-     each merge again and gets the same tree (Git 2.38 or later). Any other
+     each merge again and gets the same tree (Git 2.38 or later), and the
+     landing passes the proof below. Any other
      commit after the ship commit blocks, and the message names its files. A
      closed unmerged PR, squash, merge queue, duplicate PR, or non-GitHub.com
      origin blocks. Reopen a closed PR to merge it or to run
@@ -441,16 +442,25 @@ The persisted `STATE.archive` field is the transaction identity.
    merged with later commits in it) needs the user's explicit ruling. Show them
    `git diff --stat <ship commit> <default-branch commit>`, then run
    `python3 <absolute archive_milestone.py> integrate --repo <root> --slug <STATE.milestone> --adopt-landed <default-branch SHA>`.
-   The ruling chooses the commit; it does not replace the proof. The helper
-   measures every product change of the milestone (added, changed, deleted and
-   renamed files, and file modes) from the commit where its branch left `main`,
-   and requires each one in the named first-parent commit, together with the
-   shipped `.project`. Work of others in the same file is allowed when a
-   three-way merge shows that the milestone's change is still there. When later
-   work rewrote the same lines, name the earlier commit that held everything. A
-   change that `main` took back is not landed. The same proof runs again in
-   `validate-integrated`, `bind-next`, and handoff recovery; the tag is only the
-   record. A refusal names the files and the next step.
+   The ruling chooses the commit; it does not replace the proof. The named
+   commit must be on `main`'s first-parent history and hold the shipped `.project`.
+
+   The proof for an adopted landing and for an updated PR: Git merges the ship
+   commit once more into the landing, with the commit where the milestone branch
+   left `main` as merge base. That merge must change no product file, no file
+   mode, and have no conflict. The current `main` must pass the same test. The
+   proof runs at `integrate`, `validate-integrated`, `bind-next`, and handoff
+   recovery; the tag is only the record. A refusal names the files. If the
+   landing fails, land the files, or name the earlier commit that held
+   everything. If only the current `main` fails, the files were changed after
+   the landing: taken back, or rewritten on or next to the milestone's lines; any
+   later edit of a file that the milestone added counts too. Show the user
+   `git diff <landing> origin/main -- <path>` for each file and ask: put the
+   work back (recommended when it was lost), or keep the later change. Only the
+   user may decide to keep it; never decide this yourself. Then rerun the same
+   `integrate` with `--accept-later <path>`, once for each file. The milestone
+   tag records the accepted content; another change of that file asks again. The
+   option never helps a landing that itself fails.
    Adoption makes no merge and publishes only an `adopted-landing` tag. It needs
    the ship commit on origin's bound branch, or in `main`, and no open milestone
    PR. After an interruption, rerun the same command with the same SHA; a local

@@ -2334,6 +2334,17 @@ def parser() -> argparse.ArgumentParser:
             "merge. Pull-request integration only"
         ),
     )
+    integrate_parser.add_argument(
+        "--accept-later",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help=(
+            "a file that the default branch changed after a proven landing, when a person "
+            "looked and wants that change; repeat for each file. The milestone tag records "
+            "the content: another change of the file asks again"
+        ),
+    )
 
     abandon_parser = subparsers.add_parser(
         "abandon",
@@ -2419,7 +2430,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 adopt_landed = adopt_landed.lower()
                 if not re.fullmatch(r"[0-9a-f]{40}", adopt_landed):
                     raise ArchiveError(f"--adopt-landed expects a 40-hex SHA, got {adopt_landed!r}")
-            result = integration.integrate(arguments.repo, arguments.slug, adopt_bound, adopt_landed)
+            result = integration.integrate(
+                arguments.repo, arguments.slug, adopt_bound, adopt_landed, arguments.accept_later)
         else:
             result = validate(arguments.repo)
     except (ArchiveError, OSError) as error:

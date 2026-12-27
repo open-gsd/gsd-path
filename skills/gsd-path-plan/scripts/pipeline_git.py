@@ -493,14 +493,14 @@ def _require_tag_integration_proof(
         and len(parents) == 2
         and _common.rebase_landing_problem(repo, ship, landing) is None
     )
-    if adopted:
+    if not rebased and (adopted or len(parents) != 3 or parents[2] != ship):
+        if not adopted and (
+            mode != "pull-request" or _common.merge_landing_problem(repo, ship, landing) is not None
+        ):
+            raise PipelineGitError(f"{mode} integration proof has invalid merge topology")
         problem = _common.landed_changes_problem(repo, ship, landing, base)
         if problem is not None:
-            raise PipelineGitError(f"adopted landing is not proven: {problem}")
-    elif not rebased and (len(parents) != 3 or parents[2] != ship) and (
-        mode != "pull-request" or _common.merge_landing_problem(repo, ship, landing) is not None
-    ):
-        raise PipelineGitError(f"{mode} integration proof has invalid merge topology")
+            raise PipelineGitError(f"the milestone's landing is not proven: {problem}")
     first_parent = _run_git(repo, "rev-list", "--first-parent", base).stdout.splitlines()
     if landing not in first_parent:
         raise PipelineGitError(
@@ -900,7 +900,8 @@ def bind_next_milestone_branch(
     if landing_integrated.returncode != 0:
         detail = landing_integrated.stderr.strip() or landing_integrated.stdout.strip()
         raise PipelineGitError(f"could not verify integrated branch: {detail}")
-    if allow_remote_absent or rebased or adopted:
+    proven = allow_remote_absent or rebased or _common.landing_needs_proof(repo, ship_sha, landing_sha)
+    if proven:
         proven_landing = _require_tag_integration_proof(
             repo,
             ship_sha,
@@ -1029,7 +1030,8 @@ def bind_next_milestone_branch(
             raise PipelineGitError(
                 f"origin/{previous_branch} moved after ship: {remote_previous} != {ship_sha}: {problem}"
             )
-        if _require_tag_integration_proof(repo, ship_sha, base_sha, previous_branch) != landing_sha:
+        if not proven and _require_tag_integration_proof(
+                repo, ship_sha, base_sha, previous_branch) != landing_sha:
             raise PipelineGitError(
                 "validated landing does not match the milestone tag integration proof"
             )

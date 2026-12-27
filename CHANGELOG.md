@@ -14,7 +14,7 @@ test-only changes are not listed; the Git history has them.
 ## [Unreleased]
 
 ### Added
-- `integrate --adopt-landed <SHA>`: on the user's ruling, record a `pull-request` milestone whose work reached the default branch in another way, such as split squash merges with the milestone PR closed, so the next milestone can bind. Git must prove that every product change is there, at adoption and at each later use; a refusal names the missing files (#617).
+- `integrate --adopt-landed <SHA>`: on the user's ruling, record a `pull-request` milestone whose work reached the default branch in another way, such as split squash merges with the milestone PR closed, so the next milestone can bind. Git must prove that the work is there, at adoption and at each later use: merging the ship commit once more changes no product file. A refusal names the files. `--accept-later <PATH>` records that the user wants a later change of a file, for that content only (#617).
 - Ship a filled-in passing wave review, final review, and gap review under `templates/examples/`, and check them with `check_handoffs`.
 - Remove a member repository with `members.py remove`, and change a member's integration mode with `members.py set-integration`.
 - Stop a build round before entry, and a task before isolation, when the host refuses to create a Git worktree, such as the Claude Code sandbox from 2.1.325, with a message that names the likely cause, the installed Claude Code version, and the workaround. `isolation.py probe-worktree` runs the same check on its own.
@@ -26,7 +26,7 @@ test-only changes are not listed; the Git history has them.
 - Tell the planner, before it names `files`, to search for the kinds of files that pin or consume a changed behaviour: tests of the old value, mocks and factories, non-code readers, closed vocabularies and build manifests, and shared test seeding helpers.
 
 ### Fixed
-- Accept a milestone pull request that was updated with the default branch after the ship ("Update branch"), open or merged. Path makes each merge again and refuses hand-made resolutions and other later commits by name (#605).
+- Accept a milestone pull request that was updated with the default branch after the ship ("Update branch"), open or merged. Path makes each merge again refuses hand-made resolutions and other later commits by name, and requires the same proof that the milestone's work landed (#605).
 - Stop after two repairs of the same build fault across waves, or four returns from a blocked build to Plan or Define since the last owner ruling. Corrections during planning do not count.
 - Accept a closed recovery during a verified next-milestone handoff after a pull request rebase merge.
 - Preserve an unapproved draft and its verified review backup across repeated corrections. Accept formatting hooks, restore staged changes after a rejected commit and allow retries after interruption. Refuse links and junctions.

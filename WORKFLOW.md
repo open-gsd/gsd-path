@@ -733,15 +733,18 @@ and requires the remote default to be the recorded
   creates the annotated milestone tag.
 
 The pull request may be updated with `main` after the ship. Path accepts clean
-merges of `main` and refuses every other later commit.
+merges of `main` and refuses every other later commit. The landing must then
+pass the proof below.
 
 A `pull-request` milestone whose work reached `main` in another way, such as
 split squash merges with the milestone PR closed, can be adopted on the user's
-explicit ruling with `integrate --adopt-landed <SHA>`. Git must prove that every
-product change of the milestone is in that commit of `main` and was not taken
-back since. An equal `.project/` tree is not enough. The proof runs again at
-each validation and before the next milestone binds; a refusal names the missing
-files. The annotated `adopted-landing` tag is only the record. The
+explicit ruling with `integrate --adopt-landed <SHA>`. Git must prove that the
+work is there: merging the ship commit once more into that commit of `main`,
+from the milestone's start, changes no product file. The current `main` must
+pass the same test, at each validation and before the next milestone binds; a
+refusal names the files. When the landing passed and a later change of a file is
+wanted, the user may accept exactly that content with
+`integrate --accept-later <path>`; the milestone tag records it. The
 [ship contract](https://github.com/open-gsd/gsd-path/blob/main/skills/gsd-path-ship/SKILL.md)
 owns the rules.
 
