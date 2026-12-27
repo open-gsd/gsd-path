@@ -1066,7 +1066,9 @@ def require_pull_request_merge_provenance(
             "autoMerge",
             "AutoMergeEnabledEvent",
             "GitHub auto-merge provenance is invalid",
-            "pull-request integration cannot use auto-merge",
+            "pull-request integration cannot use auto-merge. After the PR merges, only the owner "
+            "may run integrate --accept-auto-merge <SHA> for the milestone or close-members "
+            "--accept-auto-merge <member>=<SHA> for a member. Use the full 40-character merge SHA",
         ),
     )
     for field, typename, invalid_message, rejection_message in checks:

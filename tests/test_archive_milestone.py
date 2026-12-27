@@ -6817,7 +6817,10 @@ Waves checked: 1
             )
             pull = self.merged_pull_request(ship_sha, landing)
             with self.github_with_auto_merge(pull):
-                with self.assertRaisesRegex(archive_milestone.ArchiveError, "auto-merge"):
+                with self.assertRaisesRegex(
+                    archive_milestone.ArchiveError,
+                    "integrate --accept-auto-merge <SHA>.*close-members --accept-auto-merge <member>=<SHA>",
+                ):
                     integration.integrate(repo, "demo")
                 self.assert_no_milestone_tag(remote)
 

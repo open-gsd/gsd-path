@@ -450,12 +450,14 @@ The persisted `STATE.archive` field is the transaction identity.
      ```
 
      The same merge checks apply as for a member, with the exact ship
-     commit as PR head and second parent. The landing proof needs Git
-     2.38 or later. Neither a squash nor a rebase qualifies. Each
+     commit as PR head and second parent. The milestone landing proof
+     needs Git 2.38 or later. Neither a squash nor a rebase qualifies. Each
      repository's milestone tag records `Auto-Merge: accepted` for its
      own landing. If interrupted before publication, the owner must
      repeat the command. After publication, resume normally and check
-     `validate-integrated`.
+     `validate-integrated`. After acceptance and until `bind-next`, each
+     change a colleague makes to a file the milestone touched requires
+     the owner to approve that version with `--accept-later <path>`.
      While awaiting-merge, a red required forge check may instead be rolled
      back before anything is merged or tagged (#457): when the user rules the
      failing check must be fixed rather than merged, run
@@ -525,8 +527,10 @@ The persisted `STATE.archive` field is the transaction identity.
    The ruling chooses the commit; it does not replace the proof. The named
    commit must be on `main`'s first-parent history and hold the shipped `.project`.
 
-   The proof for an adopted landing and for an updated PR: Git merges the ship
-   commit once more into the landing, with the commit where the milestone branch
+   The coordinator checks the milestone landing for an adoption, an updated PR
+   or an accepted auto-merge. Member repositories keep their own merge and tag
+   checks. To prove the milestone landed, Git merges the ship commit once more
+   into the landing, with the commit where the milestone branch
    left `main` as merge base. When that merge changes no file and no mode and has
    no conflict, the work is there. The current `main` must pass the same test.
    Every file that Git names is asked about, except one that stands under this
