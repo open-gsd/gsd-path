@@ -79,6 +79,22 @@ class WorktreePreflightTests(test_dispatch_driver.DispatchDriverCase):
         self.assertNotIn("--no-checkout", adds[1])
         self.assertTrue(Path(result["steps"][1]["result"]["worktree"]).is_dir())
 
+    def test_model_exclusion_leaves_one_serial_task_before_build_entry(self):
+        self.fixture(self.root, state=("plan", "done"))
+        task = self.root / ".project/tasks/T002-demo.md"
+        task.write_text(task.read_text(encoding="utf-8").replace(
+            "id: T002", "id: T002\nmodel: unavailable", 1), encoding="utf-8")
+        git(self.root, "commit", "-qam", "require explicit model capabilities for T002")
+        parent = isolation.sidecar_root(self.root, "task", "T001").parent
+        parent.parent.mkdir(parents=True)
+        parent.write_text("unavailable", encoding="utf-8")
+        receipt = self.round(self.root, "--wait", "60")
+        self.assertEqual([(item["task"], item["mode"]) for item in receipt["landed"]],
+                         [("T001", "serial")], receipt)
+        self.assertEqual([(item["task_id"], item["code"]) for item in receipt["blocked"]],
+                         [("T002", "model-selection")])
+        self.assertEqual(len(receipt["dispatched"]), 1)
+
     def test_parallel_round_checks_task_parent_before_build_entry(self):
         head = self.fixture(self.root, state=("plan", "done"))
         parent = isolation.sidecar_root(self.root, "task", "T001").parent

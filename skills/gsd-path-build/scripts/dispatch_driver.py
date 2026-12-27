@@ -1415,6 +1415,42 @@ class Round:
                            "Why: commit the verify ledger and task state before the next dispatch round\n"
                            f"Base: {isolation.current_sha(self.primary)}")
 
+    def select_tasks(self, candidates, in_flight, *, dispatch: bool):
+        active_ids = {state["task_id"] for state in in_flight}
+        # ponytail: the one-heavy-Verify-at-a-time rule lives here; move it into
+        # build_state.ready if the hand-dispatch path ever needs it too.
+        heavy_busy = any(state.get("verify_heavy") for state in in_flight)
+        capacity = self.options.capacity
+        selected = []
+        rejected = {item["task_id"] for item in self.receipt["blocked"]
+                    if item.get("code") == "model-selection"}
+        for task in candidates:
+            if capacity is not None and len(in_flight) + len(selected) >= capacity:
+                break
+            if task["wave"] != self.receipt["wave"]:
+                continue
+            if task["id"] in active_ids | rejected or (task["verify_heavy"] and heavy_busy):
+                continue
+            if dispatch:
+                used = attempts_used(self.root, task["id"])
+                if used >= self.options.max_attempts:
+                    raise DriverStop(f"task {task['id']} reached the attempt limit ({self.options.max_attempts}) "
+                                     "for this milestone; a person must rule", task=task["id"], attempts=used)
+                self.admit(task["id"])
+            candidate = retain_selection(self.root, {'task_id': task['id'], 'task_file': task['task_file'],
+                                                     'worktree': str(self.primary)})
+            try:
+                _, selection = selected_command(candidate, self.options, self.options.child_command)
+            except model_policy.PolicyError as error:
+                if dispatch:
+                    self.receipt['blocked'].append({'task_id': task['id'], 'reason': str(error),
+                                                    'code': 'model-selection'})
+                continue
+            task['model_selection'] = selection
+            heavy_busy = heavy_busy or task['verify_heavy']
+            selected.append(task)
+        return selected
+
     def dispatch_ready(self) -> bool:
         """Dispatch every selectable task. Returns True when the wave is complete."""
         in_flight = self.in_flight_states()
@@ -1446,37 +1482,7 @@ class Round:
         self.checkpoint_bookkeeping()
         if wave is None or wave > self.receipt["wave"]:
             return not in_flight
-        active_ids = {state["task_id"] for state in in_flight}
-        # ponytail: the one-heavy-Verify-at-a-time rule lives here; move it into
-        # build_state.ready if the hand-dispatch path ever needs it too.
-        heavy_busy = any(state.get("verify_heavy") for state in in_flight)
-        capacity = self.options.capacity
-        selected = []
-        rejected = {item["task_id"] for item in self.receipt["blocked"]
-                    if item.get("code") == "model-selection"}
-        for task in ready["ready"]:
-            if capacity is not None and len(in_flight) + len(selected) >= capacity:
-                break
-            if task["wave"] != self.receipt["wave"]:
-                continue
-            if task["id"] in active_ids | rejected or (task["verify_heavy"] and heavy_busy):
-                continue
-            used = attempts_used(self.root, task["id"])
-            if used >= self.options.max_attempts:
-                raise DriverStop(f"task {task['id']} reached the attempt limit ({self.options.max_attempts}) "
-                                 "for this milestone; a person must rule", task=task["id"], attempts=used)
-            self.admit(task["id"])
-            candidate = retain_selection(self.root, {'task_id': task['id'], 'task_file': task['task_file'],
-                                                     'worktree': str(self.primary)})
-            try:
-                _, selection = selected_command(candidate, self.options, self.options.child_command)
-            except model_policy.PolicyError as error:
-                self.receipt['blocked'].append({'task_id': task['id'], 'reason': str(error),
-                                                'code': 'model-selection'})
-                continue
-            task['model_selection'] = selection
-            heavy_busy = heavy_busy or task['verify_heavy']
-            selected.append(task)
+        selected = self.select_tasks(ready["ready"], in_flight, dispatch=True)
         if not selected:
             return False
         head = isolation.current_sha(self.primary)
@@ -1531,26 +1537,34 @@ class Round:
                 check_worktree(checkout, self.receipt, kind)
                 self.probed.add((checkout, kind))
 
+    def entry_candidates(self, in_flight):
+        tasks = build_state._load_tasks(self.primary, self.project_dir, self.primary / self.project_dir)
+        done = {task.task_id for task in tasks if task.status == "done"}
+        started = {state["task_id"] for state in in_flight}
+        claimed = {source.task_id for task in tasks if task.task_id in started
+                   for source, *_ in build_state._regression_sources(tasks, task)}
+        for task in tasks:
+            if task.wave != self.options.wave or task.status != "pending" or task.task_id in started:
+                continue
+            if not done.issuperset(task.deps):
+                continue
+            sources = build_state._regression_sources(tasks, task)
+            if any(source.task_id in claimed for source, *_ in sources):
+                continue
+            claimed.update(source.task_id for source, *_ in sources)
+            yield {"id": task.task_id, "wave": task.wave, "repo": task.repo, "task_file": task.task_file,
+                   "verify_heavy": task.verify_heavy or any(
+                       source.verify_heavy and not retired for source, _, retired, _, _ in sources)}
+
     def run(self) -> Dict[str, object]:
         try:
-            tasks = build_state._load_tasks(self.primary, self.project_dir, self.primary / self.project_dir)
-            done = {task.task_id for task in tasks if task.status == "done"}
-            selected = []
-            heavy = False
-            for task in tasks:
-                if task.wave != self.options.wave or task.status not in ("pending", "in-progress"):
-                    continue
-                if not done.issuperset(task.deps) or (heavy and task.verify_heavy):
-                    continue
-                selected.append(task)
-                heavy = heavy or task.verify_heavy
-                if len(selected) == self.options.capacity:
-                    break
-            active = [task for task in selected if task.status == "in-progress"]
-            if active:
-                selected = active
-            for task in selected:
-                self.check_placements(task.repo, len(selected))
+            in_flight = self.in_flight_states()
+            for state in in_flight:
+                self.check_placements(state.get("member"), 1)
+            if not any(state["mode"] == "serial" for state in in_flight):
+                selected = self.select_tasks(self.entry_candidates(in_flight), in_flight, dispatch=False)
+                for task in selected:
+                    self.check_placements(task.get("repo"), len(selected) + len(in_flight))
         except STOP_ERRORS as error:
             return stop(self.receipt, error)
         with acquire_lock(self.primary):
