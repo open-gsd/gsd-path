@@ -787,9 +787,27 @@ class MemberUpstreamTests(unittest.TestCase):
         self.merge("dirty.*my notes.txt")
         self.assertEqual(scratch.read_bytes(), b"mine")
         scratch.unlink()
+        key = "branch.gsd-path/acme-M001.mergeOptions"
+        for options in ("-Xours", "--strategy-option=theirs", "-s ours"):
+            with self.subTest(options=options):
+                git(self.bound, "config", key, options)
+                self.merge("mergeOptions")
+                self.assertEqual(git(self.bound, "config", key), options)
+        git(self.bound, "config", "--unset", key)
         self.merge("conflict.*app.py")
         self.assertEqual(git(self.bound, "show", "HEAD:app.py"), "v2")
         self.assertEqual(self.verdicts(), {"T001": "recovered"})
+
+    def test_twohead_ours_cannot_discard_upstream_changes(self):
+        self.edit()
+        self.land()
+        self.advance()
+        git(self.bound, "config", "pull.twohead", "ours")
+        self.merge("pull.twohead")
+        self.assertEqual(git(self.bound, "config", "pull.twohead"), "ours")
+        git(self.bound, "config", "--unset", "pull.twohead")
+        self.assertEqual(self.merge()["state"], "merged")
+        self.assertEqual(git(self.bound, "show", "HEAD:lib.py"), "upstream")
 
     def test_recorded_resolution_cannot_hide_a_conflict(self):
         self.edit()

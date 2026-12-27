@@ -2013,6 +2013,16 @@ def merge_member_upstream(coordinator: Path, member: str) -> Dict[str, object]:
         result = {"member": member, "was": before, "upstream": upstream}
         if run_git(bound, "merge-base", "--is-ancestor", upstream, before).returncode == 0:
             return dict(result, state="current", bound=before)
+        options_key = f"branch.{branch}.mergeOptions"
+        options = run_git(bound, "config", "--get", options_key).stdout
+        try:
+            options = " ".join(shlex.split(options))
+        except ValueError as error:
+            raise IsolationError(f"invalid {options_key}: {error}") from error
+        if re.search(r"(?:^|\s)(?:-[qvn]*[Xs] ?|--strategy[-a-z]*[ =])(?:ours|theirs)(?:\s|$)", options):
+            raise IsolationError(f"member {member}: {options_key} selects a merge side")
+        if "ours" in run_git(bound, "config", "--get", "pull.twohead").stdout.split():
+            raise IsolationError(f"member {member}: pull.twohead=ours would discard upstream changes")
         message = f"merge: member default branch {default} into {branch}\n\nUpstream: {upstream}"
         merged = run_git(bound, "-c", "merge.directoryRenames=conflict", "-c", "rerere.enabled=false", "merge",
                          "--no-ff", "--no-verify", "--no-edit", "--no-overwrite-ignore",
