@@ -34,6 +34,7 @@ PRODUCT = ("src/added.py", "src/edited.py", "src/gone.py", "src/moved.py", "src/
 
 FIRST = "first\nold\nlast\n"
 OTHER = "".join(f"other {number}\n" for number in range(1, 21))
+MAIN = "".join(f"main {number}\n" for number in range(1, 21))
 STATE = "---\nbranch: {}\nintegration: pull-request\n---\n"
 
 
@@ -49,7 +50,7 @@ class SmallRepository:
         self.start = self.commit({
             ".project/STATE.md": STATE.format("gsd-path/M000"), "edited.py": text(), "short.py": FIRST,
             "gone.py": "old\n", "original.py": OTHER, "old.sh": "echo\n", "blob.bin": "\0one\n",
-            "upstream.py": "one\n"})
+            "upstream.py": "one\n", "main.py": MAIN})
         self.git("switch", "-qc", "work")
         self.commit({".project/STATE.md": STATE.format(BOUND)})
         self.commit({"impl.py": "# header\n"})
@@ -143,6 +144,7 @@ class WorkInCommitTests(unittest.TestCase):
             ("later work on other lines", {"edited.py": text(**SHIPPED, l19="later\n")}),
             ("later work in the renamed file", {"moved.py": OTHER + "later\n"}),
             ("a later rename of the changed file", {"edited.py": None, "renamed.py": text(**SHIPPED)}),
+            ("a move into a folder of the same name", {"edited.py": None, "edited.py/main": text(**SHIPPED)}),
             ("an unrelated binary file", {"other.bin": "\0later\n"}),
         ):
             with self.subTest(label):
@@ -190,10 +192,13 @@ class WorkInCommitTests(unittest.TestCase):
                           "edited.py": text(l18="upstream\n")})
 
         small = self.synced(upstream, {"short.py": "first\nfeature\nlast\n"})
+        small.commit({"upstream.py": "three\n"})
+        self.assertIsNone(small.problem())
         small.commit({"upstream.py": "one\n", "theirs.py": None})
         self.assertIsNone(small.problem())
+        # While a file of the milestone is gone, its work may stand anywhere: nothing is left out.
         small.commit({"run.sh": None})
-        self.assertEqual(self.names(small.problem()), {"run.sh"})
+        self.assertEqual(self.names(small.problem()), {"run.sh", "upstream.py", "theirs.py"})
         # In a file that both changed, upstream's part counts too: a person decides, and that leads on.
         small.git("checkout", "-q", small.ship, "--", "run.sh")
         tip = small.commit({"edited.py": text(**SHIPPED)})
@@ -250,14 +255,41 @@ class WorkInCommitTests(unittest.TestCase):
                 small.commit({lost: "one\n" if lost == "upstream.py" else None})
                 self.assertEqual(self.names(small.problem()), {lost})
 
-    def test_a_later_rename_does_not_hide_lost_work(self) -> None:
-        small = self.synced(lambda small: small.commit({"theirs.py": "theirs\n", "upstream.py": "two\n"}))
-        small.commit({"theirs.py": None})
-        small.commit({"upstream.py": None, "own.py": "one\n"})
-        self.assertIsNone(small.problem())  # upstream's own files, also under a new name
-        # The new name is one that upstream had before.
-        small.commit({"edited.py": None, "theirs.py": text(l3=SHIPPED["l3"])})
-        self.assertIn("theirs.py", self.names(small.problem()))
+    def test_a_file_that_is_gone_or_back_under_another_name_is_asked_about(self) -> None:
+        def upstream(small):
+            small.commit({"theirs.py": "theirs\n"})
+            small.commit({"copy.py": text()})
+
+        small = self.synced(upstream)
+        for label, files, named in (
+            ("moved into a folder of the same name", {"edited.py": None, "copy.py": None, "edited.py/main": text()},
+             {"edited.py", "edited.py/main", "copy.py"}),
+            ("a deleted file is back as another one", {"legacy.py": "old\n"}, {"legacy.py"}),
+            ("renamed without the lines", {"edited.py": None, "copy.py": None, "renamed.py": text()},
+             {"edited.py", "renamed.py", "copy.py"}),
+            ("renamed onto a name of upstream", {"edited.py": None, "copy.py": None, "theirs.py": text()},
+             {"edited.py", "theirs.py", "copy.py"}),
+            ("copied before the sync, the original deleted now", {"edited.py": None}, {"edited.py", "copy.py"}),
+        ):
+            with self.subTest(label):
+                small.commit({path: content for path, content in files.items() if content is None} or {"a": "a\n"})
+                tip = small.commit({path: content for path, content in files.items() if content is not None})
+                self.assertEqual(self.names(small.problem()), named)
+                self.assertEqual(self.names(small.problem(landing=tip)), named)
+                self.assertEqual(len(small.accept(*named)), len(named))
+            small.git("reset", "-q", "--hard", small.landing)
+
+    def test_upstream_may_rename_its_own_files_after_a_sync(self) -> None:
+        small = self.synced(lambda small: small.commit(
+            {"main.py": MAIN.replace("main 3\n", "sync\n"), "theirs.py": OTHER.replace("other", "theirs")}))
+        small.commit({"main.py": None, "theirs.py": None, "upstream.py": None})
+        small.commit({"main2.py": MAIN.replace("main 3\n", "sync\n"), "theirs2.py": OTHER.replace("other", "theirs"),
+                      "upstream2.py": "one\n"})
+        self.assertIsNone(small.problem())
+        # Changed again on the lines from before the sync, only the new name asks.
+        small.commit({"main2.py": MAIN.replace("main 3\n", "again\n")})
+        self.assertEqual(self.names(small.problem()), {"main2.py"})
+        self.assertEqual(len(small.accept("main2.py")), 1)
 
     def test_names_are_real_paths_and_each_can_be_accepted(self) -> None:
         small = self.small()
@@ -265,15 +297,16 @@ class WorkInCommitTests(unittest.TestCase):
         small.commit({"impl.py": None, "edited.py": None, "renamed.py": text(l3=SHIPPED["l3"])})
         small.commit({"impl.py/part.py": "# header\nimplementation\n", "short.py": "first\nother\nlast\n"})
         problem = small.problem(landing=partial)
-        self.assertIn(f"Not in the landing {partial}: run.sh. Changed later: impl.py, renamed.py, short.py. ", problem)
+        self.assertIn(f"Not in the landing {partial}: run.sh. Changed later: edited.py, impl.py, renamed.py, "
+                      "short.py. ", problem)
         for made_up in ("impl.py~theirs", "impl.py/part.py", "run.sh~theirs"):
             with self.assertRaisesRegex(ValueError, f"need no decision: {made_up}"):
                 small.accept(made_up, landing=partial)
         with self.assertRaisesRegex(ValueError, "Changed later: impl.py. Put"):
-            small.accept("run.sh", "renamed.py", "short.py", landing=partial)
-        lines = small.accept("run.sh", "impl.py", "renamed.py", "short.py", landing=partial)
-        self.assertEqual(lines[:2], [
-            'Accepted: absent "run.sh"',
+            small.accept("run.sh", "edited.py", "renamed.py", "short.py", landing=partial)
+        lines = small.accept("run.sh", "edited.py", "impl.py", "renamed.py", "short.py", landing=partial)
+        self.assertEqual(lines[:3], [
+            'Accepted: absent "run.sh"', 'Accepted: absent "edited.py"',
             f'Accepted: 040000 tree {small.git("rev-parse", "main:impl.py")} "impl.py"'])
 
     def test_milestone_work_pushed_straight_to_main_is_measured_from_the_start(self) -> None:
@@ -881,6 +914,29 @@ class LandingProofTests(unittest.TestCase):
                 self.refuses(lambda: ship.bind(landing))
                 self.assertEqual(ship.integrate(accept=["src/added.py"])["landing"], landing)
                 self.assertEqual(ship.bind(landing)["status"], "bound")
+
+    def test_work_that_main_moved_away_is_not_landed(self) -> None:
+        for label, gone, new, content, named in (
+            ("into a folder of the same name", "src/edited.py", "src/edited.py/main", text(),
+             ["src/edited.py", "src/edited.py/main"]),
+            ("a deleted file is back as another one", None, "src/legacy.py", "old\n", ["src/legacy.py"]),
+        ):
+            for updated in (False, True):
+                with self.subTest(label, updated=updated):
+                    ship = self.shipment()
+                    ship.run(ship.other, "merge", "-q", "--no-ff", "-m", "product part", f"{ship.ship}~1")
+                    if gone:
+                        ship.run(ship.other, "rm", "-q", gone)
+                    (ship.other / new).parent.mkdir(exist_ok=True)
+                    landing = ship.write(new, content)
+                    if updated:
+                        landing, adopt = ship.merge(ship.update_branch()), None
+                    else:
+                        landing = adopt = ship.land(".project")
+                    self.refuses(lambda: ship.integrate(adopt), f"Not in the landing {landing}: {', '.join(named)}. ")
+                    self.assertEqual(ship.tag_objects(), ("", ""))
+                    self.refuses(lambda: ship.bind(landing))
+                    self.assertEqual(ship.integrate(adopt, named)["landing"], landing)
 
     def test_only_the_tag_that_was_looked_at_is_replaced(self) -> None:
         ship = self.shipment()

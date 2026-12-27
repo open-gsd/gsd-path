@@ -608,8 +608,9 @@ def _merge_again(git: Callable[..., List[str]], base: str, theirs: str, landing:
                  touched: Set[str]) -> List[Dict[str, str]]:
     """Merge the tree `theirs` into the trees `landing` and `tip`, all without their .project.
 
-    Returns for both the `touched` files that are not in it as the merge
-    wants them, with what it holds instead: mode, type and object, or "absent".
+    Returns for both the files that a person is asked about, with what it holds
+    there: mode, type and object, or "absent". Only a file that stands under this
+    name in `theirs`, and that is not in `touched`, is not asked about.
     """
     refs = ("base", "theirs", "landing", "tip")
     git("fast-import", "--quiet", "--force", input="".join(
@@ -617,41 +618,40 @@ def _merge_again(git: Callable[..., List[str]], base: str, theirs: str, landing:
         + ("from :1\n" if mark > 1 else "") + f'M 040000 {tree} ""\nD .project\n\n'
         for mark, (ref, tree) in enumerate(zip(refs, (base, theirs, landing, tip)), 1)))
 
-    def lacking(target: str) -> Dict[str, str]:
+    def asked(target: str) -> Dict[str, str]:
         merged, *named = git("merge-tree", "--write-tree", "-z", "--name-only", "--no-messages",
                              target, "theirs", codes=(0, 1))
         named += git("diff-tree", "-r", "-z", "--name-only", "--no-renames", target, merged)
-        # -t: a folder can stand where the milestone had a file.
-        now, before, after = (dict(
-            row.split("\t", 1)[::-1] for row in (git("ls-tree", "-r", "-t", "-z", ref) if named else ()))
-            for ref in (target, "base", "theirs"))
-        known = {**now, **before, **after}
-        # Git names a file that meets a folder "<path>~<side>".
-        real = {path if path in known else path.rpartition("~")[0] or path for path in named}
-        # A file of the milestone that is gone without a name was renamed: any name may hold its work.
-        renamed = touched & set(after) - set(now) - real
-        return {path: now.get(path, "absent") for path in sorted(real) if path in touched or renamed}
-    return [lacking("landing"), lacking("tip")]
+        if not named:
+            return {}
+        shipped = set(git("ls-tree", "-r", "-z", "--name-only", "theirs"))
+        # -t: a folder that stands where the milestone had a file is held as that folder.
+        now = dict(row.split("\t", 1)[::-1] for row in git("ls-tree", "-r", "-t", "-z", target))
+        # A file of the milestone that is gone under its name: its work may stand anywhere.
+        gone = touched & shipped - set(git("ls-tree", "-r", "-z", "--name-only", target))
+        asks = gone | {path for path in named if gone or path not in shipped or path in touched}
+        # Git names a file that meets a folder "<path>~<side>"; the person decides about <path>.
+        return {path: now.get(path, "absent") for path in sorted(
+            path if path in now or path in shipped else path.rpartition("~")[0] or path for path in asks)}
+    return [asked("landing"), asked("tip")]
 
 
 def _touched(git: Callable[..., List[str]], rows: Sequence[Sequence[str]], line: Set[str]) -> Set[str]:
     """Every path that the milestone changed itself, from its commits with their parents, newest first.
 
     A merge of the default branch's own `line` counts only where it differs from
-    both sides; any other commit counts with everything it brings in.
+    both sides, unless it takes a file of the milestone away; any other commit
+    counts with everything it brings in.
     """
     syncs = {row[0]: row[1] for row in rows if len(row) == 3 and row[2] in line}
     touched = set(git(
         "diff-tree", "--stdin", "-r", "-c", "-z", "--name-only", "--no-commit-id", "--no-renames",
         input="".join(" ".join(row[:1] if row[0] in syncs else row[:2]) + "\n" for row in rows)))
     for commit, before in reversed(list(syncs.items())):
-        # A file of the milestone that the sync renames stays the milestone's. When
-        # Git finds no new name for it, each file that the sync changes may be the one.
-        fields = iter(git("diff-tree", "-r", "-M", "-z", "--name-status", before, commit))
-        moves = [(status, path, next(fields) if status.startswith("R") else None)
-                 for status, path in zip(fields, fields)]
-        lost = any(status == "D" and path in touched for status, path, _ in moves)
-        touched |= {new or path for _, path, new in moves if (path in touched if new else lost)}
+        # A sync that takes a file of the milestone away may have moved its work anywhere.
+        gone = git("diff-tree", "-r", "-z", "--name-only", "--no-renames", "--diff-filter=D", before, commit)
+        if touched & set(gone):
+            touched |= set(git("diff-tree", "-r", "-z", "--name-only", "--no-renames", before, commit))
     return touched
 
 
