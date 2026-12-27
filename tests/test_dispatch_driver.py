@@ -186,6 +186,12 @@ class DispatchDriverCase(unittest.TestCase):
     def head(self, root: Path) -> str:
         return run_git(root, "rev-parse", "HEAD").stdout.strip()
 
+    def assert_only_started(self, root: Path, head: str) -> None:
+        """The review committed its start record on top of `head`, and nothing else."""
+        self.assertEqual(run_git(root, "rev-parse", "HEAD^").stdout.strip(), head)
+        self.assertEqual(run_git(root, "show", "--format=%s", "--name-only").stdout.split("\n\n"),
+                         ["build: start wave 1 cycle 1 review", ".project/review/wave-1.cycle1.started.json\n"])
+
     @contextmanager
     def holding_wrappers(self) -> Iterator[None]:
         """Keep the wrappers an in-process driver call starts, and wait for them on exit.

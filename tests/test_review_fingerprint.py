@@ -2,9 +2,11 @@
 
 Each test uses the real commands. A rebase, a cherry-pick and an amended commit
 put a review on top of code that nobody reviewed; the honest twins bring no
-change to a file that a task of the wave names.
+change to a file that a task of the wave names. The start record of the cycle
+names those product files.
 """
 
+import json
 import re
 
 from scripts import check_handoffs
@@ -12,13 +14,13 @@ from tests.test_completion_dead_ends import ARCHIVE, CompletionCase, run_git
 
 APP = "src/app.py"
 REVIEW = ".project/review/wave-1.cycle1.md"
-FIELD = "Product fingerprint: "
+RECORD = ".project/review/wave-1.cycle1.started.json"
 OTHER = "its reviewers saw other product files"
 
 
 class ReviewFingerprintTests(CompletionCase):
     def reviewed(self) -> tuple:
-        """A landed wave with a passing driver review: the commits (review base, review)."""
+        """A landed wave with a passing driver review: the commits (landing, review)."""
         self.fixture(self.root)
         self.land()
         base = self.head(self.root)
@@ -36,11 +38,11 @@ class ReviewFingerprintTests(CompletionCase):
         self.change(onto, text)
         changed = self.head(self.root)
         if pick:
-            run_git(self.root, "cherry-pick", review)
+            run_git(self.root, "cherry-pick", f"{base}..{review}")
             return
         run_git(self.root, "reset", "-q", "--hard", review)
         run_git(self.root, "rebase", "-q", "--onto", changed, base)
-        self.assertEqual(run_git(self.root, "rev-parse", "HEAD^").stdout.strip(), changed)
+        self.assertEqual(run_git(self.root, "rev-parse", "HEAD~2").stdout.strip(), changed)
 
     def assert_both_refuse(self, reason: str) -> str:
         gate = self.gate(REVIEW)
@@ -68,46 +70,46 @@ class ReviewFingerprintTests(CompletionCase):
         self.replay(base, review, onto=".project/notes.md", pick=True)
         self.pass_gate(REVIEW)
         # The accepted limit: a changed file that no task of the wave names.
-        self.replay(base, review, onto="notes.txt")
-        self.pass_gate(REVIEW)
+        for limit in ("notes.txt", "generated.py"):
+            self.replay(base, review, onto=limit)
+            self.pass_gate(REVIEW)
         self.assert_completes([1])
 
-    def test_edited_or_removed_fingerprint(self) -> None:
+    def test_edited_or_removed_record(self) -> None:
         _base, review = self.reviewed()
-        text = (self.root / REVIEW).read_text(encoding="utf-8")
-        line = re.search(rf"(?m)^{FIELD}([0-9a-f]{{64}})\n", text)
-        self.assertIsNotNone(line, text)
-        self.assertIn(line[0].strip(), run_git(self.root, "show", "-s", "--format=%B").stdout)
-        field = "exactly one `Product fingerprint:` line"
-        for name, new, amended, reason in (
-            ("edited", f"{FIELD}{'0' * 64}\n", True, "does not have the `Product fingerprint:` line"),
-            ("removed", "", True, "does not have the `Product fingerprint:` line"),
-            ("removed later", "", False, "replaced or changed a recorded review"),
-            ("no value", f"{FIELD}abc\n", True, "is not a value that the driver writes"),
-            ("twice", line[0] * 2, True, field),
-            ("in a comment", f"<!--\n{line[0]}-->\n", True, field),
+        record = json.loads((self.root / RECORD).read_text(encoding="utf-8"))
+        self.assertEqual((record["wave"], record["cycle"]), (1, 1))
+        self.assertEqual(record["fingerprint"], check_handoffs.product_fingerprint(self.root, "HEAD"))
+        self.assertNotIn(record["fingerprint"], (self.root / REVIEW).read_text(encoding="utf-8"))
+        faulty = "is not a start record that the driver writes"
+        for name, text, reason in (
+            ("another state", json.dumps(dict(record, fingerprint="0" * 64)), OTHER),
+            ("another cycle", json.dumps(dict(record, cycle=2)), faulty),
+            ("no value", json.dumps(dict(record, fingerprint="abc")), faulty),
+            ("no field", json.dumps({"wave": 1, "cycle": 1}), faulty),
+            ("a list", "[]", faulty),
+            ("no JSON", "started\n", faulty),
         ):
             with self.subTest(name):
                 self.go_back(review)
-                self.edit(REVIEW, (line[0], new))
-                run_git(self.root, "commit", "-qa", *(("--amend", "--no-edit") if amended else ("-m", "edit it")))
+                (self.root / RECORD).write_text(text, encoding="utf-8")
+                self.commit("edit the record")
                 refusal = self.assert_both_refuse(reason)
         self.follow(refusal)
         self.assert_completes([2])
-
-    def test_state_that_the_branch_does_not_hold(self) -> None:
-        # Without the line in the commit message, only the search for the state can answer.
-        _base, review = self.reviewed()
-        text = (self.root / REVIEW).read_text(encoding="utf-8")
-        self.edit(REVIEW, (re.search(rf"{FIELD}(\S+)", text)[1], "0" * 64))
-        run_git(self.root, "commit", "-qa", "--amend", "-m", "build: record wave 1 cycle 1 review")
-        self.assert_both_refuse(OTHER)
+        # Without its record a review counts by its file alone, like one of an older version.
         self.go_back(review)
+        (self.root / RECORD).unlink()
+        self.commit("remove the record")
+        self.assert_completes([1])
+
+    def test_state_that_cannot_be_read(self) -> None:
+        self.fixture(self.root)
         self.assertRaisesRegex(check_handoffs.HandoffError, "cannot read the product files",
                                check_handoffs.product_fingerprint, self.root, "0" * 40)
 
-    def test_review_without_a_fingerprint(self) -> None:
-        # A project that an older version reviewed goes on, and new code still stops it.
+    def test_review_without_a_record(self) -> None:
+        # A project that an older version reviewed goes on as before; its next review gets a record.
         self.fixture(self.root)
         self.land()
         self.pass_gate(self.write_review(1))
@@ -115,10 +117,12 @@ class ReviewFingerprintTests(CompletionCase):
         old = self.head(self.root)
         self.assert_completes([1])
         self.go_back(old)
+        self.change(APP, "print('better')\n")
+        self.pass_gate(REVIEW)
+        self.assertEqual(self.review(self.root, "--wait", "60", cycle=2)["status"], "pass")
         self.change(APP, "print('wrong')\n")
-        self.follow(self.assert_both_refuse("is older than commit"))
-        self.assertIn(FIELD, (self.root / REVIEW.replace("cycle1", "cycle2")).read_text(encoding="utf-8"))
-        self.assert_completes([2])
+        self.follow(self.assert_refused(OTHER))
+        self.assert_completes([3])
 
     def test_fields_that_decide_stand_once(self) -> None:
         self.fixture(self.root)

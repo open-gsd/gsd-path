@@ -144,6 +144,11 @@ class CompletionCase(DispatchDriverCase):
         run_git(self.root, "reset", "-q", "--hard", commit)
         run_git(self.root, "clean", "-qfd")
         shutil.rmtree(dispatch_driver.records_root(self.root) / "reviews", ignore_errors=True)
+        for line in run_git(self.root, "worktree", "list", "--porcelain").stdout.split("\n\n")[1:-1]:
+            path, _head, branch = line.splitlines()[:3]
+            if branch.startswith("branch refs/heads/gsd-path-verify/"):  # the sidecar of a refused review
+                run_git(self.root, "worktree", "remove", "--force", path.split(" ", 1)[1])
+                run_git(self.root, "branch", "-qD", branch.split("refs/heads/", 1)[1])
 
     def withdraw(self, task: str = "T002", ruling: str = RULING) -> None:
         """Withdraw a task as the plan contract says: T001 takes over its criterion."""

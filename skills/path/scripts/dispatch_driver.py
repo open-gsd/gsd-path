@@ -29,7 +29,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import BinaryIO, Callable, Dict, Iterator, List, Optional, Tuple
 
 try:
     from scripts import (_common, archive_milestone, build_state, discussion_validate, isolation,
@@ -171,6 +171,15 @@ def _reload_pinned_modules(runtime_root: Path) -> None:
         review_findings = scripts.review_findings
         model_policy = scripts.model_policy
     _refresh_stop_errors()
+
+
+def gate_function(name: str) -> Optional[Callable]:
+    """A function of the selected wave gate, or None when that version does not have it.
+
+    A reload keeps the names of the installed module that the selected one lacks.
+    """
+    found = getattr(contracts, name, None)
+    return found if found and Path(found.__code__.co_filename).parent == Path(contracts.__file__).parent else None
 
 
 def _activate_pinned_runtime(repo: Path) -> None:
@@ -589,7 +598,7 @@ def retain_selection(root: Path, state: Dict[str, object]) -> Dict[str, object]:
                 raise DriverStop('cannot redispatch while the previous child is active')
             if prior.get('model_selection'):
                 state['model_selection'] = prior['model_selection']
-            elif prior.get('command'):
+            elif prior.get('command') and 'lens' not in prior:  # a refused review can need another command
                 state['command'] = prior['command']
     reassignment = task_dir / 'model-reassignment.json'
     if reassignment.exists():
@@ -1027,13 +1036,6 @@ def checkpoint_project(primary: Path, receipt: Dict[str, object], subject: str, 
     return str(result.get("commit"))
 
 
-def fingerprint_note(reviews: Iterable[Path]) -> str:
-    """The fingerprint of the recorded reviews for the Why line of their commit, so that a review cannot lose it."""
-    lines = {line for path in reviews for line in _common.read_user_text(path).splitlines()
-             if line.startswith("Product fingerprint: ")}
-    return "".join(f"; {line}" for line in sorted(lines))
-
-
 def transition(primary: Path, project_dir: str, receipt: Dict[str, object], state: pipeline_state.PipelineState,
                changes: Dict[str, str], event: str) -> None:
     """Move STATE.md through pipeline_state, expecting exactly the state the caller inspected."""
@@ -1060,7 +1062,8 @@ def wave_tasks(primary: Path, project_dir: str, wave: int, receipt: Dict[str, ob
             continue
         if task.get("status") == "withdrawn" and task["verdict"] == "none":
             # An older pinned gate has no withdrawn_landing and heads no withdrawn task.
-            landing = getattr(contracts, "withdrawn_landing", lambda *_: None)(primary, str(task["task"]))
+            withdrawn_landing = gate_function("withdrawn_landing")
+            landing = withdrawn_landing and withdrawn_landing(primary, str(task["task"]))
             if landing:
                 tasks.append({**task, **landing})
             continue
@@ -1623,7 +1626,8 @@ def spawn_in_sidecar(root: Path, primary: Path, receipt: Dict[str, object], opti
 
 
 def review_brief(state: Dict[str, object], options: argparse.Namespace, primary: Path,
-                 tasks: List[Dict[str, object]], final_scope: bool, previous: Optional[Path]) -> str:
+                 tasks: List[Dict[str, object]], final_scope: bool, previous: Optional[Path],
+                 refused: Optional[str] = None) -> str:
     wave, cycle, lens = state["wave"], state["cycle"], state.get("lens")
     agents = primary / "AGENTS.md"
     lines = [
@@ -1651,6 +1655,8 @@ def review_brief(state: Dict[str, object], options: argparse.Namespace, primary:
         if task.get("status") == "withdrawn":
             lines.append(f"  The owner withdrew {task['task_id']} after it landed. Head it too. Its acceptance criteria "
                          "bind nobody; judge what is in the code now, removed or kept, against the owner's ruling in its Log.")
+    if refused:
+        lines.append(f"The last report for this cycle was not accepted: {' '.join(refused.split())}")
     if previous is not None:
         lines.append(f"Previous cycle review to re-check: {previous}")
         lines.append("Re-check repaired failures and affected passes only. "
@@ -1694,20 +1700,60 @@ class Review:
     def wave_tasks(self) -> List[Dict[str, object]]:
         return wave_tasks(self.primary, self.project_dir, self.wave, self.receipt)
 
-    def dispatch(self, lenses: Dict[str, str], depth: str, base: Optional[str] = None) -> None:
+    def due(self, lenses: Dict[str, str], states: Dict[str, Dict[str, object]]) -> Dict[str, str]:
+        """The lenses that need a reviewer now: never started, or ended without an accepted review.
+
+        When HEAD moved, the accepted lenses of the cycle saw another state, so all lenses start again.
+        """
+        due = {key: relative for key, relative in lenses.items()
+               if key not in states or states[key].get("outcome") == "blocked"
+               or (states[key].get("outcome") == "collected" and not (self.primary / relative).is_file()
+                   and not self.recorded([relative]))}
+        kept = [states[key] for key in lenses if key not in due]
+        head = isolation.current_sha(self.primary)
+        if not due or all(state.get("base") == head for state in kept):
+            return due
+        # A reviewer that still runs settles first; the next call starts the cycle again.
+        return dict(lenses) if all(state.get("outcome") == "collected" for state in kept) else {}
+
+    def recorded(self, relatives: List[str]) -> bool:
+        """Does HEAD hold one of these review files?"""
+        return bool(isolation.git_output(self.primary, "ls-tree", "--name-only", "HEAD", "--", *relatives))
+
+    def command(self, cycle: int) -> str:
+        return (f"`dispatch_driver.py review --repo {self.primary} --wave {self.wave} --cycle {cycle} "
+                "--child-command '<owner command>'`")
+
+    def record_start(self) -> None:
+        """Commit that this cycle was started, before any reviewer runs: no exit after it can hide the cycle."""
+        # An older pinned gate has no start_review and reads no start record.
+        start = gate_function("start_review")
+        if start is None:
+            return
+        path = start(self.primary, self.project_dir, self.wave, self.cycle, isolation.current_sha(self.primary))
+        try:
+            checkpoint_project(self.primary, self.receipt, f"build: start wave {self.wave} cycle {self.cycle} review",
+                               f"Why: the reviewers get the product files of this commit\nWave: {self.wave}")
+        except isolation.IsolationError:
+            path.unlink()  # a record that is not committed says nothing; a committed one comes back
+            isolation.run_git(self.primary, "checkout", "--", str(path))
+            raise
+
+    def dispatch(self, lenses: Dict[str, str], depth: str, states: Dict[str, Dict[str, object]]) -> None:
+        """Start one reviewer for each due lens; an earlier attempt of the same cycle goes first."""
+        paths = review_findings.review_paths(self.primary / self.project_dir, self.wave, self.cycle, depth)
+        relatives = {key: path.relative_to(self.primary).as_posix() for key, path in paths.items()}
+        if self.recorded(list(relatives.values())):
+            raise DriverStop(f"wave {self.wave} cycle {self.cycle} has a recorded review; "
+                             f"run {self.command(self.cycle + 1)}")
         dirty = isolation.uncommitted_paths(self.primary)
-        if base is not None:
-            paths = review_findings.review_paths(self.primary / self.project_dir, self.wave, self.cycle, depth)
-            for key, state in self.current_states(list(paths)).items():
-                if state.get('outcome') != 'collected':
-                    continue
-                path = paths[key]
-                relative = path.relative_to(self.primary).as_posix()
-                if (state.get('base') != base or state.get('relative') != relative
-                        or not path.is_file()
-                        or hashlib.sha256(path.read_bytes()).hexdigest() != state.get('validated_sha256')):
-                    raise DriverStop('canonical review artifact changed after collection', path=relative)
+        dirty.discard(f"{self.project_dir}/review/wave-{self.wave}.cycle{self.cycle}.started.json")
+        for key, state in states.items():
+            path, relative = paths[key], relatives[key]
+            if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == state.get('validated_sha256'):
                 dirty.discard(relative)
+            elif state.get('outcome') == 'collected' and key not in lenses:
+                raise DriverStop('canonical review artifact changed after collection', path=relative)
         if dirty:
             raise DriverStop("review collection base requires a clean primary", paths=sorted(dirty))
         tasks = self.wave_tasks()
@@ -1723,18 +1769,31 @@ class Review:
         present = {key: previous for key, previous in earlier.items() if previous.is_file()}
         # An incomplete cycle must not stop the next one, which is the way out of it.
         if earlier and not present:
-            raise DriverStop(f"previous cycle review is missing: {next(iter(earlier.values()))}")
+            raise DriverStop(f"previous cycle review is missing: {next(iter(earlier.values()))}; "
+                             f"run {self.command(self.cycle - 1)}")
         earlier = present
-        base = base or isolation.current_sha(self.primary)
+        for key in lenses.keys() & states.keys():
+            state = states[key]
+            if not state.get("cleanup_complete"):
+                refused = Path(str(state["worktree"])) / relatives[key]
+                if refused.is_file():
+                    Path(str(state["_path"])).with_name("refused.md").write_bytes(refused.read_bytes())
+                isolation.retire(self.primary, Path(str(state["worktree"])), str(state["branch"]), True)
+                update_state(state, cleanup_complete=True, cleanup_pending=False, cleanup_error=None)
+            paths[key].unlink(missing_ok=True)  # the driver's own copy, which another HEAD made useless
+        if states.keys() <= lenses.keys():
+            self.record_start()
+        base = isolation.current_sha(self.primary)
         self.receipt["base"] = base
         for key, relative in lenses.items():
             name = f"wave-{self.wave}-cycle-{self.cycle}" + ("" if key == "canonical" else f"-{key}")
             previous = earlier.get(key)
+            refused = str(states[key].get("reason") or "") if key in states else None
             state = {"task_id": self.lens_name(key), "lens": None if key == "canonical" else key,
                      "wave": self.wave, "cycle": self.cycle, "base": base, "relative": relative}
             spawn_in_sidecar(self.root, self.primary, self.receipt, self.options, name, state,
-                             lambda fresh, previous=previous: review_brief(fresh, self.options, self.primary, tasks,
-                                                                            final_scope, previous))
+                             lambda fresh, previous=previous, refused=refused: review_brief(
+                                 fresh, self.options, self.primary, tasks, final_scope, previous, refused))
 
     def collect(self, state: Dict[str, object]) -> None:
         """Validate in the sidecar, then copy to the canonical path, then retire: the contract's order."""
@@ -1757,8 +1816,6 @@ class Review:
                     return
             else:
                 try:
-                    # An older pinned gate has no stamp_review and compares no fingerprint.
-                    getattr(contracts, "stamp_review", lambda *_: None)(sidecar, relative, str(state["base"]))
                     validated = contracts.validate_wave_evidence(sidecar, self.project_dir, relative)
                 except contracts.HandoffError as error:
                     update_state(state, outcome="blocked", reason=str(error), helper="check_handoffs.py wave")
@@ -1830,9 +1887,7 @@ class Review:
             if not self.receipt["panel_required"]:  # with a panel, the parent's single checkpoint follows it
                 self.receipt["checkpoint"] = checkpoint_project(
                     self.primary, self.receipt, f"build: record wave {self.wave} cycle {self.cycle} review",
-                    "Why: persist the passing wave review verdict"
-                    + fingerprint_note(self.primary / str(entry["path"]) for entry in lenses.values())
-                    + f"\nWave: {self.wave}")
+                    f"Why: persist the passing wave review verdict\nWave: {self.wave}")
             self.receipt["status"] = "pass"
             return
         helper_failures = [f"{item['helper']}: {item['reason']}" for item in self.receipt["blocked"]
@@ -1863,17 +1918,9 @@ class Review:
             lenses = {key: path.relative_to(self.primary).as_posix() for key, path in
                       review_findings.review_paths(project, self.wave, self.cycle, depth).items()}
             states = self.current_states(list(lenses))
-            missing = {key: relative for key, relative in lenses.items() if key not in states}
-            if missing:
-                base = None
-                if states:
-                    bases = {state["base"] for state in states.values()}
-                    head = isolation.current_sha(self.primary)
-                    if bases != {head}:
-                        raise DriverStop(f"missing review lenses {', '.join(missing)}: HEAD moved to {head}; "
-                                         f"recorded bases: {', '.join(sorted(bases))}")
-                    base = head
-                self.dispatch(missing, depth, base)
+            due = self.due(lenses, states)
+            if due:
+                self.dispatch(due, depth, states)
                 states = self.current_states(list(lenses))
             while True:
                 self.settle(states)
@@ -2230,7 +2277,7 @@ class Panel(Children):
         if self.receipt["review_verdict"] == "pass":
             self.receipt["checkpoint"] = checkpoint_project(
                 self.primary, self.receipt, f"build: record wave {self.wave} cycle {self.cycle} review",
-                f"Why: {reason}{fingerprint_note(paths.values())}\nWave: {self.wave}")
+                f"Why: {reason}\nWave: {self.wave}")
 
 
 class Skeptics(Children):

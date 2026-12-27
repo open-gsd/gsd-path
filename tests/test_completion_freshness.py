@@ -41,24 +41,22 @@ class ReviewCoversTheCodeTests(CompletionCase):
         self.change("notes.txt", "more bookkeeping\n")
         self.assert_completes([2])
 
-    def test_replaced_or_deleted_review(self) -> None:
+    def test_deleted_review(self) -> None:
         self.fixture(self.root)
         self.land()
         self.reviewed()
         self.reviewed(cycle=2, verdict="blocked")
         blocked = self.head(self.root)
-        last = ".project/review/wave-1.cycle2.md"
-        self.assertIn("replaced or changed a recorded review", self.gate(self.write_review(2)).stderr)
-        self.commit("replace the blocked review")
-        self.follow(self.assert_refused("replaced or changed a recorded review"))
-        self.assert_completes([3])
-        self.go_back(blocked)
-        (self.root / last).unlink()
+        (self.root / ".project/review/wave-1.cycle2.md").unlink()
         self.commit("delete the blocked review")
-        self.assertIn("cycle 2 is missing", self.gate(".project/review/wave-1.cycle1.md").stderr)
-        self.follow(self.assert_refused("cycle 2 is missing"))
+        self.follow(self.assert_refused("cycle 2 was started and has no accepted review"))
+        self.assert_completes([2])
+        self.go_back(blocked)
         self.assert_refused("wave 1 is still unfinished")
         self.reviewed(cycle=3)
+        (self.root / ".project/review/wave-1.cycle1.md").unlink()
+        self.commit("delete an earlier review")
+        self.follow(self.assert_refused("cycle 1 is missing; restore it with `git checkout"))
         self.assert_completes([3])
 
     def test_later_wave_on_the_same_file(self) -> None:
