@@ -2878,11 +2878,21 @@ Tasks reviewed: 2
             repo = Path(temporary_directory)
             self.make_repo(repo)
             plan = repo / ".project" / "plan" / "PLAN.md"
-            plan.write_bytes(
-                plan.read_text(encoding="utf-8").replace("Review depth: full", "Review depth: deep").encode("utf-8")
-            )
+            full = plan.read_bytes()
+            deep = full.replace(b"Review depth: full", b"Review depth: deep")
+            plan.write_bytes(deep)
 
+            # Prepare refuses before it moves a file, because after the move no new review can start.
+            prepare = self.run_command(
+                sys.executable, str(ARCHIVE_SCRIPT), "prepare", "--repo", str(repo), "--slug", "demo", cwd=PROJECT_ROOT
+            )
+            self.assertNotEqual(prepare.returncode, 0)
+            self.assertIn("contract and adversarial reviews for PLAN depth deep", prepare.stderr)
+            self.assertEqual(plan.read_bytes(), deep)
+
+            plan.write_bytes(full)
             archive = self.prepare_archive(repo)
+            (archive / "plan" / "PLAN.md").write_bytes(deep)
             self.write_manifest(archive)
             preflight = self.preflight(repo)
 
