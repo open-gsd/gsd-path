@@ -474,10 +474,18 @@ def ship_correction_open(repo: Path, current) -> bool:
     project = repo / ".project"
     if any((project / name).exists() or (project / name).is_symlink() for name in ("CHARTER.md", "ROADMAP.md")):
         return False
-    # An abandoned integration leaves its ship commit at HEAD; only a patch plan repairs that one.
+    state = runtime()
+    # An abandoned integration already passed its final review; only a patch plan repairs that one.
+    abandoned = False
+    for phase, event in _events(state.load_state(repo)[1]):
+        abandoned = event == "published integration abandoned" or (abandoned and phase == "ship")
     committed = checkpoint_runtime()._git_text_at(repo, "HEAD", ".project/STATE.md")
-    return (committed is not None and runtime()._state_from_text(committed).phase == "ship"
-            and (project / "intent/INTENT.md").is_file())
+    if abandoned or committed is None or not (project / "intent/INTENT.md").is_file():
+        return False
+    try:
+        return state._state_from_text(committed).phase == "ship"
+    except state.PipelineStateError:
+        return False  # without a readable base there is nothing to return to
 
 
 def require_correction(repo: Path, recovery: dict) -> None:

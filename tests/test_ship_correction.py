@@ -316,6 +316,25 @@ class ShipCorrectionTests(CompletionCase):
                 self.refuse_move("define", "active", REQUESTED, "only a single milestone")
             path.unlink()
 
+    def test_abandoned_integration_keeps_its_patch_plan(self) -> None:
+        self.block_ship()
+        self.edit(".project/STATE.md", ("final review blocked", "published integration abandoned"))
+        route = self.pipeline("route")["route"]
+        self.assertEqual((route["phase"], route["mode"]), ("plan", "patch"))
+        self.assertNotIn("offer", route)
+        self.refuse_move("define", "active", REQUESTED, "an abandoned integration its patch findings")
+
+    def test_unreadable_committed_state_gives_no_offer(self) -> None:
+        self.block_ship()
+        path = self.root / ".project/STATE.md"
+        current = path.read_bytes()
+        self.edit(".project/STATE.md", ("branch: gsd-path/M001", "branch: main"))
+        self.commit("an older state")
+        path.write_bytes(current)
+        route = self.pipeline("route")["route"]
+        self.assertEqual((route["phase"], route["mode"]), ("plan", "patch"))
+        self.assertNotIn("offer", route)
+
     def test_blocked_build_keeps_its_own_way(self) -> None:
         self.fixture(self.root)
         self.move("build", "blocked", "build blocked: wave 1: the owner changes a criterion")
