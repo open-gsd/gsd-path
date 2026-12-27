@@ -24,6 +24,9 @@ class Unavailable(RuntimeError):
 def api(endpoint, *args):
     result = integration.run_command("gh", "api", "--hostname", "github.com", endpoint, *args)
     if result.returncode:
+        if ("/rules/branches/" in endpoint and
+                re.match(r"gh: Upgrade to GitHub .+ \(HTTP 403\)$", result.stderr.strip())):
+            return [[]]
         if (endpoint.endswith("/check-runs") and "HTTP 422" in result.stderr
                 and "No commit found for SHA" in result.stderr):
             return [{"check_runs": [], "total_count": 0}]
@@ -71,29 +74,61 @@ def requirements(branch, rules):
     return {(name, None if app == -1 else app) for name, app in required}
 
 
-def verdict(head, required, runs, statuses, published):
+def required_status_ids(commit, head, base, required, statuses, pull):
+    """REST omits status app IDs. Ask GitHub about the exact status nodes on this PR."""
+    pins = {name for name, app in required if app is not None}
+    ids = [s["node_id"] for s in statuses if s["context"] in pins and s.get("node_id")]
+    if not ids:
+        return set()
+    try:
+        if not pull:
+            pull = next((p for p in pages(f"{commit}/pulls")
+                         if p["head"]["sha"] == head and p["base"]["ref"] == base), None)
+        if pull:
+            query = ("query($ids:[ID!]!,$pr:Int!){nodes(ids:$ids){"
+                     "... on StatusContext{id isRequired(pullRequestNumber:$pr)}}}")
+            data = api("graphql", "-f", f"query={query}", "-F", f"pr={pull['number']}",
+                       *(arg for node in ids for arg in ("-f", f"ids[]={node}")))
+            return {n["id"] for n in data["data"]["nodes"] if n and n["isRequired"] is True}
+    except (Unavailable, OSError, KeyError, TypeError, ValueError):
+        pass
+    return set()
+
+
+def verdict(head, required, runs, statuses, published, verified=frozenset()):
     checks = []
     for name, app in sorted(required, key=str):
-        matches = [r for r in runs if r["name"] == name and r["head_sha"] == head
-                   and (app is None or r["app"]["id"] == app)]
-        legacy = [s for s in statuses if s["context"] == name and app is None]
+        latest = {}
+        for run in runs:
+            if run["name"] != name or run["head_sha"] != head:
+                continue
+            source = (run.get("app") or {}).get("id")
+            if app is not None and app != source:
+                continue
+            if source not in latest or int(run["id"]) > int(latest[source]["id"]):
+                latest[source] = run
+        legacy = [s for s in statuses if s["context"] == name]
         # When a status and a check share a name, both must pass.
-        if matches:
-            run = max(matches, key=lambda r: int(r["id"]))
+        for source, run in latest.items():
             result = run["status"]
             if result == "completed":
                 result = run["conclusion"]
             elif result not in {"queued", "in_progress", "pending", "waiting", "requested"}:
                 result = "unreadable"
-            checks.append(dict(name=name, app=app, result=result, url=run.get("html_url")))
+            checks.append(dict(name=name, app=source, result=result, url=run.get("html_url")))
         if legacy:
             status = max(legacy, key=lambda s: int(s["id"]))
-            checks.append(dict(name=name, result=status["state"], url=status.get("target_url")))
-        if not matches and not legacy:
+            known = app is None or (status.get("node_id") in verified
+                                    and sum(n == name for n, _ in required) == 1)
+            checks.append(dict(name=name, app=app, result=status["state"] if known else "unverified app",
+                               url=status.get("target_url")))
+        if not latest and not legacy:
             checks.append(dict(name=name, app=app, result="missing"))
     results = {c["result"] for c in checks}
     if results & {"failure", "error", "cancelled", "timed_out", "startup_failure", "stale"}:
         state = "red"
+    elif "unverified app" in results:
+        return dict(status="unknown", checks=checks, reason="GitHub could not confirm the required status app")
     elif results == {"success"}:
         state = "green"
     elif results & {"queued", "in_progress", "pending", "waiting", "requested", "action_required"}:
@@ -115,13 +150,16 @@ def origin(repo):
         return None
     if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", name):
         raise Unavailable("Invalid GitHub repository")
+    return name
+
+
+def require_push_address(repo):
     # A separate push URL could publish the owner's work somewhere else.
     configured = _common.run_git(repo, "config", "--get", "remote.origin.url").stdout.strip()
     for flags in ((), ("--push",)):
         urls = _common.run_git(repo, "remote", "get-url", *flags, "--all", "origin")
         if urls.returncode or urls.stdout.splitlines() != [configured]:
             raise Unavailable("Origin must have one matching GitHub fetch and push URL")
-    return name
 
 
 def candidate_branch(state):
@@ -144,8 +182,7 @@ class Candidate:
     def validate(self, pull):
         integration.require_pull_request_shape(pull)
         integration.require_pull_request_identity(self.repository, pull, self.branch, self.sha, self.base)
-        if (pull["state"] != "open" or pull["draft"] is not True
-                or pull["body"] != self.marker or pull["merged_at"] is not None):
+        if pull["state"] != "open" or pull["merged_at"] is not None:
             raise Unavailable("The candidate pull request changed. Inspect it before retrying.")
         return pull
 
@@ -171,6 +208,7 @@ class Candidate:
             return dict(info, status="unknown", reason="Retire the older candidate first")
         if not required:
             return dict(info, status="none-required")
+        pull = None
         if self.sha:
             pull = self.draft()
             if not pull:
@@ -179,7 +217,8 @@ class Candidate:
         commit = f"{self.root}/commits/{head}"
         runs = pages(f"{commit}/check-runs", "check_runs")
         statuses = pages(f"{commit}/status", "statuses", head)
-        return dict(info, **verdict(head, required, runs, statuses, bool(self.sha)))
+        verified = required_status_ids(commit, head, self.base, required, statuses, pull)
+        return dict(info, **verdict(head, required, runs, statuses, bool(self.sha), verified))
 
     def push(self, source, expected):
         result = _common.run_git(self.repo, "push", "--no-follow-tags", "--recurse-submodules=no",
@@ -188,8 +227,9 @@ class Candidate:
             raise Unavailable(f"Origin refused the leased update of {self.ref}")
 
     def publish(self, head, state):
+        require_push_address(self.repo)
         if integration.live_remote_ref(self.repo, self.ref) or self.draft():
-            raise Unavailable("Candidate name already in use")
+            raise Unavailable("Candidate name already in use. Ask its owner to free the branch or archive without checks.")
         reviewed(self.repo, state, head)
         # Create, never replace, the guard's exact-SHA authorization.
         if _common.run_git(self.repo, "update-ref", self.auth, head, "").returncode:
@@ -272,7 +312,7 @@ def dispatch(repo, active, state, candidate, command, expected):
         raise Unavailable(f"Refusing {command}. Current check status is {info['status']}")
     finding = "Required GitHub checks at " + head + ": " + json.dumps(
         {row["name"]: row["result"] for row in info["checks"] if row["result"] != "success"},
-        sort_keys=True)
+        sort_keys=True).replace("<", r"\u003c")
     if integration.abandon_findings_conflict(active / "review", finding):
         raise Unavailable("Existing PATCH-FINDINGS.md belongs to another review")
     candidate.retire()

@@ -1164,7 +1164,8 @@ def apply_undo(repo: Path, kind: str, expected_head: str) -> dict[str, object]:
             raise UndoError("Use the bundled undo helper to retire the ship candidate") from error
         result = forge_checks.run(resolved, "retire")
         if result["status"] != "retired":
-            raise UndoError("Could not retire the ship candidate. Retry cleanup before undo.")
+            reason = result.get("reason", result["status"])
+            raise UndoError(f"Could not retire the ship candidate. {reason}. Retry cleanup before undo.")
         target.pop("candidate")
         target["effects"].pop()
         if preview(resolved)["target"] != target:

@@ -173,11 +173,12 @@ class PipelineUndoTests(unittest.TestCase):
             head, archive, _ = prepare_uncommitted_archive(repo, pull_request=True)
             auth = "refs/gsd-path/authorizations/demo/push/refs/heads/gsd-path-candidate/M001"
             run_git(repo, "update-ref", auth, head)
-            with mock.patch("scripts.forge_checks.run", return_value={"status": "unknown"}) as retire:
+            failure = {"status": "unknown", "reason": "Candidate moved"}
+            with mock.patch("scripts.forge_checks.run", return_value=failure) as retire:
                 target = pipeline_undo.preview(repo)["target"]
                 retire.assert_not_called()
                 self.assertIn(head, " ".join(target["effects"]))
-                with self.assertRaisesRegex(pipeline_undo.UndoError, "candidate"):
+                with self.assertRaisesRegex(pipeline_undo.UndoError, "Candidate moved"):
                     pipeline_undo.apply_undo(repo, "uncommitted-archive", head)
                 retire.assert_called_once_with(repo.resolve(), "retire")
                 self.assertTrue((repo / archive).is_dir())

@@ -37,6 +37,9 @@ class VerdictTests(unittest.TestCase):
 
 
 class CandidateTests(unittest.TestCase):
+    pinned = ()
+    statuses = ()
+    error = "private details"
     branch = "gsd-path-candidate/M001"
     ref = "refs/heads/" + branch
     auth = "refs/gsd-path/authorizations/demo/push/" + ref
@@ -67,7 +70,7 @@ class CandidateTests(unittest.TestCase):
         self.required = ["ci"]
         self.refused = None
         self.calls = []
-        for patch in (mock.patch.object(forge, "origin", return_value="open-gsd/demo"),
+        for patch in (mock.patch.object(integration, "github_repository", return_value="open-gsd/demo"),
                       mock.patch.object(integration, "run_command", side_effect=self.gh)):
             patch.start()
             self.addCleanup(patch.stop)
@@ -82,16 +85,23 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(args[:4], ("gh", "api", "--hostname", "github.com"))
         path = args[4].removeprefix("repos/open-gsd/demo/")
         if self.refused in args:
-            return subprocess.CompletedProcess(args, 1, "", "private details")
+            return subprocess.CompletedProcess(args, 1, "", self.error)
         if path == "branches/main":
-            checks = dict(contexts=self.required, checks=[])
+            checks = dict(contexts=self.required, checks=self.pinned)
             data = dict(commit={"sha": "b" * 40}, protection={"required_status_checks": checks})
         elif path == "rules/branches/main":
             data = [[]]
         elif path == f"commits/{self.head}/check-runs":
             data = [dict(check_runs=self.runs, total_count=len(self.runs))]
         elif path == f"commits/{self.head}/status":
-            data = [dict(sha=self.head, statuses=[], total_count=0)]
+            data = [dict(sha=self.head, statuses=self.statuses, total_count=len(self.statuses))]
+        elif path == f"commits/{self.head}/pulls":
+            data = [[self.fixture.awaiting_merge_pull(self.head)]]
+        elif path == "graphql":
+            self.assertIn("ids[]=SC_exact", args)
+            self.assertIn("pr=7", args)
+            self.assertIn("isRequired", " ".join(args))
+            data = dict(data=dict(nodes=[dict(id="SC_exact", isRequired=True)]))
         elif path.startswith("pulls?"):
             data = [[self.pull] if self.pull and self.pull["state"] == "open" else []]
         elif path == "pulls" and "POST" in args:
@@ -122,6 +132,59 @@ class CandidateTests(unittest.TestCase):
 
     def finish(self, conclusion):
         self.runs = [dict(name="ci", id=1, head_sha=self.head, status="completed", conclusion=conclusion)]
+
+    def test_upgrade_only_exempts_rulesets(self):
+        self.required = []
+        self.refused = "repos/open-gsd/demo/rules/branches/main"
+        self.error = "gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)"
+        self.check("status", "none-required")
+        self.required = ["ci"]
+        self.check("status", "needs-candidate")
+        self.error = "gh: Resource not accessible (HTTP 403)"
+        self.check("status", "unknown")
+        self.clean()
+
+    def test_pinned_status_uses_github_requirement(self):
+        self.pinned = [dict(context="ci", app_id=4)]
+        self.statuses = [dict(context="ci", state="success", id=2, node_id="SC_exact")]
+        self.check("status", "green")
+        self.refused = "graphql"
+        result = self.check("status", "unknown")
+        self.assertIn("app", result["reason"])
+        self.assertNotIn("missing", str(result))
+
+    def test_url_rewrites_do_not_block_read_or_empty_cleanup(self):
+        self.required = []
+        for key in ("insteadOf", "pushInsteadOf"):
+            setting = f"url.{self.repo.as_posix()}.{key}"
+            self.git("config", setting, self.git("config", "remote.origin.url"))
+            self.check("status", "none-required")
+            self.check("retire", "retired")
+            self.required = ["ci"]
+            self.assertIn("push URL", self.check("publish", "unknown", self.head)["reason"])
+            self.required = []
+            self.git("config", "--unset", setting)
+
+    def test_ready_or_edited_candidate_keeps_its_identity(self):
+        self.check("publish", "pending", self.head)
+        self.finish("success")
+        self.pull.update(draft=False, title="Ready", body="Edited by automation")
+        self.check("status", "green")
+        for key, value in (("sha", "a" * 40), ("ref", "other")):
+            with mock.patch.dict(self.pull["head"], {key: value}):
+                self.check("retire", "unknown")
+                self.assertEqual(self.pull["state"], "open")
+        self.check("retire", "retired")
+        self.clean()
+
+    def test_unpinned_needs_latest_success_from_each_app(self):
+        self.finish("failure")
+        self.runs[0]["app"] = {"id": 1}
+        self.runs.append(dict(self.runs[0], app={"id": 2}, id=2, conclusion="success"))
+        result = self.check("status", "red")
+        self.assertEqual({c["app"] for c in result["checks"]}, {1, 2})
+        self.runs.append(dict(self.runs[0], id=3, conclusion="success"))
+        self.check("status", "green")
 
     def test_guard_resume_and_integration(self):
         self.assertEqual(check_handoffs.validate_final(self.repo)["verdict"], "pass")
@@ -172,6 +235,8 @@ print(json.dumps(forge.run(Path(sys.argv[1]), 'status')))
         self.finish("success")
         self.check("block", "unknown", self.head)
         self.finish("failure")
+        self.required = ["ci <platform>"]
+        self.runs[0]["name"] = self.required[0]
         patch = self.review / "PATCH-FINDINGS.md"
         patch.write_bytes(b"another review")
         self.check("block", "unknown", self.head)
@@ -180,7 +245,7 @@ print(json.dumps(forge.run(Path(sys.argv[1]), 'status')))
         patch.unlink()
         self.check("block", "blocked", self.head)
         self.clean()
-        finding = 'Required GitHub checks at ' + self.head + ': {"ci": "failure"}'
+        finding = 'Required GitHub checks at ' + self.head + r': {"ci \u003cplatform>": "failure"}'
         gap = self.review / "final-gap-2.md"
         self.assertEqual(gap.read_bytes(), integration.abandon_gap_review_text(self.head, finding, 2).encode())
         self.assertEqual(patch.read_bytes(), integration.abandon_patch_findings_text(

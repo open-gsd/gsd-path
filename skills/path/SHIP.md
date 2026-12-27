@@ -224,9 +224,11 @@ On retries preserve evidence when HEAD and the default base are unchanged.
      `block --owner-approved-head <H>`. Only `blocked` enters step 6's
      patch handoff. The helper rechecks red, retires the draft, writes the
      findings and sets ship/blocked. On refusal read again. Never patch here.
-     Read again also covers a rerun on GitHub.
-   - Run `retire` on green, red, skip or stop, including after interrupted
-     publication. Retry failed cleanup before leaving the step. On skip log
+     If someone reruns a check on GitHub, keep the candidate and read
+     `status` again.
+   - Run `retire` only when leaving this path (green, skip or stop) or
+     replacing a candidate for a new commit. Retry failed cleanup before
+     leaving the step. On skip log
      the exact choice and H via the active transition above. That choice
      approves archive for H. If HEAD or FINAL.md changes, restart final mode.
 
