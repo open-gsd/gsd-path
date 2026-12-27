@@ -96,6 +96,9 @@ class CompletionCase(DispatchDriverCase):
         self.assertEqual(receipt["status"], "done", receipt)
         self.assertEqual(receipt["review_cycles"], cycles)
         self.assertEqual(self.state(), "ship/active")
+        self.archive()
+
+    def write_final_reviews(self) -> None:
         head = self.head(self.root)
         final = f"# Final Review — demo\n\nReviewed HEAD: {head}\nOverall verdict: pass\n\n## Success criteria\n"
         for name, text in (("SC1", SC1), ("SC2", SC2)):
@@ -109,6 +112,9 @@ class CompletionCase(DispatchDriverCase):
                "- **Found**: The project Verify command passed at the reviewed HEAD.\n- **Fix direction**: none\n")
         for name, text in (("FINAL.md", final), ("final-gap-1.md", gap)):
             (self.root / ".project/review" / name).write_bytes(text.encode("utf-8"))
+
+    def archive(self) -> None:
+        self.write_final_reviews()
         for step in (("prepare", "--slug", "demo"), ("render-manifest",), ("preflight",)):
             result = self.cli(ARCHIVE, *step)
             self.assertEqual(result.returncode, 0, f"{step[0]}: {result.stderr}")

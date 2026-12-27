@@ -29,7 +29,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import BinaryIO, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 try:
     from scripts import (_common, archive_milestone, build_state, discussion_validate, isolation,
@@ -1027,6 +1027,13 @@ def checkpoint_project(primary: Path, receipt: Dict[str, object], subject: str, 
     return str(result.get("commit"))
 
 
+def fingerprint_note(reviews: Iterable[Path]) -> str:
+    """The fingerprint of the recorded reviews for the Why line of their commit, so that a review cannot lose it."""
+    lines = {line for path in reviews for line in _common.read_user_text(path).splitlines()
+             if line.startswith("Product fingerprint: ")}
+    return "".join(f"; {line}" for line in sorted(lines))
+
+
 def transition(primary: Path, project_dir: str, receipt: Dict[str, object], state: pipeline_state.PipelineState,
                changes: Dict[str, str], event: str) -> None:
     """Move STATE.md through pipeline_state, expecting exactly the state the caller inspected."""
@@ -1750,6 +1757,8 @@ class Review:
                     return
             else:
                 try:
+                    # An older pinned gate has no stamp_review and compares no fingerprint.
+                    getattr(contracts, "stamp_review", lambda *_: None)(sidecar, relative, str(state["base"]))
                     validated = contracts.validate_wave_evidence(sidecar, self.project_dir, relative)
                 except contracts.HandoffError as error:
                     update_state(state, outcome="blocked", reason=str(error), helper="check_handoffs.py wave")
@@ -1821,7 +1830,9 @@ class Review:
             if not self.receipt["panel_required"]:  # with a panel, the parent's single checkpoint follows it
                 self.receipt["checkpoint"] = checkpoint_project(
                     self.primary, self.receipt, f"build: record wave {self.wave} cycle {self.cycle} review",
-                    f"Why: persist the passing wave review verdict\nWave: {self.wave}")
+                    "Why: persist the passing wave review verdict"
+                    + fingerprint_note(self.primary / str(entry["path"]) for entry in lenses.values())
+                    + f"\nWave: {self.wave}")
             self.receipt["status"] = "pass"
             return
         helper_failures = [f"{item['helper']}: {item['reason']}" for item in self.receipt["blocked"]
@@ -2219,7 +2230,7 @@ class Panel(Children):
         if self.receipt["review_verdict"] == "pass":
             self.receipt["checkpoint"] = checkpoint_project(
                 self.primary, self.receipt, f"build: record wave {self.wave} cycle {self.cycle} review",
-                f"Why: {reason}\nWave: {self.wave}")
+                f"Why: {reason}{fingerprint_note(paths.values())}\nWave: {self.wave}")
 
 
 class Skeptics(Children):

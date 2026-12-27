@@ -733,8 +733,11 @@ def plan_wave_depths(plan_text: str) -> tuple[Sequence[int], dict[int, str]]:
     return wave_numbers, wave_depths
 
 
-def review_cycle_counts(archive: Path) -> Sequence[int]:
-    """The review cycles of every reviewed wave, in an archive or in the active project."""
+def review_cycle_counts(archive: Path, *, shipping: bool = False) -> Sequence[int]:
+    """The review cycles of every reviewed wave, in an archive or in the active project.
+
+    `shipping` asks about the active project what its archive will be asked.
+    """
     if __package__:
         from . import check_handoffs
     else:
@@ -753,13 +756,13 @@ def review_cycle_counts(archive: Path) -> Sequence[int]:
     if not set(cycles) <= set(wave_numbers):
         raise ArchiveError("review cycle waves do not match PLAN.md")
 
-    archived = archive.parent.name == "archive"
-    root = archive.parent.parent.parent if archived else archive.parent
+    moved = archive.parent.name == "archive"
+    root = archive.parent.parent.parent if moved else archive.parent
     counts = []
     try:
         for wave in wave_numbers:
             reviewed = check_handoffs.wave_review(
-                root, archive.relative_to(root).as_posix(), wave, archived=archived)
+                root, archive.relative_to(root).as_posix(), wave, archived=moved or shipping)
             if reviewed is not None:
                 counts.append(reviewed["cycle"])
     except check_handoffs.HandoffError as error:

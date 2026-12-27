@@ -125,6 +125,7 @@
   "test_release_receipt.py": 3.3,
   "test_review_agreement.py": 80.0,
   "test_review_findings.py": 2.9,
+  "test_review_fingerprint.py": 300.0,
   "test_review_panel.py": 0.0,
   "test_review_repairs.py": 251.9,
   "test_reviewed_head_covers.py": 3.5,

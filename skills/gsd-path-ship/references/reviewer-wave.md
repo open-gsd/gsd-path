@@ -95,6 +95,10 @@ a different reason. Use only the wave-review template.
 these rules, and `scripts/review_findings.py` cannot group a failure whose
 criterion text does not match. Apply the rules before you write the file.
 
+- **Header fields.** The `# Review — wave N, cycle C` heading, `Wave verdict:`,
+  `Cycle:`, `Depth:`, `Tasks reviewed:` and, in a deep review, `Lens:` each
+  stand on one line, once, outside comments. Do not write a
+  `Product fingerprint:` line: the dispatch driver adds it.
 - **Section order.** Put the `## T### —` sections in task id order (T001
   before T002). The order of the PLAN.md wave table does not apply. A `pass`
   review has one section for each task of the wave.

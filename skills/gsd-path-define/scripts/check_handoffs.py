@@ -3,6 +3,7 @@
 """Validate the durable hand-off packets that bridge GSD Path phases."""
 
 import argparse
+import hashlib
 import importlib
 import json
 import re
@@ -74,6 +75,7 @@ WAVE_REVIEW_NAME = re.compile(
     r"(?:\.(?P<lens>contract|adversarial))?\.md$"
 )
 VALID_REVIEW_DEPTHS = frozenset({"full", "deep", "verify-only"})
+FINGERPRINT_FIELD = "Product fingerprint:"
 
 
 WAVE_SC_HEADING = re.compile(r"^### (SC[1-9]\d*) — (.+): (pass|fail)$")
@@ -2354,7 +2356,58 @@ def _new_cycle(root: Path, project_dir: str, wave: int, cycle: int, depth: str) 
             "--child-command '<owner command>'`")
 
 
-def _recorded(root: Path, relative: str) -> List[Tuple[str, str]]:
+def review_field(text: str, name: str, label: str) -> str:
+    """The value of a field that decides something in a review.
+
+    It must stand on one line of its own, once, and outside comments, so that
+    a person and each command read the same answer.
+    """
+    # ponytail: this uses the comment pattern of _common; an opener that is never closed hides the rest.
+    visible = _common.strip_html_comments(text)
+    opener = _common._COMMENT_OR_CODE_SPAN.sub(lambda span: " " * len(span.group()), visible).find("<!--")
+    shown = re.findall(rf"(?m)^[^\S\n]*{re.escape(label)}(.*)$", visible if opener < 0 else visible[:opener])
+    written = re.findall(rf"(?m)^[^\S\n]*(?:<!--[^\S\n]*)?{re.escape(label)}", text)
+    if len(shown) != 1 or len(written) != 1:
+        raise HandoffError(f"{name} must have exactly one `{label}` line, outside comments")
+    value = shown[0].strip().strip("`")
+    if not value or value.startswith("<") or value.endswith(">"):
+        raise HandoffError(f"{name} {label.strip(':')} is empty or still a placeholder")
+    return value
+
+
+def product_fingerprint(root: Path, commit: str) -> str:
+    """One value for all tracked files outside .project at a commit: path, mode and content.
+
+    It is made from the tree that Git stores, so the line ends and the file
+    modes of a checkout do not change it.
+    """
+    tree = _common.run_git(root, "ls-tree", "-r", "-z", "--full-tree", commit)
+    if tree.returncode != 0:
+        raise HandoffError(f"cannot read the product files at {commit}: {tree.stderr.strip()}")
+    files = [entry for entry in tree.stdout.split("\0")
+             if entry and not entry.split("\t", 1)[1].startswith(".project/")]
+    return hashlib.sha256("\0".join(files).encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def stamp_review(root: Path, relative: str, commit: str) -> None:
+    """Write into a review the fingerprint of the product files that its reviewer got."""
+    lines = [line for line in _read(root, relative).split("\n") if not line.strip().startswith(FINGERPRINT_FIELD)]
+    heading = next((index for index, line in enumerate(lines) if line.startswith("# Review — wave")), -1)
+    lines.insert(heading + 1, f"{FINGERPRINT_FIELD} {product_fingerprint(root, commit)}")
+    _common.atomic_write(root / relative, "\n".join(lines))
+
+
+def _review_fingerprint(text: str, name: str) -> Optional[str]:
+    """The fingerprint in a review, or None for a review that has no such line."""
+    if not re.search(rf"(?m)^[^\S\n]*(?:<!--[^\S\n]*)?{FINGERPRINT_FIELD}", text):
+        return None
+    value = review_field(text, name, FINGERPRINT_FIELD)
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise HandoffError(f"{name} {FINGERPRINT_FIELD.strip(':')} is not a value that the driver writes")
+    return value
+
+
+def _recorded(root: Path, relative: str, head: str = "HEAD") -> List[Tuple[str, str]]:
     """The (commit, blob) versions of a path, newest first, since a commit added it.
 
     A deleted file that came back unchanged keeps its history. Another file
@@ -2363,10 +2416,11 @@ def _recorded(root: Path, relative: str) -> List[Tuple[str, str]]:
     """
     log = _common.run_git(
         root, "-c", "log.showRoot=true", "log", "--first-parent", "-m", "--no-renames",
-        "--raw", "--no-abbrev", "--format=%H", "--", relative)
+        "--raw", "--no-abbrev", "--format=%H", head, "--", relative)
     versions: List[Tuple[str, str]] = []
     commit = ""
-    kept = _blob(root, relative)
+    kept = _blob(root, relative) if head == "HEAD" else _common.run_git(
+        root, "rev-parse", "--verify", "--quiet", f"{head}:{relative}").stdout.strip()
     for line in log.stdout.splitlines() if log.returncode == 0 else ():
         if not line.startswith(":"):
             commit = line or commit
@@ -2385,9 +2439,9 @@ def _blob(root: Path, relative: str) -> str:
     return _common.run_git(root, "hash-object", "--", relative).stdout.strip()
 
 
-def withdrawn_landing(root: Path, relative: str) -> Optional[Dict[str, str]]:
+def withdrawn_landing(root: Path, relative: str, head: str = "HEAD") -> Optional[Dict[str, str]]:
     """The landing of a task that the owner withdrew afterwards, or None when it never landed."""
-    for commit, blob in reversed(_recorded(root, relative)):
+    for commit, blob in reversed(_recorded(root, relative, head)):
         text = _common.run_git(root, "cat-file", "blob", blob).stdout
         if re.search(r"(?m)^status:[ \t]*done\b", text):
             return {"commit": commit, "base": str(_strict_frontmatter(text, relative).get("base"))}
@@ -2472,53 +2526,99 @@ def _source_wave(tasks: Dict[str, str], task_id: str) -> int:
     return _source_wave(tasks, max(earlier, key=lambda item: _task_wave(tasks[item], item)))
 
 
-def _stale_review(root: Path, project_dir: str, wave: int, relative: str, tasks: Dict[str, str],
-                  withdrawn: Dict[str, str]) -> Optional[str]:
-    """Why a recorded review no longer covers its wave, or None.
+def _landings(root: Path, project_dir: str, head: str, archived: bool) -> Dict[str, str]:
+    """The proven landing commit of each task, also of one that was withdrawn afterwards."""
+    isolation = _sibling("isolation")
+    folder = root / project_dir / "tasks"
+    try:
+        report = (isolation.verify_landed_task_files(root, sorted(folder.glob("T*.md")), ".project/tasks", head)
+                  if archived else isolation.recover(root, Path(project_dir) / "tasks"))
+    except (isolation.IsolationError, ValueError) as error:
+        raise HandoffError(str(error)) from error
+    landed = {}
+    for task in report["tasks"]:
+        found = task if task["verdict"] in isolation.LANDED_VERDICTS else (
+            withdrawn_landing(root, str(task["task"]), head) if task.get("status") == "withdrawn" else None)
+        if found:
+            landed[str(task["task_id"])] = str(found["commit"])
+    return landed
 
-    The inputs are the files of the wave's tasks at the parent of the commit
-    that recorded the review. Only the proven landing of a task that another
-    wave owns may change them later: that wave's own review covers it.
+
+def _stale_review(root: Path, project_dir: str, wave: int, name: str, tasks: Dict[str, str],
+                  withdrawn: Dict[str, str], archived: bool) -> Optional[str]:
+    """Why a passing review does not cover the product files of its wave, or None.
+
+    The fingerprint in the review names the product files that the reviewers
+    saw. The branch must hold that state, and after it only the proven landing
+    of a task of another wave may change a file that a task of this wave names:
+    that wave's own review covers it. A changed file that no task of the wave
+    names does not count.
+
+    A review without a fingerprint (an older version, or written by hand) is
+    compared with the parent of the commit that recorded it. A rebase changes
+    that parent, so a new cycle is the sure way after a rebase.
     """
-    versions = _recorded(root, relative)
-    if not versions:
-        return None  # not committed yet: collected at the current HEAD
-    if {blob for _commit, blob in versions} != {_blob(root, relative)}:
-        return "was edited after it was recorded"
-    commit = versions[-1][0]
-    parent = _common.run_git(root, "rev-parse", "--verify", "--quiet", f"{commit}^")
-    base = parent.stdout.strip() or commit
-    for task_id, path in withdrawn.items():
-        before = _common.run_git(root, "show", f"{base}:{path}").stdout
-        if not re.search(r"(?m)^status:[ \t]*withdrawn\b", before):
-            return f"is older than the withdrawal of {task_id}, which had landed"
+    relative = f"{project_dir}/review/{name}"
+    text = _read(root, relative)
+    fingerprint = _review_fingerprint(text, name)
+    head, parent = "HEAD", ""
+    if archived:
+        # Later milestones may change the same files: the final review names the head that shipped.
+        if fingerprint is None:
+            return None
+        final = f"{project_dir}/review/FINAL.md"
+        head = _reviewed_head(_read(root, final), final)
+    else:
+        versions = _recorded(root, relative)
+        if versions:
+            if {blob for _commit, blob in versions} != {_blob(root, relative)}:
+                return "was edited after it was recorded"
+            commit = versions[-1][0]
+            noted = re.findall(rf"{FINGERPRINT_FIELD} ([0-9a-f]{{64}})",
+                               _common.run_git(root, "show", "-s", "--format=%B", commit).stdout)
+            if noted and fingerprint not in noted:
+                return f"does not have the `{FINGERPRINT_FIELD}` line that commit {commit[:12]} recorded"
+            parent = _common.run_git(root, "rev-parse", "--verify", "--quiet", f"{commit}^").stdout.strip() or commit
+            for task_id, path in withdrawn.items():
+                before = _common.run_git(root, "show", f"{parent}:{path}").stdout
+                if not re.search(r"(?m)^status:[ \t]*withdrawn\b", before):
+                    return f"is older than the withdrawal of {task_id}, which had landed"
+        elif fingerprint is None:
+            return None  # not committed yet: collected at the current HEAD
     own = {task_id for task_id in tasks if _source_wave(tasks, task_id) == wave}
     # ponytail: member files live in another repository; final review binds their reviewed heads.
     files = sorted({
         name for task_id in own if not _strict_frontmatter(tasks[task_id], task_id).get("repo")
         for name in _frontmatter_files(tasks[task_id])
     })
-    if not files or _common.run_git(
-        root, "--literal-pathspecs", "diff", "--quiet", base, "HEAD", "--", *files
-    ).returncode == 0:
+
+    def commits(*arguments: str) -> List[str]:
+        log = _common.run_git(root, *arguments)
+        if log.returncode != 0:
+            raise HandoffError(f"cannot read the history that {name} covers: {log.stderr.strip()}")
+        return log.stdout.split()
+
+    changed = commits("--literal-pathspecs", "log", "--first-parent", "-m", "--no-patch", "--format=%H",
+                      head if fingerprint else f"{parent}..{head}", "--", *files) if files else []
+    if fingerprint is None and (not changed or _common.run_git(
+        root, "--literal-pathspecs", "diff", "--quiet", parent, head, "--", *files
+    ).returncode == 0):
         return None
-    changed = _common.run_git(
-        root, "--literal-pathspecs", "log", "--first-parent", "-m", "--format=%H", f"{base}..HEAD", "--",
-        *files).stdout.split()
-    isolation = _sibling("isolation")
-    try:
-        landed = set()
-        for task in isolation.recover(root, Path(project_dir) / "tasks")["tasks"]:
-            if task.get("task_id") in own:
-                continue
-            if task["verdict"] in isolation.LANDED_VERDICTS:
-                landed.add(task["commit"])
-            elif task.get("status") == "withdrawn":
-                landed.add((withdrawn_landing(root, str(task["task"])) or {}).get("commit"))
-    except isolation.IsolationError as error:
-        raise HandoffError(str(error)) from error
-    other = next((commit for commit in changed if commit not in landed), None)
-    return f"is older than commit {other[:12]}, which changed the files of the wave" if other else None
+    landed: Optional[Dict[str, str]] = None
+    # Each state of the product files, newest first; ponytail: without files of its own a wave reads the whole history.
+    for commit in commits("rev-list", "--first-parent", head, "--", ".", ":(exclude).project") if fingerprint else changed:
+        if fingerprint and product_fingerprint(root, commit) == fingerprint:
+            return None
+        if commit not in changed:
+            continue
+        if landed is None:
+            landed = _landings(root, project_dir, head, archived)
+        if not any(landing == commit and task_id not in own for task_id, landing in landed.items()):
+            return (f"is older than commit {commit[:12]}, which changed the files of the wave"
+                    + ("; its reviewers saw other product files" if fingerprint else "")
+                    + (f"; undo it with `git revert --no-edit {commit[:12]}` or take it through the patch plan "
+                       "(see SHIP.md), then repeat the final review" if archived else ""))
+    return "is about product files that this branch does not hold" if fingerprint else None
 
 
 def _check_wave_file(root: Path, project_dir: str, name: str, wave: int, cycle: int, lens: Optional[str],
@@ -2535,22 +2635,28 @@ def _check_wave_file(root: Path, project_dir: str, name: str, wave: int, cycle: 
     owned = _owned_by_wave(tasks, assigned, wave)
     text = _read(root, f"{project_dir}/review/{name}")
     lines = text.splitlines()
-    heading = f"# Review — wave {wave}, cycle {cycle}"
-    if [line.rstrip() for line in lines].count(heading) != 1:
-        raise HandoffError(f"{name} heading does not match its filename; it must be `{heading}`")
-    if _line_value(text, "Cycle:") != str(cycle):
+    heading = "# Review — wave"
+    try:
+        named = review_field(text, name, heading) == f"{wave}, cycle {cycle}"
+    except HandoffError:
+        named = False
+    if not named:
+        raise HandoffError(f"{name} heading does not match its filename; exactly one line, outside comments, "
+                           f"must be `{heading} {wave}, cycle {cycle}`")
+    if review_field(text, name, "Cycle:") != str(cycle):
         raise HandoffError(f"{name} Cycle field does not match its filename")
-    if _line_value(text, "Depth:") != depth:
+    if review_field(text, name, "Depth:") != depth:
         raise HandoffError(f"{name} Depth does not match PLAN.md")
     lens_fields = re.findall(r"(?m)^Lens:[ \t]*(\S.*?)[ \t]*$", text)
     if lens is None and lens_fields and not archived:
         raise HandoffError(f"{name} must not declare a review lens")
-    if lens is not None and lens_fields != [lens]:
+    if lens is not None and review_field(text, name, "Lens:") != lens:
         raise HandoffError(f"{name} Lens field does not match its filename")
-    overall = _line_value(text, "Wave verdict:")
+    overall = review_field(text, name, "Wave verdict:")
     if overall not in {"pass", "blocked"}:
         raise HandoffError(f"{name} Wave verdict is invalid")
-    reviewed = _line_value(text, "Tasks reviewed:")
+    _review_fingerprint(text, name)
+    reviewed = review_field(text, name, "Tasks reviewed:")
 
     task_headings = []
     for index, line in enumerate(lines):
@@ -2698,13 +2804,13 @@ def wave_review(root: Path, project_dir: str, wave: int, *, cycle: Optional[int]
     """Is this wave reviewed? The one answer for the driver, the wave gate, completion and the archive.
 
     The last cycle must pass every check by itself, and the files it judged
-    must be unchanged since. Earlier cycles are history: only a missing number
-    counts. None means that the wave needs no review of its own.
+    must be the ones its reviewers saw. Earlier cycles are history: only a
+    missing number counts. None means that the wave needs no review of its own.
 
     `cycle` and `lens` name the one file that a gate call judges, because the
     lenses and the panel of a cycle arrive one after the other. An archive is
-    judged by its own bytes: completion proved the rest, and later milestones
-    may change the same files.
+    judged by its own bytes and by the head that its final review names,
+    because later milestones may change the same files.
     """
     _numbers, depths = plan_wave_depths(_read(root, f"{project_dir}/plan/PLAN.md"))
     if wave not in depths:
@@ -2767,10 +2873,13 @@ def wave_review(root: Path, project_dir: str, wave: int, *, cycle: Optional[int]
             + (f"restore it with `{restore}` and commit it" if restore
                else _new_cycle(root, project_dir, wave, number, depth)))
     if cycle is not None and cycle < last:
-        text = _read(root, f"{project_dir}/review/wave-{wave}.cycle{cycle}{f'.{lens}' if lens else ''}.md")
-        verdict = re.search(r"(?m)^Wave verdict:[ \t]*(pass|blocked)\b", text)
+        name = f"wave-{wave}.cycle{cycle}{f'.{lens}' if lens else ''}.md"
+        try:
+            passed = review_field(_read(root, f"{project_dir}/review/{name}"), name, "Wave verdict:") == "pass"
+        except HandoffError:
+            passed = False
         return {"wave": wave, "cycle": cycle, "owned": [], "superseded": True,
-                "verdict": verdict.group(1) if verdict else "blocked"}
+                "verdict": "pass" if passed else "blocked"}
 
     again = _new_cycle(root, project_dir, wave, last + 1, depth)
     whole = cycle is None
@@ -2798,11 +2907,11 @@ def wave_review(root: Path, project_dir: str, wave: int, *, cycle: Optional[int]
             if archived or not _recorded(root, f"{project_dir}/review/{name}"):
                 raise
             raise HandoffError(f"{error}; {again}") from error
-        if verdict == "pass" and not archived:
+        if verdict == "pass":
             stale = ("replaced or changed a recorded review" if replaced - aside else
-                     _stale_review(root, project_dir, wave, f"{project_dir}/review/{name}", tasks, withdrawn))
+                     _stale_review(root, project_dir, wave, name, tasks, withdrawn, archived))
             if stale:
-                raise HandoffError(f"{name} {stale}; {again}")
+                raise HandoffError(f"{name} {stale}" + ("" if archived else f"; {again}"))
         verdicts.append(verdict)
     if whole and set(verdicts) != {"pass"}:
         raise HandoffError(f"last review cycle for wave {wave} did not pass; land its fixes, then {again}")

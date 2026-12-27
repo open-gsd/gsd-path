@@ -712,5 +712,10 @@ dispatch contract and perform steps 1–5 by hand.
 Run `python3 <absolute dispatch_driver.py> complete --repo <absolute primary>`
 even when the coders used native child tools. Follow the build skill's Completion
 handoff. When it refuses a review, run the command that it names, then
-`complete` again; a recorded review file is never edited. The runtime owns landing evidence, transition, and checkpoint; ship owns
+`complete` again; a recorded review file is never edited. The driver writes a
+`Product fingerprint:` line into each review that it collects: all tracked
+files outside `.project` as the reviewers saw them. A review stays valid when
+a file changes that no task of its wave names. A review without the line is
+compared with the parent of its commit; after a rebase, a new review cycle is
+the sure way. The runtime owns landing evidence, transition, and checkpoint; ship owns
 project Verify. Never repeat a proven operation in a manual sequence.

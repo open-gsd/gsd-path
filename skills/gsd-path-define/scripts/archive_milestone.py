@@ -1065,6 +1065,10 @@ def prepare_locked(project: Path, active_root: Path, slug: str) -> dict:
         require_archive_milestone(target.name, parsed_state)
         require_complete_transaction_inputs(active_root, target)
         require_canonical_transaction_inputs(active_root, target)
+        # Render-manifest asks this again, but after the move no new review cycle can start.
+        if any(re.search(r"(?m)^Product fingerprint:", item.path.read_text(encoding="utf-8"))
+               for item in canonical_wave_files(active_root / "review")):
+            review_cycle_counts(active_root, shipping=True)
 
     archive = persisted_archive(project, state_path, slug, parsed_state)
     require_archive_milestone(archive.name, parsed_state)
