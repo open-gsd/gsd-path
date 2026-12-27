@@ -728,6 +728,8 @@ With approval, run `python3 -B <absolute isolation.py> merge-member-upstream
 `origin/<recorded>` into Path's member checkout without fetching. If any
 remote exists, the configured `origin` URL must match `MEMBERS.md`. Only a
 member with no remotes uses the local recorded default branch.
+If upstream changes touch a file or folder declared by a member task running
+or waiting to land, the command refuses the merge until you land or end that task.
 The previous tip stays first parent, so
 landing records stay valid. Running tasks keep their original bases. Earlier
 checks predate the merge. Project Verify at ship checks the whole project.

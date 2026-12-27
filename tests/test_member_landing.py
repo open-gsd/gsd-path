@@ -49,7 +49,7 @@ class MemberLandingTests(unittest.TestCase):
         (self.coordinator / ".project" / "tasks").mkdir(parents=True)
         git(self.root, "init", "-q", "-b", "gsd-path/M001", str(self.coordinator))
         (self.coordinator / ".project" / "STATE.md").write_bytes(STATE.encode("utf-8"))
-        (self.coordinator / TASK_FILE).write_bytes(TASK.encode("utf-8"))
+        (self.coordinator / TASK_FILE).write_bytes(getattr(self, "task_contract", TASK).encode("utf-8"))
         git(self.coordinator, "add", "-A")
         git(self.coordinator, "commit", "-q", "-m", "plan")
         self.member = self.root / "web"
@@ -57,7 +57,7 @@ class MemberLandingTests(unittest.TestCase):
         # Classes that borrow this fixture set member_default for another default branch.
         default = getattr(self, "member_default", "main")
         git(self.member, "init", "-q", "-b", default)
-        (self.member / "app.py").write_bytes("v1\n".encode("utf-8"))
+        (self.member / "app.py").write_bytes(getattr(self, "initial_app", b"v1\n"))
         git(self.member, "add", "-A")
         git(self.member, "commit", "-q", "-m", "init")
         git(self.member, "remote", "add", "origin", "https://github.com/acme/web.git")
@@ -589,6 +589,8 @@ class MemberLandingTests(unittest.TestCase):
 
 
 class MemberUpstreamTests(unittest.TestCase):
+    initial_app = b"".join(f"line {i}\n".encode() for i in range(1, 101))
+    task_contract = TASK.replace("  - app.py", "  - app.py\n  - src")
     setUp = MemberLandingTests.setUp
     tearDown = MemberLandingTests.tearDown
     edit = MemberLandingTests.edit
@@ -596,8 +598,8 @@ class MemberUpstreamTests(unittest.TestCase):
     bound_tip = MemberLandingTests.bound_tip
     prepare_second_task = MemberLandingTests.prepare_second_task
 
-    def advance(self, path="lib.py"):
-        (self.member / path).write_bytes(b"upstream\n")
+    def advance(self, path="lib.py", content=b"upstream\n"):
+        (self.member / path).write_bytes(content)
         git(self.member, "add", path)
         git(self.member, "commit", "-q", "-m", "upstream")
         git(self.member, "update-ref", "refs/remotes/origin/main", "HEAD")
@@ -661,14 +663,33 @@ class MemberUpstreamTests(unittest.TestCase):
         self.land()
         self.assertEqual(self.verdicts(), {"T001": "recovered"})
 
-    def test_running_task_conflicts_at_landing(self):
-        self.advance("app.py")
-        tip = self.merge()["bound"]
-        self.edit()
-        with self.assertRaisesRegex(isolation.IsolationError, "conflict"):
-            self.land()
-        self.assertEqual(self.bound_tip(), tip)
-        self.assertEqual(git(self.bound, "show", "HEAD:app.py"), "upstream")
+    def test_same_file_merge_waits_until_task_lands(self):
+        work = self.initial_app.replace(b"line 100\n", b"task\n")
+        self.edit(text=work.decode())
+        self.advance("app.py", self.initial_app.replace(b"line 1\n", b"upstream\n"))
+        self.merge("T001.*app.py.*land or end.*same command")
+        self.assertEqual((self.sidecar / "app.py").read_bytes(), work)
+        self.assertEqual(git(self.coordinator, "rev-parse", "HEAD"), self.base)
+        self.assertEqual(git(self.coordinator, "status", "--porcelain"), "")
+        self.land()
+        self.assertEqual(self.merge()["state"], "merged")
+        self.assertEqual(git(self.bound, "show", "HEAD:app.py").splitlines()[::99], ["upstream", "task"])
+        self.assertEqual(self.verdicts(), {"T001": "recovered"})
+
+    def test_rename_checks_source_and_declared_destination_folder(self):
+        (self.member / "src/nested").mkdir(parents=True)
+        git(self.member, "mv", "app.py", "src/nested/new.py")
+        git(self.member, "commit", "-qm", "rename")
+        git(self.member, "update-ref", "refs/remotes/origin/main", "HEAD")
+        self.merge("T001.*app.py.*src/nested/new.py")
+
+    def test_unstarted_task_does_not_block_merge(self):
+        pending = TASK.replace("T001", "T002").replace("app.py", "lib.py")
+        (self.coordinator / ".project/tasks/T002-add.md").write_bytes(pending.encode())
+        git(self.coordinator, "add", "-A")
+        git(self.coordinator, "commit", "-qm", "add pending task")
+        self.advance()
+        self.assertEqual(self.merge()["state"], "merged")
 
     def test_pending_landing_must_be_recovered_first(self):
         self.edit()

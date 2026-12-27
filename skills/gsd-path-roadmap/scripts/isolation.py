@@ -1958,6 +1958,35 @@ def merge_member_upstream(coordinator: Path, member: str) -> Dict[str, object]:
         else:
             ref = f"refs/heads/{default}"
         upstream = require_commit(checkout, ref)
+        before = require_commit(checkout, f"refs/heads/{branch}")
+        # The second parent records the last upstream even if a hook edited the message.
+        last = git_output(checkout, "rev-list", "--first-parent", "--merges", "-1", "--parents",
+                          f"{entry['base']}..{before}").split()
+        previous = last[2] if last else entry["base"]
+        if run_git(checkout, "merge-base", "--is-ancestor", previous, upstream).returncode != 0:
+            paths = git_output(checkout, "diff", "--name-only", previous, upstream).splitlines()
+            raise IsolationError(f"member {member} default branch {default} was rewritten since {previous}: "
+                                 + ", ".join(paths))
+        changed = list(_tree_delta(checkout, previous, upstream))
+        authorizations = set(git_output(checkout, "for-each-ref", "--format=%(refname)",
+                                        TASK_AUTHORIZATION_PREFIX).splitlines())
+        for task in sorted((coordinator / ".project/tasks").glob("*.md")):
+            fields, error = task_frontmatter(_read_task_text(task)[0])
+            if error or fields is None:
+                raise IsolationError(error or f"unreadable task: {task}")
+            if fields.get("repo") != member or fields.get("status") not in {"pending", "in-progress"}:
+                continue
+            task_id = validate_task_id(str(fields.get("id", "")))
+            if (fields.get("status") != "in-progress"
+                    and member_task_authorization_ref(project, task_id) not in authorizations):
+                continue
+            declared, error = _declared_task_paths(fields)
+            if error or not declared:
+                raise IsolationError(f"{task_id}: {error or 'no declared files'}")
+            overlap = _common.overlapping_paths(changed, sorted(declared))
+            if overlap:
+                raise IsolationError(f"member {member} task {task_id} overlaps upstream: {', '.join(overlap)}; "
+                                     f"land or end {task_id}, then run the same command again")
         bound = Path(member_bound_checkout(coordinator, member)["checkout"])
         merge_head = Path(git_output(bound, "rev-parse", "--absolute-git-dir")) / "MERGE_HEAD"
         dirty = ", ".join(sorted(uncommitted_paths(bound)))
@@ -1966,15 +1995,6 @@ def merge_member_upstream(coordinator: Path, member: str) -> Dict[str, object]:
         if dirty:
             raise IsolationError(f"member {member} bound checkout is dirty: {dirty}")
 
-        before = current_sha(bound)
-        # The second parent records the last upstream even if a hook edited the message.
-        last = git_output(bound, "rev-list", "--first-parent", "--merges", "-1", "--parents",
-                          f"{entry['base']}..{before}").split()
-        previous = last[2] if last else entry["base"]
-        if run_git(bound, "merge-base", "--is-ancestor", previous, upstream).returncode != 0:
-            paths = git_output(bound, "diff", "--name-only", previous, upstream).splitlines()
-            raise IsolationError(f"member {member} default branch {default} was rewritten since {previous}: "
-                                 + ", ".join(paths))
         result = {"member": member, "was": before, "upstream": upstream}
         if run_git(bound, "merge-base", "--is-ancestor", upstream, before).returncode == 0:
             return dict(result, state="current", bound=before)
