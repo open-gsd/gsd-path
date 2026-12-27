@@ -148,9 +148,10 @@ or build orchestrator may offer a merge before isolating that task. Name the
 member and change, then wait for the user's yes. Run the bundled
 `isolation.py merge-member-upstream --repo <coordinator> --member <name>`
 and relay its result. It uses the local copy of the upstream ref without
-fetching. Never rebase, resolve conflicts, or abort an existing merge.
-If upstream changes touch a file or folder declared by a member task running
-or waiting to land, the command refuses the merge until you land or end that task.
+fetching. After an interruption, rerun the same command. Leave any other
+unfinished merge to its owner. Never rebase or resolve conflicts here.
+From isolation, including Prepare, until landing or retirement, the command
+defers changes that touch a file or folder the task declares.
 Running tasks keep their old bases. Project Verify at ship checks the whole
 project after the merge.
 

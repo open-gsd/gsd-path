@@ -660,12 +660,38 @@ class MemberUpstreamTests(unittest.TestCase):
 
     def test_running_task_stays_isolated_and_lands_on_merge(self):
         self.advance()
-        git(self.member, "remote", "remove", "origin")
         self.merge()
         self.assertFalse((self.sidecar / "lib.py").exists())
         self.assertEqual(git(self.bound, "rev-parse", "HEAD^1"), self.member_base)
         self.edit()
         self.land()
+        self.assertEqual(self.verdicts(), {"T001": "recovered"})
+
+    def test_isolated_task_blocks_overlap_before_activation_and_during_prepare(self):
+        isolation.deactivate_member_task(self.coordinator, "web", "T001")
+        isolation.retire_member_task(self.coordinator, "web", "T001")
+        self.advance("app.py", self.initial_app.replace(b"line 1\n", b"upstream\n"))
+        started, release = threading.Event(), threading.Event()
+
+        def prepare(*args):
+            started.set()
+            self.assertTrue(release.wait(30))
+
+        with mock.patch.object(isolation, "run_member_prepare", prepare), \
+                concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(isolation.isolate_member_task, self.coordinator, "web", "T001")
+            try:
+                self.assertTrue(started.wait(30))
+                self.assertIn(str(self.bound), self.merge("T001.*app.py.*land or end"))
+            finally:
+                release.set()
+            self.assertEqual(future.result()["member_base"], self.member_base)
+        self.merge("T001.*app.py.*land or end")
+        isolation.activate_member_task(self.coordinator, "web", "T001", "coder", TASK_FILE, self.base)
+        self.edit(text=self.initial_app.decode().replace("line 100\n", "task\n"))
+        self.land()
+        self.assertEqual(self.merge()["state"], "merged")
+        self.assertEqual(git(self.bound, "show", "HEAD:app.py").splitlines()[::99], ["upstream", "task"])
         self.assertEqual(self.verdicts(), {"T001": "recovered"})
 
     def test_same_file_merge_waits_until_task_lands(self):
@@ -773,7 +799,7 @@ class MemberUpstreamTests(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 self.land()
         self.advance()
-        self.merge("pending landing T001.*resume build.*dispatch driver.*recover")
+        self.assertIn(str(self.coordinator), self.merge("pending landing T001.*resume build.*recover"))
         isolation.recover_member_landing(self.coordinator, "T001")
         self.assertEqual(self.merge()["state"], "merged")
         self.assertEqual(self.verdicts(), {"T001": "recovered"})
@@ -784,30 +810,17 @@ class MemberUpstreamTests(unittest.TestCase):
         self.advance("app.py")
         scratch = self.bound / "my notes.txt"
         scratch.write_bytes(b"mine")
-        self.merge("dirty.*my notes.txt")
+        self.assertIn(str(self.bound), self.merge("dirty.*my notes.txt.*save.*retry"))
         self.assertEqual(scratch.read_bytes(), b"mine")
         scratch.unlink()
-        key = "branch.gsd-path/acme-M001.mergeOptions"
-        for options in ("-Xours", "--strategy-option=theirs", "-s ours", "-eXours"):
-            with self.subTest(options=options):
-                git(self.bound, "config", key, options)
-                self.merge("mergeOptions")
-                self.assertEqual(git(self.bound, "config", key), options)
-        git(self.bound, "config", "--unset", key)
-        self.merge("conflict.*app.py")
+        self.assertIn(str(self.bound), self.merge("conflict.*app.py.*ask.*retry"))
         self.assertEqual(git(self.bound, "show", "HEAD:app.py"), "v2")
         self.assertEqual(self.verdicts(), {"T001": "recovered"})
 
-    def test_twohead_ours_cannot_discard_upstream_changes(self):
-        self.edit()
-        self.land()
+    def test_removed_origin_does_not_merge_local_work(self):
         self.advance()
-        git(self.bound, "config", "pull.twohead", "ours")
-        self.merge("pull.twohead")
-        self.assertEqual(git(self.bound, "config", "pull.twohead"), "ours")
-        git(self.bound, "config", "--unset", "pull.twohead")
-        self.assertEqual(self.merge()["state"], "merged")
-        self.assertEqual(git(self.bound, "show", "HEAD:lib.py"), "upstream")
+        git(self.member, "remote", "remove", "origin")
+        self.assertIn(str(self.member), self.merge("origin.*restore.*MEMBERS.md"))
 
     def test_recorded_resolution_cannot_hide_a_conflict(self):
         self.edit()
@@ -828,10 +841,80 @@ class MemberUpstreamTests(unittest.TestCase):
         self.assertIn("merge aborted", error)
         self.assertEqual(git(self.bound, "config", "rerere.enabled"), "true")
 
+    def interrupt_merge(self, committed=False):
+        upstream = self.advance()
+        message = f"merge: member default branch main into gsd-path/acme-M001\n\nUpstream: {upstream}"
+        # A kill in prepare-commit-msg leaves the automatic merge staged.
+        git(self.bound, "merge", "--no-ff", "--no-commit", "-m", message, upstream)
+        if committed:
+            # post-merge runs after the ref moves but before Git removes MERGE_HEAD.
+            tree = git(self.bound, "write-tree")
+            tip = git(self.bound, "commit-tree", tree, "-p", "HEAD", "-p", upstream, "-m", message)
+            git(self.bound, "update-ref", "HEAD", tip, self.member_base)
+        return upstream
+
+    def test_retry_interrupted_before_commit(self):
+        upstream = self.interrupt_merge()
+        self.assertEqual(self.merge()["state"], "merged")
+        self.assertEqual(git(self.bound, "show", "-s", "--format=%P"), f"{self.member_base} {upstream}")
+        self.assertEqual(git(self.bound, "status", "--porcelain"), "")
+
+    def test_retry_interrupted_after_commit(self):
+        self.interrupt_merge(committed=True)
+        tip = self.bound_tip()
+        self.assertEqual(self.merge()["state"], "current")
+        self.assertEqual(self.bound_tip(), tip)
+        self.assertNotEqual(isolation.run_git(self.bound, "rev-parse", "--verify", "MERGE_HEAD").returncode, 0)
+
+    def test_retry_preserves_edits_after_interruption(self):
+        self.interrupt_merge()
+        (self.bound / "lib.py").write_bytes(b"mine\n")
+        git(self.bound, "add", "lib.py")
+        self.merge("unfinished merge.*lib.py.*owner.*finish or abort")
+        self.assertEqual(git(self.bound, "show", ":lib.py"), "mine")
+
+    def test_ignored_file_is_never_replaced_by_upstream(self):
+        self.advance()
+        (self.member / ".git/info/exclude").write_bytes(b"lib.py\n")
+        (self.bound / "lib.py").write_bytes(b"mine")
+        self.assertIn(str(self.bound), self.merge("ignored.*lib.py.*move.*retry"))
+        self.assertEqual((self.bound / "lib.py").read_bytes(), b"mine")
+
+    def test_failed_unlink_restores_partial_checkout_without_merge_head(self):
+        self.edit()
+        self.land()
+        git(self.member, "rm", "src/old/base.py")
+        self.advance("aaa.py")
+        self.advance("helper.py")
+        self.advance("zzz.py")
+        (self.member / ".git/info/exclude").write_bytes(b"*.py\n")
+        (self.bound / "mine.py").write_bytes(b"mine")
+        original = isolation.run_git
+
+        def locked(repo, *args, **kwargs):
+            if "--no-ff" in args:
+                # Git could not unlink helper.py and never wrote its new index.
+                for name in ("aaa.py", "zzz.py"):
+                    (repo / name).write_bytes(b"upstream\n")
+                (repo / "src/old/base.py").unlink()
+                return subprocess.CompletedProcess(args, 1, "", "unable to unlink old 'helper.py'")
+            return original(repo, *args, **kwargs)
+
+        before = self.bound_tip()
+        with mock.patch.object(isolation, "run_git", locked), self.assertRaises(isolation.IsolationError) as error:
+            isolation.merge_member_upstream(self.coordinator, "web")
+        self.assertEqual(self.bound_tip(), before)
+        self.assertFalse((self.bound / "aaa.py").exists())
+        self.assertFalse((self.bound / "zzz.py").exists())
+        self.assertEqual((self.bound / "mine.py").read_bytes(), b"mine")
+        self.assertEqual(git(self.bound, "status", "--porcelain"), "")
+        self.assertIn(str(self.bound), str(error.exception))
+        self.assertRegex(str(error.exception), "helper.py.*close.*retry")
+
     def test_unfinished_merge_is_left_for_its_owner(self):
         upstream = self.advance()
         git(self.bound, "merge", "--no-ff", "--no-commit", upstream)
-        self.merge("MERGE_HEAD")
+        self.assertIn(str(self.bound), self.merge("unfinished merge.*owner.*finish or abort"))
         self.assertEqual(git(self.bound, "rev-parse", "MERGE_HEAD"), upstream)
         self.assertEqual(git(self.bound, "show", ":lib.py"), "upstream")
 
@@ -840,13 +923,13 @@ class MemberUpstreamTests(unittest.TestCase):
         ref = "refs/remotes/origin/main"
         unrelated = git(self.member, "commit-tree", "HEAD^{tree}", "-m", "replacement root")
         git(self.member, "update-ref", ref, unrelated)
-        self.merge("rewritten.*lib.py")
+        self.assertIn(str(self.member), self.merge("rewritten.*lib.py.*restore.*retry"))
         git(self.member, "update-ref", ref, upstream)
         self.merge()
         self.edit()
         self.land()
         git(self.member, "update-ref", ref, self.member_base)
-        self.merge("rewritten.*lib.py")
+        self.assertIn(str(self.member), self.merge("rewritten.*lib.py.*restore.*retry"))
 
     def test_missing_upstream_blob_is_not_fetched_from_promisor(self):
         upstream = self.advance()
@@ -905,7 +988,7 @@ class MemberUpstreamTests(unittest.TestCase):
     def test_missing_remote_ref_does_not_merge_local_work(self):
         self.advance()
         git(self.member, "update-ref", "-d", "refs/remotes/origin/main")
-        self.merge("origin/main")
+        self.assertIn(str(self.member), self.merge("origin/main.*fetch.*retry"))
 
     def test_member_cannot_move_after_build(self):
         self.advance()

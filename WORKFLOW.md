@@ -725,20 +725,19 @@ During build, only when a later task needs an upstream change, the router
 or build orchestrator asks for the user's approval before isolating that task.
 With approval, run `python3 -B <absolute isolation.py> merge-member-upstream
 --repo <coordinator> --member <name>`. It merges the locally available
-`origin/<recorded>` into Path's member checkout without fetching. If any
-remote exists, the configured `origin` URL must match `MEMBERS.md`. Only a
-member with no remotes uses the local recorded default branch.
-If upstream changes touch a file or folder declared by a member task running
-or waiting to land, the command refuses the merge until you land or end that task.
+`origin/<recorded>` into Path's member checkout without fetching.
+The configured origin must match `MEMBERS.md`. From isolation, including
+Prepare, until landing or retirement, the command defers upstream changes
+that touch a file or folder the task declares.
 The merge keeps the previous tip as first parent, so landing records stay
 valid. Running tasks keep their original bases. Earlier
 checks predate the merge. Project Verify at ship checks the whole project.
-The command refuses pending landings, dirty checkouts, unfinished merges and
-upstream rewrites since the last upstream merge or, before the first merge,
-the locked base. It also refuses branch merge options that select `ours` or
-`theirs` and `pull.twohead=ours`. Git skips recorded conflict resolutions
-for this merge. If files conflict, the command aborts its own merge and
-names the files. Rerunning after success reports `current`.
+The command refuses pending landings, dirty checkouts, ignored files in
+the way and upstream rewrites since the last merge or the locked base.
+Git skips recorded conflict resolutions. If files conflict, the command
+aborts its own merge and names the files. After an interruption, rerun
+the command. It retries its untouched merge or reports `current` if it
+already committed. It leaves other unfinished merges to their owners.
 
 Not supported: a new repository that Path creates uses `main`. This includes
 `members.py add --create`, which stops when the new repository has another

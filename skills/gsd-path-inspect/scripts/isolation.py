@@ -1189,19 +1189,21 @@ def run_member_prepare(coordinator: Path, member: str, sidecar: Path) -> Optiona
 def isolate_member_task(coordinator: Path, member: str, task_id: str) -> Dict[str, object]:
     """Member tasks always run in a sidecar at the member bound branch tip."""
     validate_task_id(task_id)
-    bound = member_bound_checkout(coordinator, member)
-    bound_checkout = Path(bound["checkout"])
-    dirty = uncommitted_paths(bound_checkout)
-    if dirty:
-        raise IsolationError(
-            "member task isolation requires a clean member bound checkout: " + ", ".join(sorted(dirty))
-        )
-    checkout, project, _ = _member_context(coordinator, member)
-    member_base = current_sha(bound_checkout)
-    name = f"{project}-{task_id}"
-    branch = f"{TASK_BRANCH_PREFIX}{name}"
-    destination = sidecar_root(checkout, "task", name, pin=True)
-    create_named_worktree(checkout, branch, destination, member_base, bound=str(bound["branch"]))
+    # Publish the task branch at the selected base before a merge can pass its overlap check.
+    with _member_landing_lock(coordinator):
+        bound = member_bound_checkout(coordinator, member)
+        bound_checkout = Path(bound["checkout"])
+        dirty = uncommitted_paths(bound_checkout)
+        if dirty:
+            raise IsolationError(
+                "member task isolation requires a clean member bound checkout: " + ", ".join(sorted(dirty))
+            )
+        checkout, project, _ = _member_context(coordinator, member)
+        member_base = current_sha(bound_checkout)
+        name = f"{project}-{task_id}"
+        branch = f"{TASK_BRANCH_PREFIX}{name}"
+        destination = sidecar_root(checkout, "task", name, pin=True)
+        create_named_worktree(checkout, branch, destination, member_base, bound=str(bound["branch"]))
     try:
         prepared = run_member_prepare(coordinator, member, destination)
     except BaseException as error:
@@ -1920,54 +1922,48 @@ def _finish_member_landing(
 def merge_member_upstream(coordinator: Path, member: str) -> Dict[str, object]:
     """Bring a member's recorded default into its bound checkout without moving any landing."""
     if __package__:
-        from . import dispatch_driver, members
+        from . import members
         from .pipeline_state import load_state, PipelineStateError
     else:
-        import dispatch_driver
         import members
         from pipeline_state import load_state, PipelineStateError
     coordinator = require_directory(coordinator, "coordinator")
     with _member_landing_lock(coordinator):
         try:
             state, _, _ = load_state(coordinator)
-        except PipelineStateError as error:
-            raise IsolationError(str(error)) from error
-        if (state.phase != "build" or state.status not in {"active", "blocked"}
-                or state.archive or require_bound(coordinator) != state.branch):
-            raise IsolationError("merge member upstream only during build on the coordinator bound branch")
+            checkout, project, entry = _member_context(coordinator, member)
+            recorded = {row["name"]: row for row in members.read_members(coordinator)}[member]
+        except (PipelineStateError, IsolationError, members.MembersError, KeyError) as error:
+            raise IsolationError(f"{coordinator}: {error}. Check the build and member name, then retry.") from error
+        if (state.phase != "build" or state.status not in {"active", "blocked"} or state.archive
+                or not is_bound_branch(state.branch) or git_output(coordinator, "branch", "--show-current") != state.branch):
+            raise IsolationError(f"{coordinator}: run this during build on {state.branch}")
         for pending in sorted(common_git_dir(coordinator).joinpath(*MEMBER_LANDING_DIR).glob("*.json")):
-            journal = json.loads(pending.read_text(encoding="utf-8"))
-            if journal["member"] == member:
-                raise IsolationError(f"member {member} has pending landing {pending.stem} "
-                                     f"({pending.name}); resume build through the dispatch driver for recovery")
-        checkout, project, entry = _member_context(coordinator, member)
+            if json.loads(pending.read_text(encoding="utf-8"))["member"] == member:
+                raise IsolationError(f"{coordinator}: member {member} has pending landing {pending.stem}. "
+                                     "Please resume build to recover it, then retry.")
         branch = entry["branch"]
         if branch != f"gsd-path/{project}-{state.branch.split('/')[-1]}":
-            raise IsolationError(f"member {member} is locked to the wrong branch: {branch}")
-        try:
-            recorded = {row["name"]: row for row in members.read_members(coordinator)}[member]
-        except members.MembersError as error:
-            raise IsolationError(str(error)) from error
-        except KeyError as error:
-            raise IsolationError(f"member {member} is not in MEMBERS.md") from error
+            raise IsolationError(f"{coordinator}: wrong branch {branch}. Check the member lock before retrying.")
         default = members.default_branch(recorded)
-        if git_output(checkout, "remote"):
-            origin = run_git(checkout, "config", "--get-all", "remote.origin.url")
-            if origin.returncode or origin.stdout.partition("\n")[0] != recorded["remote"]:
-                raise IsolationError(f"member {member} origin does not match MEMBERS.md")
-            ref = f"refs/remotes/origin/{default}"
-        else:
-            ref = f"refs/heads/{default}"
-        upstream = require_commit(checkout, ref)
-        before = require_commit(checkout, f"refs/heads/{branch}")
+        origin = run_git(checkout, "config", "--get-all", "remote.origin.url")
+        if origin.returncode or origin.stdout.partition("\n")[0] != recorded["remote"]:
+            raise IsolationError(f"{checkout}: member {member} origin is missing or changed. "
+                                 "Please restore the URL listed in MEMBERS.md and retry.")
+        try:
+            upstream = members.require_origin_branch(checkout, default)
+        except members.MembersError as error:
+            raise IsolationError(f"{checkout}: missing origin/{default}. Please fetch it and retry.") from error
+        bound = Path(member_bound_checkout(coordinator, member)["checkout"])
+        before = current_sha(bound)
         # The second parent records the last upstream even if a hook edited the message.
         last = git_output(checkout, "rev-list", "--first-parent", "--merges", "-1", "--parents",
                           f"{entry['base']}..{before}").split()
         previous = last[2] if last else entry["base"]
         if run_git(checkout, "merge-base", "--is-ancestor", previous, upstream).returncode != 0:
             paths = git_output(checkout, "diff", "--name-only", previous, upstream).splitlines()
-            raise IsolationError(f"member {member} default branch {default} was rewritten since {previous}: "
-                                 + ", ".join(paths))
+            raise IsolationError(f"{checkout}: {default} was rewritten since {previous} ({', '.join(paths)}). "
+                                 "Ask the owner to restore the original history, then retry.")
         upstream_paths = _tree_delta(checkout, previous, upstream)
         changed = list(upstream_paths)
         rename_diff = ("diff", "--find-renames", "-l0", "--diff-filter=R", "--name-status", "-z", previous)
@@ -1978,66 +1974,79 @@ def merge_member_upstream(coordinator: Path, member: str) -> Dict[str, object]:
         if parents:
             directories = git_text(checkout, "ls-tree", "-r", "-d", "--name-only", "-z", upstream).split("\0")
             changed.extend(parents.difference(directories))
-        authorizations = set(git_output(checkout, "for-each-ref", "--format=%(refname)",
-                                        TASK_AUTHORIZATION_PREFIX).splitlines())
-        retained = {
-            record["task_id"] for record in dispatch_driver.latest_states(dispatch_driver.records_root(coordinator))
-            if record.get("mode") == "member" and record.get("member") == member
-            and (Path(record["worktree"]) / record["task_file"]).is_file()
-        }
+        # Isolation reserves this branch before Prepare. Retirement deletes it.
+        branches = set(git_output(checkout, "for-each-ref", "--format=%(refname)",
+                                  f"refs/heads/{TASK_BRANCH_PREFIX}").splitlines())
         for task in sorted((coordinator / ".project/tasks").glob("*.md")):
             fields, error = task_frontmatter(_read_task_text(task)[0])
             if error or fields is None:
-                raise IsolationError(error or f"unreadable task: {task}")
+                raise IsolationError(f"{task}: fix the task details and retry ({error})")
             if fields.get("repo") != member or fields.get("status") not in {"pending", "in-progress"}:
                 continue
             task_id = validate_task_id(str(fields.get("id", "")))
-            if (fields.get("status") != "in-progress" and task_id not in retained
-                    and member_task_authorization_ref(project, task_id) not in authorizations):
+            if f"refs/heads/{TASK_BRANCH_PREFIX}{project}-{task_id}" not in branches:
                 continue
             declared, error = _declared_task_paths(fields)
             if error or not declared:
-                raise IsolationError(f"{task_id}: {error or 'no declared files'}")
+                raise IsolationError(f"{task}: {error or 'no declared files'}. Fix the file list and retry.")
             overlap = _common.overlapping_paths(changed, sorted(declared))
             if overlap:
-                raise IsolationError(f"member {member} task {task_id} overlaps upstream: {', '.join(overlap)}; "
+                raise IsolationError(f"{bound}: task {task_id} overlaps upstream: {', '.join(overlap)}. Please "
                                      f"land or end {task_id}, then run the same command again")
-        bound = Path(member_bound_checkout(coordinator, member)["checkout"])
-        merge_head = Path(git_output(bound, "rev-parse", "--absolute-git-dir")) / "MERGE_HEAD"
+        message = f"merge: member default branch {default} into {branch}\n\nUpstream: {upstream}"
+        git_dir = Path(git_output(bound, "rev-parse", "--absolute-git-dir"))
         dirty = ", ".join(sorted(uncommitted_paths(bound)))
-        if merge_head.exists():
-            raise IsolationError(f"unfinished merge (MERGE_HEAD) in {bound}: {dirty}")
-        if dirty:
-            raise IsolationError(f"member {member} bound checkout is dirty: {dirty}")
+        if (git_dir / "MERGE_HEAD").exists():
+            # Only retry our own untouched automatic merge. A hook can stop on either side of the ref update.
+            original = run_git(bound, "rev-parse", "--verify", "ORIG_HEAD").stdout.strip()
+            if ((git_dir / "MERGE_HEAD").read_text().strip() != upstream
+                    or not (git_dir / "MERGE_MSG").is_file()
+                    or (git_dir / "MERGE_MSG").read_text(encoding="utf-8").strip() != message
+                    or (before != original and last[:3] != [before, original, upstream])
+                    or run_git(bound, "diff", "--cached", "--quiet", "AUTO_MERGE", "--").returncode
+                    or run_git(bound, "diff", "--quiet").returncode
+                    or git_output(bound, "ls-files", "--others", "--exclude-standard")):
+                raise IsolationError(f"{bound}: unfinished merge (MERGE_HEAD) {dirty}. "
+                                     "Ask the owner to finish or abort it, then retry.")
+            git_output(bound, "merge", "--abort" if before == original else "--quit")
+        elif dirty:
+            raise IsolationError(f"{bound} is dirty: {dirty}. Please save the changes elsewhere and retry.")
 
         result = {"member": member, "was": before, "upstream": upstream}
         if run_git(bound, "merge-base", "--is-ancestor", upstream, before).returncode == 0:
             return dict(result, state="current", bound=before)
-        options_key = f"branch.{branch}.mergeOptions"
-        options = run_git(bound, "config", "--get", options_key).stdout
-        try:
-            options = " ".join(shlex.split(options))
-        except ValueError as error:
-            raise IsolationError(f"invalid {options_key}: {error}") from error
-        if re.search(r"(?:^|\s)(?:-[qvne]*[Xs] ?|--strategy[-a-z]*[ =])(?:ours|theirs)(?:\s|$)", options):
-            raise IsolationError(f"member {member}: {options_key} selects a merge side")
-        if "ours" in run_git(bound, "config", "--get", "pull.twohead").stdout.split():
-            raise IsolationError(f"member {member}: pull.twohead=ours would discard upstream changes")
-        message = f"merge: member default branch {default} into {branch}\n\nUpstream: {upstream}"
+        # Git can overwrite ignored files despite --no-overwrite-ignore.
+        local = set(git_text(bound, "ls-files", "--others", "-z").split("\0")[:-1])
+        collisions = _common.overlapping_paths(changed, sorted(local))
+        if collisions:
+            raise IsolationError(f"{bound}: ignored files overlap upstream: {', '.join(collisions)}. "
+                                 "Please move them elsewhere and retry.")
         merged = run_git(bound, "-c", "merge.directoryRenames=conflict", "-c", "rerere.enabled=false", "merge",
                          "--no-ff", "--no-verify", "--no-edit", "--no-overwrite-ignore",
                          "--no-autostash", "--commit", "-m", message, upstream,
                          env={**_common.git_environment(), "LC_ALL": "C"})
         if merged.returncode != 0:
             files = git_output(bound, "diff", "--name-only", "--diff-filter=U").splitlines()
-            reason = "conflict: " + ", ".join(files) if files else (merged.stderr or merged.stdout).strip()
-            if merge_head.exists():
-                aborted = run_git(bound, "merge", "--abort")
-                if aborted.returncode != 0:
-                    raise IsolationError(f"{reason}; could not abort merge in {bound}: {aborted.stderr.strip()}")
-                reason = reason.removesuffix("Not committing merge; use 'git commit' to complete the merge.")
-                reason = f"{reason.rstrip()}\nmerge aborted in {bound}".strip()
-            raise IsolationError(reason)
+            reason = (merged.stderr or merged.stdout).strip().removesuffix(
+                "Not committing merge; use 'git commit' to complete the merge.").strip()
+            if (git_dir / "MERGE_HEAD").exists():
+                git_output(bound, "merge", "--abort")
+                if files:
+                    raise IsolationError(f"{bound}: merge aborted due to conflict: {', '.join(files)}. "
+                                         "Please ask the member owner to reconcile the changes, then retry.")
+                raise IsolationError(f"{bound}: merge aborted. {reason} Fix the reported problem and retry.")
+            # An unlink failure can leave a partial checkout before Git writes its index or MERGE_HEAD.
+            if current_sha(bound) == before:
+                created = set(git_text(bound, "ls-files", "--others", "-z").split("\0")) - local
+                for path in created.intersection(upstream_paths):
+                    (bound / path).unlink()
+                tracked = git_text(bound, "diff", "--name-only", "--no-renames", "-z", "HEAD", "--")
+                if tracked:
+                    restored = run_git(bound, "--literal-pathspecs", "restore", "--source=HEAD", "--staged",
+                                       "--worktree", "--pathspec-from-file=-", "--pathspec-file-nul", input=tracked)
+                    if restored.returncode:
+                        raise IsolationError(f"{bound}: {restored.stderr.strip()} Close open files and check the changes.")
+            raise IsolationError(f"{bound}: {reason} Please close any open files, fix the error and retry.")
         return dict(result, state="merged", bound=current_sha(bound),
                     note="Earlier tasks were checked before this merge. Project Verify at ship checks the whole project.")
 
@@ -6638,6 +6647,8 @@ def main(argv: Optional[Sequence[str]] = None, *, probed: Sequence[Tuple[Path, s
             os.environ.update(local_only)
             try:
                 result = merge_member_upstream(arguments.repo, arguments.member)
+            except (OSError, ValueError, KeyError) as error:
+                raise IsolationError(f"{arguments.repo}: {error}. Check the named file and retry.") from error
             finally:
                 for key, value in previous.items():
                     if value is None:
