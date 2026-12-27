@@ -194,12 +194,22 @@ class MemberCloseTests(unittest.TestCase):
         row = json.loads(self.journal.read_text(encoding="utf-8"))["members"][0]
         self.assertEqual((row["name"], row["status"], row["reviewed_head"]), ("web", "pending", self.member_tip))
 
-    def test_accept_auto_merge_member(self) -> None:
+    def test_accept_auto_merge_member_requires_a_full_sha(self) -> None:
+        for value in ("web=abc", "a" * 40, "=" + "a" * 40):
+            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(archive_milestone.main([
+                    "close-members", "--repo", str(self.root), "--accept-auto-merge", value]), 2)
+                self.assertFalse(self.journal.exists())
+
+    @contextlib.contextmanager
+    def auto_merged_member(self):
         self.set_integration("pull-request")
         landing = git(self.member, "commit-tree", f"{self.member_tip}^{{tree}}",
                       "-p", self.main, "-p", self.member_tip, "-m", "Merge PR")
         git(self.member, "push", "-q", "origin", f"{landing}:refs/heads/main")
         pull = {"number": 7, "html_url": "https://github.com/acme/web/pull/7",
+                "base": {"ref": "main"}, "head": {"ref": "gsd-path/demo-M001", "sha": self.member_tip,
+                                                 "repo": {"full_name": "acme/web"}},
                 "body": integration.PR_CREDIT_LINE, "state": "closed",
                 "merged_at": "2026-01-01", "merge_commit_sha": landing}
         timeline = {
@@ -209,9 +219,71 @@ class MemberCloseTests(unittest.TestCase):
                                        "actor": {"__typename": "User", "login": "owner"}}]},
         }
         payload = {"data": {"repository": {"pullRequest": timeline}}}
+        def api(endpoint, *arguments):
+            if endpoint == "repos/acme/web/pulls":
+                return [[pull]]
+            self.assertEqual(endpoint, "graphql")
+            return payload
+
         with mock.patch.object(integration, "require_github_authentication"), \
-                mock.patch.object(integration, "find_pull_request", return_value=pull), \
-                mock.patch.object(integration, "github_api_json", return_value=payload):
+                mock.patch.object(integration, "github_api_json", side_effect=api):
+            yield landing, timeline, pull
+
+    def test_accept_auto_merge_member_and_coordinator_are_independent(self) -> None:
+        from tests.test_archive_milestone import ArchiveMilestoneTests
+        from scripts import pipeline_git
+
+        helper = ArchiveMilestoneTests()
+        repo = self.root.parent / "coordinator"
+        repo.mkdir()
+        helper.make_publishable_bound_repo(repo, self.root.parent / "coordinator.git")
+        helper.enable_pull_request_integration(repo)
+        archive = helper.prepare_archive(repo)
+        (archive / "build").mkdir(exist_ok=True)
+        shutil.copyfile(self.root / ARCHIVE / "build/members.json", archive / "build/members.json")
+        for path in (archive / "review").glob("*.md"):
+            text = path.read_text(encoding="utf-8")
+            if "Reviewed HEAD:" in text and (path.name == "FINAL.md" or path.name.startswith("final-gap-")):
+                end = text.index("\n", text.index("Reviewed HEAD:"))
+                path.write_bytes((text[:end] + f"\nMember reviewed HEAD: web {self.member_tip}" + text[end:]).encode())
+        self.assertEqual(helper.render_manifest(repo).returncode, 0)
+        self.assertEqual(helper.preflight(repo).returncode, 0)
+        with self.auto_merged_member() as (member_landing, _, _):
+            web_api = integration.github_api_json
+            closed = integration.close_members(self.root, accept_auto_merge={"web": member_landing})
+        helper.mark_shipped(repo)
+        git(repo, "add", ".project")
+        body = ship_commit_body(ARCHIVE, git(repo, "rev-parse", "HEAD"), closed["members"])
+        git(repo, "commit", "-q", "--no-verify", "-m", pipeline_git.ship_subject(archive.name), "-m", body)
+        ship = git(repo, "rev-parse", "HEAD")
+        git(repo, "push", "-q", "origin", "gsd-path/M001")
+        landing = helper.integrate_bound(repo, archive.name, ship, tag=False)
+        git(repo, "push", "-q", "origin", f"{landing}:main")
+        pull = helper.merged_pull_request(ship, landing)
+        validate_member = integration.validate_member_integrated
+        # The member fixture owns its checkout marker. Route validation there
+        # while keeping both repositories' real tags and independent GitHub timelines.
+        def validate_web(_, name, archive_path, head, **kwargs):
+            with mock.patch.object(integration, "github_repository", return_value="acme/web"), \
+                    mock.patch.object(integration, "github_api_json", web_api):
+                return validate_member(self.root, name, archive_path, head, **kwargs)
+
+        with helper.github_with_auto_merge(pull), \
+                mock.patch.object(integration, "validate_member_integrated", side_effect=validate_web):
+            with self.assertRaisesRegex(ArchiveError, "auto-merge"):
+                integration.integrate(repo, "demo")
+            self.assertEqual(helper.accept_auto_merge(repo, member_landing)[0], 1)
+            self.assertEqual(helper.accept_auto_merge(repo, landing), (0, ""))
+            result = integration.validate_integrated(repo, "demo")
+            self.assertEqual(result["landing"], landing)
+            self.assertEqual(result["members"][0]["merge"], member_landing)
+
+    def test_accept_auto_merge_member(self) -> None:
+        with self.auto_merged_member() as (landing, timeline, pull):
+            pull["head"]["sha"] = self.main
+            with self.assertRaisesRegex(ArchiveError, "landing"):
+                integration.close_members(self.root, accept_auto_merge={"web": landing})
+            pull["head"]["sha"] = self.member_tip
             with self.assertRaisesRegex(ArchiveError, "auto-merge"):
                 integration.close_members(self.root)
             with self.assertRaisesRegex(ArchiveError, "landing"):
@@ -226,6 +298,12 @@ class MemberCloseTests(unittest.TestCase):
             with self.assertRaisesRegex(ArchiveError, "human"):
                 integration.close_members(self.root, accept_auto_merge={"web": landing})
             actor["__typename"] = "User"
+            # Simulate a stop between publishing and saving the integrated journal row.
+            with mock.patch.object(integration, "validate_member_integrated", side_effect=ArchiveError("stop")):
+                with self.assertRaisesRegex(ArchiveError, "stop"):
+                    integration.close_members(self.root, accept_auto_merge={"web": landing})
+            self.assertEqual(json.loads(self.journal.read_text())["members"][0]["status"], "pending")
+            recovered = integration.close_members(self.root)
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 code = archive_milestone.main([
@@ -233,6 +311,9 @@ class MemberCloseTests(unittest.TestCase):
                 ])
             self.assertEqual(code, 0)
             result = json.loads(output.getvalue())
+            self.assertEqual(result, recovered)
+            with self.assertRaisesRegex(ArchiveError, "journaled landing"):
+                integration.close_members(self.root, accept_auto_merge={"web": self.main})
             self.assertEqual(result["status"], "integrated")
             self.assertEqual(self.remote_ref(f"refs/tags/{TAG}^{{commit}}"), landing)
             self.assertIn("Auto-Merge: accepted", git(self.remote, "tag", "-l", TAG, "--format=%(contents)"))

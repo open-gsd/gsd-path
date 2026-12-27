@@ -747,7 +747,7 @@ def require_pull_request_identity(
 
 def find_pull_request(
     repository: str, branch: str, ship_commit: str, base: str = "main",
-    *, project: Optional[Path] = None, any_head: bool = False,
+    *, project: Optional[Path] = None, any_head: bool = False, exact_head: bool = False,
 ) -> Optional[dict]:
     pulls = require_pull_request_pages(
         github_api_json(
@@ -785,8 +785,10 @@ def find_pull_request(
     if not pulls:
         return None
     pull = pulls[0]
+    # Keep all candidates for ambiguity checks, but never let an approval
+    # use the clean updated-head fallback in require_pull_request_identity.
     require_pull_request_identity(
-        repository, pull, branch, ship_commit, base, project=project, any_head=any_head)
+        repository, pull, branch, ship_commit, base, project=None if exact_head else project, any_head=any_head)
     return pull
 
 
@@ -871,6 +873,34 @@ def close_pull_request(repository: str, pull: dict) -> dict:
     return updated
 
 
+AUTO_MERGE_LINE = "Auto-Merge: accepted"
+
+
+def auto_merge_target(project: Path, tracking: str, requested: Optional[str]) -> Optional[str]:
+    """A published approval survives a stop before local refs or the journal were saved."""
+    if optional_ref(project, tracking) is None:
+        return requested
+    fields = archive_milestone.tag_metadata_fields(project, tracking)
+    if "Auto-Merge" not in fields:
+        if requested is not None:
+            raise ArchiveError("--accept-auto-merge cannot replace an existing landing")
+        return None
+    landing = fields.get("Landing", "")
+    if (fields["Auto-Merge"] != "accepted" or fields.get("Mode") != "pull-request"
+            or not re.fullmatch(r"[0-9a-f]{40}", landing) or requested not in (None, landing)):
+        raise ArchiveError("--accept-auto-merge conflicts with the published landing")
+    require_annotated_tag(project, tracking, landing, "published milestone tag")
+    return landing
+
+
+def require_auto_merge_target(pull: Optional[dict], target: Optional[str]) -> None:
+    if target is not None and (
+        not re.fullmatch(r"[0-9a-f]{40}", target) or pull is None
+        or pull["state"] != "closed" or pull["merged_at"] is None or pull["merge_commit_sha"] != target
+    ):
+        raise ArchiveError("--accept-auto-merge must name the landing of the merged pull request")
+
+
 def pull_request_tag_message(
     archive_name: str,
     pull_request: str,
@@ -884,7 +914,7 @@ def pull_request_tag_message(
         f"Pull-Request: {pull_request}\n"
         f"Ship: {ship_commit}\n"
         f"Landing: {landing}"
-    ) + ("\nAuto-Merge: accepted" if accepted_auto_merge else "")
+    ) + (f"\n{AUTO_MERGE_LINE}" if accepted_auto_merge else "")
 
 
 def pull_request_tag_metadata(project: Path, tag_ref: str) -> dict[str, str]:
@@ -935,6 +965,7 @@ def require_pull_request_merge(
     remote_default: str,
     *,
     allow_rebase: bool = False,
+    accepted_auto_merge: bool = False,
     tip: Optional[str] = None,
     accept: Sequence[str] = (),
 ) -> List[str]:
@@ -948,6 +979,8 @@ def require_pull_request_merge(
         run_git(project, "rev-list", "--parents", "-n", "1", merge_commit),
         "inspect pull-request merge parents",
     ).split()
+    if accepted_auto_merge:
+        allow_rebase = False
     if allow_rebase and len(parents) == 2:
         problem = _common.rebase_landing_problem(project, ship_commit, merge_commit)
         if problem is not None:
@@ -972,6 +1005,8 @@ def require_pull_request_merge(
         raise ArchiveError(
             f"pull-request merge is not on {remote_default} first-parent history"
         )
+    if accepted_auto_merge:
+        return prove_landing(project, ship_commit, merge_commit, tip or remote_default, accept)
     if accept and not accepted:
         raise ArchiveError("--accept-later is not needed: the pull request landed the ship commit itself")
     return accepted
@@ -1104,18 +1139,16 @@ def integrate_pull_request(
     require_github_authentication()
     repository = github_repository(project)
     base = state.default_branch
-    pull = find_pull_request(repository, branch, ship_commit, base, project=project)
+    tag_name = f"milestone/{archive_name}"
+    tracking = f"refs/remotes/origin/tags/{tag_name}"
+    target = auto_merge_target(project, tracking, accept_auto_merge)
+    accepted_auto = target is not None
+    # A normal PR may have been updated with the default branch. An owner
+    # acceptance must match the original ship head, even on resumption.
+    pull = find_pull_request(repository, branch, ship_commit, base, project=project, exact_head=accepted_auto)
+    require_auto_merge_target(pull, target)
     if accept and (pull is None or pull["merged_at"] is None):
         raise ArchiveError("--accept-later needs a landing: a merged pull request or --adopt-landed")
-    accepted_auto = accept_auto_merge is not None
-    if accepted_auto and (
-        pull is None
-        or pull["merged_at"] is None
-        or pull["merge_commit_sha"] != accept_auto_merge
-    ):
-        raise ArchiveError(
-            "--accept-auto-merge must name the landing of the merged milestone pull request"
-        )
     if pull is None:
         publish_bound_branch(project, branch, ship_commit)
         pull = create_pull_request(
@@ -1167,10 +1200,12 @@ def integrate_pull_request(
         accept_auto_merge=accepted_auto,
     )
     remote_default = refresh_origin(project)["remote_default"]
-    tag_name = f"milestone/{archive_name}"
-    seen = optional_ref(project, f"refs/remotes/origin/tags/{tag_name}")
+    seen = optional_ref(project, tracking)
+    if accepted_auto and accept_auto_merge is None and seen is None:
+        raise ArchiveError("published auto-merge approval disappeared during integration")
     accepted = require_pull_request_merge(
-        project, merge_commit, ship_commit, remote_default, allow_rebase=not accepted_auto, accept=accept
+        project, merge_commit, ship_commit, remote_default, allow_rebase=True,
+        accepted_auto_merge=accepted_auto, accept=accept
     )
     pull = update_pull_request_body(
         repository,
@@ -1179,8 +1214,9 @@ def integrate_pull_request(
         ship_commit,
         branch,
         base=base,
-        project=project,
+        project=None if accepted_auto else project,
     )
+    require_auto_merge_target(pull, target)
     message = pull_request_tag_message(
         archive_name,
         pull["html_url"],
@@ -1478,6 +1514,8 @@ def integrate(
     adopted = optional_ref(project, published_tag) is not None and archive_milestone.tag_metadata_fields(
         project, published_tag).get("Mode") == _common.ADOPTED_LANDING_MODE
     if adopted or adopt_landed is not None:
+        if accept_auto_merge is not None:
+            raise ArchiveError("--accept-auto-merge cannot apply to an adopted landing")
         return adopt_coordinator_landing(
             project, state, archive_name, ship_commit, remote_default, adopt_landed, accept_later)
     if state.integration == "pull-request":
@@ -2476,8 +2514,9 @@ def validate_integrated(
         repository = github_repository(project)
         # The PR head is the original ship commit, which the tag names; a
         # rebase-merged landing rewrites it on the default branch (#450).
+        accepted_auto = "Auto-Merge" in metadata
         pull = find_pull_request(
-            repository, bound_branch, metadata["Ship"], default_name, project=project)
+            repository, bound_branch, metadata["Ship"], default_name, project=project, exact_head=accepted_auto)
         if pull is None:
             raise ArchiveError("GitHub pull request for the ship commit is missing")
         if pull["html_url"] != pull_request:
@@ -2488,7 +2527,6 @@ def validate_integrated(
             or pull["merge_commit_sha"] != merge_commit
         ):
             raise ArchiveError("GitHub pull request is not merged at the tagged landing")
-        accepted_auto = "Auto-Merge" in metadata
         require_pull_request_merge_provenance(
             repository,
             pull["number"],
@@ -2502,7 +2540,8 @@ def validate_integrated(
             merge_commit,
             metadata["Ship"],
             remote_default,
-            allow_rebase=not accepted_auto,
+            allow_rebase=True,
+            accepted_auto_merge=accepted_auto,
             tip=merge_commit if left else None,
         )
         require_annotated_tag(
@@ -2738,7 +2777,7 @@ def _member_merge_body(archive_path: str, member: str, reviewed_head: str) -> st
 def member_pull_request_tag_message(
     tag_name: str, pull_request: str, reviewed_head: str, landing: str, *, accepted: bool = False
 ) -> str:
-    acceptance = "\nAuto-Merge: accepted" if accepted else ""
+    acceptance = f"\n{AUTO_MERGE_LINE}" if accepted else ""
     return (f"milestone {tag_name.removeprefix('milestone/')}\n\nMode: pull-request\n"
             f"Pull-Request: {pull_request}\nReviewed-HEAD: {reviewed_head}\nLanding: {landing}{acceptance}")
 
@@ -2945,10 +2984,11 @@ def integrate_member_pull_request(
     _require_member_close(checkout, member, bound, reviewed_head, default)
     require_github_authentication()
     repository = github_repository(checkout)
+    tracking = f"refs/remotes/origin/tags/{tag_name}"
+    target = auto_merge_target(checkout, tracking, accept_auto_merge)
     pull = find_pull_request(repository, bound, reviewed_head, default)
+    require_auto_merge_target(pull, target)
     if pull is None or pull["merged_at"] is None:
-        if accept_auto_merge is not None:
-            raise ArchiveError(f"member {member} requires a merged pull request to accept auto-merge")
         if pull is not None and pull["state"] != "open":
             raise ArchiveError(f"member {member} pull request was closed without merging")
         _publish_member_bound(checkout, project, member, bound, reviewed_head)
@@ -2968,19 +3008,17 @@ def integrate_member_pull_request(
     merge = pull["merge_commit_sha"]
     if pull["state"] != "closed" or not isinstance(merge, str):
         raise ArchiveError(f"member {member} pull request merge metadata is invalid")
-    if accept_auto_merge is not None and accept_auto_merge != merge:
-        raise ArchiveError(f"member {member} --accept-auto-merge-member must match the PR landing {merge}")
-    refresh_origin(checkout)
-    # A prior run may have published the tag before saving the journal.
-    tracking = f"refs/remotes/origin/tags/{tag_name}"
-    contents = run_git(checkout, "for-each-ref", "--format=%(contents)", tracking).stdout
-    accepted = accept_auto_merge is not None or "Auto-Merge: accepted" in contents.splitlines()
+    accepted = target is not None
     require_pull_request_merge_provenance(repository, pull["number"], merge, accept_auto_merge=accepted)
+    refresh_origin(checkout)
+    if accepted and accept_auto_merge is None and optional_ref(checkout, tracking) is None:
+        raise ArchiveError("published auto-merge approval disappeared during integration")
     require_pull_request_merge(checkout, merge, reviewed_head, f"origin/{default}")
     pull = update_pull_request_body(
         repository, pull, archive_path, reviewed_head, bound,
         f"{body}\n\n---\n{PR_CREDIT_LINE}", default,
     )
+    require_auto_merge_target(pull, target)
     message = member_pull_request_tag_message(tag_name, pull["html_url"], reviewed_head, merge, accepted=accepted)
     tag_object, tag_published = ensure_integration_tag(checkout, tag_name, merge, message)
     if not tag_published:
@@ -3074,7 +3112,7 @@ def validate_member_integrated(
         if (pull["state"] != "closed" or pull["merged_at"] is None
                 or pull["merge_commit_sha"] != merge):
             raise ArchiveError(f"member {member} GitHub pull request is not merged at the tagged landing")
-        accepted = "Auto-Merge: accepted" in contents.splitlines()
+        accepted = AUTO_MERGE_LINE in contents.splitlines()
         require_pull_request_merge_provenance(repository, pull["number"], merge, accept_auto_merge=accepted)
         require_pull_request_merge(checkout, merge, reviewed_head, f"origin/{default}")
         require_annotated_tag(
@@ -3200,7 +3238,7 @@ def close_members(
         raise ArchiveError(str(error)) from error
     for option, approvals, required_mode in (
         ("--adopt-landed-member", adopt, "direct"),
-        ("--accept-auto-merge-member", accept_auto_merge, "pull-request"),
+        ("--accept-auto-merge", accept_auto_merge, "pull-request"),
     ):
         if not approvals:
             continue
@@ -3216,6 +3254,11 @@ def close_members(
             if mode != required_mode:
                 raise ArchiveError(f"{option} names {name}, which is not a {required_mode}-mode member")
 
+    for name, landing in (accept_auto_merge or {}).items():
+        row = rows.get(name)
+        if row and row["status"] == "integrated" and row["merge"] != landing:
+            raise ArchiveError(f"member {name} acceptance differs from the journaled landing")
+
     def save() -> None:
         members.write_member_close(common, archive_name, [rows[item["name"]] for item in locked if item["name"] in rows])
 
@@ -3230,9 +3273,10 @@ def close_members(
             raise ArchiveError(f"member-close journal for {name} differs from FINAL.md or MEMBERS.md")
         acceptance = (accept_auto_merge or {}).get(name)
         if row["status"] == "integrated":
-            if acceptance is not None and acceptance != row["merge"]:
-                raise ArchiveError(f"member {name} acceptance differs from the journaled landing")
             result = validate_member_integrated(project, name, state.archive, heads[name])
+            if acceptance is not None:
+                checkout = _member_names(project, name, state.archive)[0]
+                auto_merge_target(checkout, f"refs/remotes/origin/tags/{row['tag']}", acceptance)
             if (result["merge"], result["tag"]) != (row["merge"], row["tag"]):
                 raise ArchiveError(f"member {name} integration differs from its member-close journal")
             closed.append(row)

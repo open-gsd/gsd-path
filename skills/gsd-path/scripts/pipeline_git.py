@@ -497,8 +497,11 @@ def _require_tag_integration_proof(
         and len(parents) == 2
         and _common.rebase_landing_problem(repo, ship, landing) is None
     )
-    if not rebased and (adopted or len(parents) != 3 or parents[2] != ship):
-        if not adopted and (
+    exact = len(parents) == 3 and parents[2] == ship
+    if accepted and not exact:
+        raise PipelineGitError("pull-request integration proof has invalid merge topology")
+    if not rebased and (adopted or accepted or not exact):
+        if not adopted and not accepted and (
             mode != "pull-request" or _common.merge_landing_problem(repo, ship, landing) is not None
         ):
             raise PipelineGitError(f"{mode} integration proof has invalid merge topology")
@@ -881,8 +884,13 @@ def bind_next_milestone_branch(
     if adopted and adopted_landing != landing_sha:
         raise PipelineGitError(
             f"the milestone tag records the adopted landing {adopted_landing}, not {landing_sha}")
+    # An accepted auto-merge must prove its exact tag and landing even when
+    # the bound branch still exists and the ship commit is an ancestor.
+    tag = _common._milestone_tag(repo, ship_sha)
+    accepted_auto = tag and any(line.startswith("Auto-Merge:") for line in _common._tag_lines(repo, f"refs/tags/{tag}"))
     rebased = (
         integrated.returncode == 1
+        and not accepted_auto
         and not adopted
         and _common.rebase_landing_problem(repo, ship_sha, landing_sha) is None
     )
@@ -904,7 +912,7 @@ def bind_next_milestone_branch(
     if landing_integrated.returncode != 0:
         detail = landing_integrated.stderr.strip() or landing_integrated.stdout.strip()
         raise PipelineGitError(f"could not verify integrated branch: {detail}")
-    proven = allow_remote_absent or rebased or _common.landing_needs_proof(repo, ship_sha, landing_sha)
+    proven = allow_remote_absent or rebased or accepted_auto or _common.landing_needs_proof(repo, ship_sha, landing_sha)
     if proven:
         proven_landing = _require_tag_integration_proof(
             repo,
@@ -1027,6 +1035,8 @@ def bind_next_milestone_branch(
                 f"origin/{previous_branch} is missing before retirement"
             )
     elif remote_previous != ship_sha:
+        if accepted_auto:
+            raise PipelineGitError("accepted auto-merge requires the exact ship commit on the bound branch")
         # "Update branch" on the pull request may have put clean merges of the
         # default branch after the ship commit (#605); nothing else may be there.
         problem = _common.updated_head_problem(repo, ship_sha, remote_previous, base_sha)
