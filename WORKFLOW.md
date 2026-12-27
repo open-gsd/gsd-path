@@ -608,6 +608,27 @@ enter PATCH-FINDINGS.md and patch planning, and the build orchestrator commits
 that finding set with the approved patch artifacts before executing the new
 wave.
 
+### GitHub checks before archive
+
+For pull-request integration on GitHub.com, ship reads the default branch's
+rules and protection after the local gate passes. With no required checks,
+approval works as before. Other integration modes and origins skip this step.
+When checks are missing, you can let ship push the reviewed commit to
+`gsd-path-candidate/M00N` and open a temporary draft PR. Only your yes for
+that commit authorizes publication. The draft is never for merging.
+
+Ship shows the base commit, each required result and links for checks waiting
+on someone. Success and neutral count on the reviewed commit H. For skipped
+checks on a draft, select **Ready for review** on GitHub and read again.
+A skipped check passes only on a PR that left draft mode, and only once
+the app that reported it has nothing unfinished on H and the PR has been
+unchanged for a minute. Until then status is `pending`. Read again. You can also
+stop, choose **Archive and ship without forge checks** (logged in STATE), or
+send a failure to patch planning. Member checks are outside this step.
+Ship closes the draft and removes its branch and authorization on exit.
+After an interruption, resume ship to inspect and retire the candidate.
+The integration PR checks the additional ship commit separately.
+
 ### Archive transaction
 
 **Input:** the shipped milestone's `.project/` artifacts. **Output:**

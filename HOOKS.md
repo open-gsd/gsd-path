@@ -438,8 +438,12 @@ such as `rm -rf scratch` passes the archive check; other guard rules still apply
   refs, the default branch, and tags never accept an authorization. The
   authorization accepts every push of that commit to that branch until the
   owner removes it with `git update-ref -d <same ref>`. Deleting the remote
-  branch afterwards needs no authorization. Only the owner records an
-  authorization; an agent asks the owner for one
+  branch afterwards needs no authorization. Only the owner grants an
+  authorization. For pre-archive GitHub checks, on the owner's explicit yes
+  for the reviewed commit, `forge_checks.py publish` records it for
+  `gsd-path-candidate/M00N` and pushes only if that branch is absent.
+  `retire` closes the draft, deletes the branch only at that SHA and clears
+  the authorization. A failed cleanup keeps the record for retry.
 - **allows** adding files to archive during the ship transaction, before the
   branch closes
 

@@ -36,6 +36,7 @@
     "scripts/roadmap.py",
     "scripts/state_promote.py",
     "scripts/discussion_validate.py",
+    "scripts/forge_checks.py",
     "scripts/integration.py",
     "scripts/archive_milestone.py",
     "scripts/bootstrap_repository.py",
