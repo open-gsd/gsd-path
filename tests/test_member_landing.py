@@ -674,7 +674,7 @@ class MemberUpstreamTests(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 self.land()
         self.advance()
-        self.merge("pending landing T001.*recover")
+        self.merge("pending landing T001.*resume build.*dispatch driver.*recover")
         isolation.recover_member_landing(self.coordinator, "T001")
         self.assertEqual(self.merge()["state"], "merged")
         self.assertEqual(self.verdicts(), {"T001": "recovered"})
@@ -711,6 +711,19 @@ class MemberUpstreamTests(unittest.TestCase):
         self.land()
         git(self.member, "update-ref", ref, self.member_base)
         self.merge("rewritten.*lib.py")
+
+    def test_missing_upstream_blob_is_not_fetched_from_promisor(self):
+        upstream = self.advance()
+        blob = git(self.member, "rev-parse", "HEAD:lib.py")
+        origin = self.root / "origin.git"
+        git(self.root, "clone", "--bare", "--no-local", str(self.member), str(origin))
+        git(origin, "config", "uploadpack.allowFilter", "true")
+        git(self.member, "remote", "set-url", "origin", origin.as_uri())
+        git(self.member, "config", "remote.origin.promisor", "true")
+        (self.member / ".git/objects" / blob[:2] / blob[2:]).unlink()
+        with mock.patch.dict(os.environ, {"GIT_NO_LAZY_FETCH": "0"}):
+            self.merge("lib.py|" + blob)
+        self.assertIn("?" + blob, git(self.member, "rev-list", "--objects", "--missing=print", upstream))
 
     def test_missing_remote_ref_does_not_merge_local_work(self):
         self.advance()

@@ -1936,7 +1936,7 @@ def merge_member_upstream(coordinator: Path, member: str) -> Dict[str, object]:
             journal = json.loads(pending.read_text(encoding="utf-8"))
             if journal["member"] == member:
                 raise IsolationError(f"member {member} has pending landing {pending.stem} "
-                                     f"({pending.name}); run recover first")
+                                     f"({pending.name}); resume build through the dispatch driver for recovery")
         checkout, project, entry = _member_context(coordinator, member)
         branch = entry["branch"]
         if branch != f"gsd-path/{project}-{state.branch.split('/')[-1]}":
@@ -6570,7 +6570,15 @@ def main(argv: Optional[Sequence[str]] = None, *, probed: Sequence[Tuple[Path, s
                     arguments.task_branch,
                 )
         elif arguments.command == "merge-member-upstream":
-            result = merge_member_upstream(arguments.repo, arguments.member)
+            previous = os.environ.get("GIT_NO_LAZY_FETCH")
+            os.environ["GIT_NO_LAZY_FETCH"] = "1"
+            try:
+                result = merge_member_upstream(arguments.repo, arguments.member)
+            finally:
+                if previous is None:
+                    del os.environ["GIT_NO_LAZY_FETCH"]
+                else:
+                    os.environ["GIT_NO_LAZY_FETCH"] = previous
         elif arguments.command == "isolate-member-task":
             result = isolate_member_task(arguments.repo, arguments.member, arguments.task_id)
         elif arguments.command == "activate-member-task":
