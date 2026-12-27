@@ -219,7 +219,11 @@ On retries preserve evidence when HEAD and the default base are unchanged.
      waiting for a person with its link. Recheck with status on request.
    - `unknown`: recommend resolving the reported cause and reading again.
      On resume, retire an older or interrupted candidate before retrying.
-     Never count missing, skipped, neutral or unreadable checks as passing.
+     If `can_publish` is true, offer a fresh draft with the same exact-commit
+     consent as above. Never count missing or unreadable checks as passing.
+     Neutral passes. A skipped check passes only when GitHub confirms the
+     PR was ready for review. On a draft, suggest Ready for review on
+     GitHub and read again.
    - `red`: recommend Fix through the patch route. On that ruling run
      `block --owner-approved-head <H>`. Only `blocked` enters step 6's
      patch handoff. The helper rechecks red, retires the draft, writes the
@@ -232,7 +236,8 @@ On retries preserve evidence when HEAD and the default base are unchanged.
      the exact choice and H via the active transition above. That choice
      approves archive for H. If HEAD or FINAL.md changes, restart final mode.
 
-   For green include H and the successful required checks in the usual
+   For green include H and each check's actual result, including
+   `neutral` or `skipped`, in the usual
    approval. The base SHA is informational. Checks run again on the real PR
    after the project-only ship commit, where failure uses `abandon-integration`.
    Present **Outcome** with the final verdict, **Review** linking the

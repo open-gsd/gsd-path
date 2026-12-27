@@ -17,7 +17,7 @@ class VerdictTests(unittest.TestCase):
         run = dict(name="ci", head_sha=head, app={"id": 4}, status="completed",
                    conclusion="success", id=1, html_url="https://example.org/run")
         for result, expected in [("success", "green"), ("failure", "red"),
-                                 ("neutral", "unknown"), ("skipped", "unknown"),
+                                 ("neutral", "green"), ("skipped", "unknown"),
                                  ("action_required", "pending"), ("waiting", "pending")]:
             with self.subTest(result=result):
                 latest = dict(run, id=2, conclusion=result)
@@ -39,6 +39,8 @@ class VerdictTests(unittest.TestCase):
 class CandidateTests(unittest.TestCase):
     pinned = ()
     statuses = ()
+    history = ()
+    associated = ()
     error = "private details"
     branch = "gsd-path-candidate/M001"
     ref = "refs/heads/" + branch
@@ -96,14 +98,18 @@ class CandidateTests(unittest.TestCase):
         elif path == f"commits/{self.head}/status":
             data = [dict(sha=self.head, statuses=self.statuses, total_count=len(self.statuses))]
         elif path == f"commits/{self.head}/pulls":
-            data = [[self.fixture.awaiting_merge_pull(self.head)]]
+            data = [self.associated]
         elif path == "graphql":
             self.assertIn("ids[]=SC_exact", args)
             self.assertIn("pr=7", args)
             self.assertIn("isRequired", " ".join(args))
             data = dict(data=dict(nodes=[dict(id="SC_exact", isRequired=True)]))
         elif path.startswith("pulls?"):
-            data = [[self.pull] if self.pull and self.pull["state"] == "open" else []]
+            self.assertIn("head=open-gsd:" + self.branch, path)
+            all_states = "state=all" in path
+            data = [list(self.history) if all_states else []]
+            if self.pull and (all_states or self.pull["state"] == "open"):
+                data.append([self.pull])
         elif path == "pulls" and "POST" in args:
             self.assertIn("draft=true", args)
             self.assertIn("head=" + self.branch, args)
@@ -145,6 +151,7 @@ class CandidateTests(unittest.TestCase):
         self.clean()
 
     def test_pinned_status_uses_github_requirement(self):
+        self.associated = [self.fixture.awaiting_merge_pull(self.head)]
         self.pinned = [dict(context="ci", app_id=4)]
         self.statuses = [dict(context="ci", state="success", id=2, node_id="SC_exact")]
         self.check("status", "green")
@@ -161,6 +168,7 @@ class CandidateTests(unittest.TestCase):
             self.check("status", "none-required")
             self.check("retire", "retired")
             self.required = ["ci"]
+            self.assertIn("insteadOf", self.check("status", "unknown")["reason"])
             self.assertIn("push URL", self.check("publish", "unknown", self.head)["reason"])
             self.required = []
             self.git("config", "--unset", setting)
@@ -186,6 +194,83 @@ class CandidateTests(unittest.TestCase):
         self.runs.append(dict(self.runs[0], id=3, conclusion="success"))
         self.check("status", "green")
 
+    def resume_green(self):
+        # A fresh interpreter knows only the Git refs, reviews and GitHub responses.
+        resume = """
+import json, sys
+from tests.test_forge_checks import CandidateTests, Path, forge, integration
+case = CandidateTests()
+case.calls, case.refused = [], None
+case.__dict__.update(json.load(sys.stdin))
+forge.origin = lambda repo: 'open-gsd/demo'
+integration.run_command = case.gh
+print(json.dumps(forge.run(Path(sys.argv[1]), 'status')))
+"""
+        keys = "pull runs head required statuses pinned history".split()
+        resumed = subprocess.run([sys.executable, "-B", "-c", resume, str(self.repo)],
+                                 input=json.dumps({k: getattr(self, k) for k in keys}), encoding="utf-8",
+                                 cwd=archive.PROJECT_ROOT, capture_output=True, check=True)
+        self.assertEqual(json.loads(resumed.stdout)["status"], "green", resumed.stdout)
+
+    def pinned_candidate(self):
+        self.check("publish", "pending", self.head)
+        self.pinned = [dict(context="cla", app_id=4)]
+        self.statuses = [dict(context="cla", state="success", id=2, node_id="SC_exact")]
+        self.finish("success")
+
+    def test_retired_candidate_in_fresh_session(self):
+        self.pinned_candidate()
+        self.check("status", "green")
+        self.check("retire", "retired")
+        self.history = [dict(self.pull, number=5), dict(self.pull, number=9,
+                        head=dict(self.pull["head"], sha="a" * 40))]
+        self.resume_green()
+
+    def test_stop_then_read_after_checks_finish(self):
+        self.pinned_candidate()
+        self.runs[0].update(status="in_progress", conclusion=None)
+        self.check("status", "pending")
+        self.check("retire", "retired")
+        self.finish("success")
+        self.check("status", "green")
+
+    def test_fork_candidate_never_supplies_pr_number(self):
+        self.pinned_candidate()
+        self.check("retire", "retired")
+        self.pull["head"]["repo"]["full_name"] = "other/demo"
+        self.history = self.associated = [self.pull]
+        self.pull = None
+        self.assertTrue(self.check("status", "unknown")["can_publish"])
+        self.assertFalse(any("graphql" in call for call in self.calls))
+        self.check("publish", "pending", self.head)
+        self.check("retire", "retired")
+
+    def test_ready_skip_and_neutral_remain_visible_after_close(self):
+        self.check("publish", "pending", self.head)
+        self.pull["draft"] = False
+        self.finish("skipped")
+        self.required.append("lint")
+        self.runs.append(dict(self.runs[0], name="lint", conclusion="neutral"))
+        checks = self.check("status", "green")["checks"]
+        self.assertEqual([c["result"] for c in checks], ["skipped", "neutral"])
+        self.check("retire", "retired")
+        self.check("status", "green")
+
+    def test_draft_skip_never_counts_after_close(self):
+        self.check("publish", "pending", self.head)
+        self.finish("skipped")
+        self.assertIn("Ready for review", self.check("status", "unknown")["reason"])
+        self.check("retire", "retired")
+        self.check("status", "unknown")
+
+    def test_failure_beside_draft_skip_is_red_with_hint(self):
+        self.check("publish", "pending", self.head)
+        self.finish("skipped")
+        self.required.append("lint")
+        self.runs.append(dict(self.runs[0], name="lint", conclusion="failure"))
+        self.assertIn("Ready for review", self.check("status", "red").get("reason", ""))
+        self.check("retire", "retired")
+
     def test_guard_resume_and_integration(self):
         self.assertEqual(check_handoffs.validate_final(self.repo)["verdict"], "pass")
         refused = self.fixture.git(self.repo, "push", "origin", f"{self.head}:{self.ref}")
@@ -196,21 +281,7 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(self.git("ls-remote", "origin", self.ref).split()[0], self.head)
         self.check("status", "unknown")
         self.finish("success")
-        # A fresh interpreter knows only the Git refs, reviews and GitHub responses.
-        resume = """
-import json, sys
-from tests.test_forge_checks import CandidateTests, Path, forge, integration
-case = CandidateTests()
-case.calls, case.refused, case.required = [], None, ['ci']
-case.pull, case.runs, case.head = json.load(sys.stdin)
-forge.origin = lambda repo: 'open-gsd/demo'
-integration.run_command = case.gh
-print(json.dumps(forge.run(Path(sys.argv[1]), 'status')))
-"""
-        resumed = subprocess.run([sys.executable, "-B", "-c", resume, str(self.repo)],
-                                 input=json.dumps([self.pull, self.runs, self.head]), encoding="utf-8",
-                                 cwd=archive.PROJECT_ROOT, capture_output=True, check=True)
-        self.assertEqual(json.loads(resumed.stdout)["status"], "green", resumed.stdout)
+        self.resume_green()
         self.assertEqual(self.pull["state"], "open")
         self.check("retire", "retired")
         self.clean()
@@ -282,7 +353,7 @@ print(json.dumps(forge.run(Path(sys.argv[1]), 'status')))
         self.check("publish", "pending", self.head)
         other = self.git("rev-parse", "HEAD^")
         self.fixture.git(self.remote, "update-ref", self.ref, other)
-        self.check("retire", "unknown")
+        self.assertIn("retry retire", self.check("retire", "unknown")["reason"])
         self.assertEqual(self.git("ls-remote", "origin", self.ref).split()[0], other)
         self.assertEqual(self.pull["state"], "open")
         self.fixture.git(self.remote, "update-ref", self.ref, self.head)
