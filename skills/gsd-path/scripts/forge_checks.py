@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Read required GitHub checks, or manage one owner-approved ship candidate."""
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import json
+import re
+from contextlib import nullcontext
+from pathlib import Path
+from urllib.parse import quote
+
+if __package__:
+    from . import _common, archive_milestone, check_handoffs, integration, members, pipeline_state
+else:
+    import _common, archive_milestone, check_handoffs, integration, members, pipeline_state
+
+
+class Unavailable(RuntimeError):
+    """Safe to display. Never echo command output, credentials or remote URLs."""
+
+
+def api(endpoint, *args):
+    result = integration.run_command("gh", "api", "--hostname", "github.com", endpoint, *args)
+    if result.returncode:
+        if (endpoint.endswith("/check-runs") and "HTTP 422" in result.stderr
+                and "No commit found for SHA" in result.stderr):
+            return [{"check_runs": [], "total_count": 0}]
+        raise Unavailable(f"Cannot read or update {endpoint}. Check gh sign-in, access and network.")
+    return json.loads(result.stdout)
+
+
+def pages(endpoint, key=None, head=None):
+    data = api(endpoint, "--paginate", "--slurp")
+    if not isinstance(data, list) or not data:
+        raise Unavailable(f"Unreadable pages for {endpoint}")
+    rows = []
+    for page in data:
+        if head and page["sha"] != head:
+            raise Unavailable("Status response is for another commit")
+        items = page[key] if key else page
+        if not isinstance(items, list):
+            raise Unavailable(f"Invalid list for {endpoint}")
+        rows.extend(items)
+    if key and len(rows) != data[0]["total_count"]:
+        raise Unavailable(f"Incomplete {key} response")
+    return rows
+
+
+def requirements(branch, rules):
+    classic = branch["protection"]["required_status_checks"]
+    contexts, checks = classic["contexts"], classic["checks"]
+    if not isinstance(contexts, list) or not isinstance(checks, list):
+        raise Unavailable("Unreadable branch protection")
+    required = {(row["context"], row["app_id"]) for row in checks}
+    pinned = {name for name, _ in required}
+    required.update((name, None) for name in contexts if name not in pinned)
+    for rule in rules:
+        if rule["type"] == "workflows":
+            raise Unavailable("Required workflows cannot be verified by check name")
+        if rule["type"] == "required_status_checks":
+            rows = rule["parameters"]["required_status_checks"]
+            if not isinstance(rows, list) or not rows:
+                raise Unavailable("Unreadable required status check rule")
+            for row in rows:
+                required.add((row["context"], row.get("integration_id")))
+    for name, app in required:
+        if not isinstance(name, str) or not name.strip() or (app is not None and type(app) is not int):
+            raise Unavailable("Invalid required check name or app")
+    return {(name, None if app == -1 else app) for name, app in required}
+
+
+def verdict(head, required, runs, statuses, published):
+    checks = []
+    for name, app in sorted(required, key=str):
+        matches = [r for r in runs if r["name"] == name and r["head_sha"] == head
+                   and (app is None or r["app"]["id"] == app)]
+        legacy = [s for s in statuses if s["context"] == name and app is None]
+        # When a status and a check share a name, both must pass.
+        if matches:
+            run = max(matches, key=lambda r: int(r["id"]))
+            result = run["status"]
+            if result == "completed":
+                result = run["conclusion"]
+            elif result not in {"queued", "in_progress", "pending", "waiting", "requested"}:
+                result = "unreadable"
+            checks.append(dict(name=name, app=app, result=result, url=run.get("html_url")))
+        if legacy:
+            status = max(legacy, key=lambda s: int(s["id"]))
+            checks.append(dict(name=name, result=status["state"], url=status.get("target_url")))
+        if not matches and not legacy:
+            checks.append(dict(name=name, app=app, result="missing"))
+    results = {c["result"] for c in checks}
+    if results & {"failure", "error", "cancelled", "timed_out", "startup_failure", "stale"}:
+        state = "red"
+    elif results == {"success"}:
+        state = "green"
+    elif results & {"queued", "in_progress", "pending", "waiting", "requested", "action_required"}:
+        state = "pending"
+    elif "missing" in results and not published:
+        state = "needs-candidate"
+    else:
+        state = "unknown"
+    result = dict(status=state, checks=checks)
+    if state == "unknown":
+        result["reason"] = "Required checks have no successful run. See missing or inconclusive results."
+    return result
+
+
+def origin(repo):
+    try:
+        name = integration.github_repository(repo)
+    except archive_milestone.ArchiveError:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", name):
+        raise Unavailable("Invalid GitHub repository")
+    # A separate push URL could publish the owner's work somewhere else.
+    configured = _common.run_git(repo, "config", "--get", "remote.origin.url").stdout.strip()
+    for flags in ((), ("--push",)):
+        urls = _common.run_git(repo, "remote", "get-url", *flags, "--all", "origin")
+        if urls.returncode or urls.stdout.splitlines() != [configured]:
+            raise Unavailable("Origin must have one matching GitHub fetch and push URL")
+    return name
+
+
+def candidate_branch(state):
+    return state.branch.replace("gsd-path/", "gsd-path-candidate/", 1)
+
+
+class Candidate:
+    def __init__(self, repo, state, repository):
+        self.repo = repo
+        self.repository = repository
+        self.root = f"repos/{repository}"
+        self.base = state.default_branch
+        self.branch = candidate_branch(state)
+        if self.branch == self.base:
+            raise Unavailable("Candidate name is the default branch")
+        self.ref = f"refs/heads/{self.branch}"
+        self.auth = members._authorization_ref(state.project, "push", self.ref)
+        self.sha = integration.optional_ref(repo, self.auth)
+
+    def validate(self, pull):
+        integration.require_pull_request_shape(pull)
+        integration.require_pull_request_identity(self.repository, pull, self.branch, self.sha, self.base)
+        if (pull["state"] != "open" or pull["draft"] is not True
+                or pull["body"] != self.marker or pull["merged_at"] is not None):
+            raise Unavailable("The candidate pull request changed. Inspect it before retrying.")
+        return pull
+
+    @property
+    def marker(self):
+        return f"Temporary GSD Path checks for {self.sha}. Do not merge."
+
+    def draft(self):
+        pulls = pages(f"{self.root}/pulls?state=open&head={self.repository.split('/')[0]}:{self.branch}")
+        if len(pulls) > 1:
+            raise Unavailable("Ambiguous candidate pull request")
+        return self.validate(pulls[0]) if pulls else None
+
+    def read(self, head):
+        base = quote(self.base, safe="")
+        branch = api(f"{self.root}/branches/{base}")
+        required = requirements(branch, pages(f"{self.root}/rules/branches/{base}"))
+        info = dict(head=head, base=self.base, base_sha=branch["commit"]["sha"], candidate=self.sha,
+                    repository=self.repository, branch=self.branch)
+        if not re.fullmatch("[0-9a-f]{40}", info["base_sha"]):
+            raise Unavailable("Unreadable base commit")
+        if self.sha and self.sha != head:
+            return dict(info, status="unknown", reason="Retire the older candidate first")
+        if not required:
+            return dict(info, status="none-required")
+        if self.sha:
+            pull = self.draft()
+            if not pull:
+                return dict(info, status="unknown", reason="No open draft. Retire before retrying.")
+            info["draft"] = pull["html_url"]
+        commit = f"{self.root}/commits/{head}"
+        runs = pages(f"{commit}/check-runs", "check_runs")
+        statuses = pages(f"{commit}/status", "statuses", head)
+        return dict(info, **verdict(head, required, runs, statuses, bool(self.sha)))
+
+    def push(self, source, expected):
+        result = _common.run_git(self.repo, "push", "--no-follow-tags", "--recurse-submodules=no",
+                                 f"--force-with-lease={self.ref}:{expected}", "origin", f"{source}:{self.ref}")
+        if result.returncode:
+            raise Unavailable(f"Origin refused the leased update of {self.ref}")
+
+    def publish(self, head, state):
+        if integration.live_remote_ref(self.repo, self.ref) or self.draft():
+            raise Unavailable("Candidate name already in use")
+        reviewed(self.repo, state, head)
+        # Create, never replace, the guard's exact-SHA authorization.
+        if _common.run_git(self.repo, "update-ref", self.auth, head, "").returncode:
+            raise Unavailable("Another candidate owns the authorization")
+        self.sha = head
+        try:
+            self.push(head, "")
+            reviewed(self.repo, state, head)
+            if integration.live_remote_ref(self.repo, self.ref) != head:
+                raise Unavailable("Candidate moved before draft creation")
+            pull = api(f"{self.root}/pulls", "--method", "POST", "-F", "draft=true",
+                       "-f", f"head={self.branch}", "-f", f"base={self.base}",
+                       "-f", f"title=Check {self.branch} before archive", "-f", f"body={self.marker}")
+            self.validate(pull)
+        except Exception:
+            self.retire()
+            raise
+        return dict(status="pending", head=head, candidate=head, draft=pull["html_url"])
+
+    def retire(self):
+        if not self.sha:
+            return
+        live = integration.live_remote_ref(self.repo, self.ref)
+        if live and live != self.sha:
+            raise Unavailable("Candidate moved. Refusing to delete another commit.")
+        pull = self.draft()
+        if pull:
+            integration.close_pull_request(self.repository, pull)
+        if live:
+            self.push("", self.sha)
+        if _common.run_git(self.repo, "update-ref", "-d", self.auth, self.sha).returncode:
+            raise Unavailable("Cannot clear the candidate authorization")
+        self.sha = None
+
+
+def reviewed(repo, state, expected):
+    result = check_handoffs.validate_final(repo)
+    head = result["reviewed_head"]
+    branch = _common.run_git(repo, "symbolic-ref", "--short", "HEAD").stdout.strip()
+    if (result["verdict"] != "pass" or state.archive or branch != state.branch
+            or archive_milestone.strict_state(repo)[0] != state
+            or (expected is not None and head != expected)):
+        raise Unavailable("Expected the passing final review at the approved bound HEAD")
+    return head
+
+
+def execute(repo, command, expected):
+    repo = repo.resolve()
+    active = archive_milestone.require_project_layout(repo)
+    state = archive_milestone.strict_state(repo)[0]
+    if state.integration != "pull-request" or not integration.is_bound_branch(state.branch or ""):
+        return dict(status="not-applicable")
+    repository = origin(repo)
+    if not repository:
+        if command == "retire":
+            ref = "refs/heads/" + candidate_branch(state)
+            if integration.optional_ref(repo, members._authorization_ref(state.project, "push", ref)):
+                raise Unavailable("Restore the candidate origin before retirement")
+        return dict(status="not-applicable")
+    # Serialize publication and cleanup across linked worktrees, without a journal.
+    lock = nullcontext() if command == "status" else pipeline_state._state_lock(members._common_dir(repo))
+    with lock:
+        return dispatch(repo, active, state, Candidate(repo, state, repository), command, expected)
+
+
+def dispatch(repo, active, state, candidate, command, expected):
+    if command == "retire":
+        candidate.retire()
+        return dict(status="retired")
+    if command != "status" and not expected:
+        raise Unavailable("An explicit owner decision for this HEAD is required")
+    head = reviewed(repo, state, expected)
+    info = candidate.read(head)
+    info["members"] = {m["name"]: "not consulted" for m in members.read_members(repo)}
+    if command == "status" or info["status"] == "none-required":
+        return info
+    if command == "publish" and info["status"] == "needs-candidate":
+        return candidate.publish(head, state)
+    if command != "block" or info["status"] != "red":
+        raise Unavailable(f"Refusing {command}. Current check status is {info['status']}")
+    finding = "Required GitHub checks at " + head + ": " + json.dumps(
+        {row["name"]: row["result"] for row in info["checks"] if row["result"] != "success"},
+        sort_keys=True)
+    if integration.abandon_findings_conflict(active / "review", finding):
+        raise Unavailable("Existing PATCH-FINDINGS.md belongs to another review")
+    candidate.retire()
+    reviewed(repo, state, head)
+    integration.write_abandon_integration_findings(active, finding)
+    pipeline_state.transition_state(
+        repo, expected={"phase": "ship", "status": "active", "branch": state.branch, "archive": None},
+        changes={"status": "blocked"}, event="required GitHub checks failed. Owner chose patch planning")
+    return dict(info, status="blocked")
+
+
+def run(repo, command, expected=None):
+    try:
+        return execute(repo, command, expected)
+    except (Unavailable, check_handoffs.HandoffError) as error:
+        return dict(status="unknown", reason=str(error))
+    except FileNotFoundError:
+        return dict(status="unknown", reason="Missing gh, Git or review files")
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
+        return dict(status="unknown", reason="Cannot verify GitHub or local state. Check gh, origin and review data.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("status", "publish", "retire", "block"))
+    parser.add_argument("--repo", type=Path, required=True)
+    parser.add_argument("--owner-approved-head")
+    args = parser.parse_args()
+    result = run(args.repo, args.command, args.owner_approved_head)
+    print(json.dumps(result))
+    return int(args.command != "status" and result["status"] == "unknown")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

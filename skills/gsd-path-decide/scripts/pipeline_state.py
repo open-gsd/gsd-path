@@ -915,7 +915,7 @@ _OWN_SKILL_FILES = frozenset([
     *(f"scripts/{name}.py" for name in (
         "_common archive_milestone bootstrap_repository build_recovery build_state check_docs_audit "
         "check_handoffs check_task_briefs check_update core_hook_gate core_hook_settings detect_project "
-        "discussion_records discussion_validate dispatch_driver factory_status git_guard integration isolation "
+        "discussion_records discussion_validate dispatch_driver factory_status forge_checks git_guard integration isolation "
         "jev_review lean_verification loop_run members migrate_core model_policy path_config pipeline_diagnose "
         "pipeline_git pipeline_state pipeline_undo program promote_lookahead review_findings review_panel roadmap "
         "state_checkpoint state_promote status_runtime task_context token_budget workflow_run worktree_paths").split()),
