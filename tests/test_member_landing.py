@@ -58,6 +58,8 @@ class MemberLandingTests(unittest.TestCase):
         default = getattr(self, "member_default", "main")
         git(self.member, "init", "-q", "-b", default)
         (self.member / "app.py").write_bytes(getattr(self, "initial_app", b"v1\n"))
+        if hasattr(self, "initial_helper"):
+            (self.member / "helper.py").write_bytes(self.initial_helper)
         git(self.member, "add", "-A")
         git(self.member, "commit", "-q", "-m", "init")
         git(self.member, "remote", "add", "origin", "https://github.com/acme/web.git")
@@ -590,7 +592,8 @@ class MemberLandingTests(unittest.TestCase):
 
 class MemberUpstreamTests(unittest.TestCase):
     initial_app = b"".join(f"line {i}\n".encode() for i in range(1, 101))
-    task_contract = TASK.replace("  - app.py", "  - app.py\n  - src")
+    initial_helper = initial_app.replace(b"line", b"helper")
+    task_contract = TASK.replace("  - app.py", "  - app.py\n  - helper.py\n  - src")
     setUp = MemberLandingTests.setUp
     tearDown = MemberLandingTests.tearDown
     edit = MemberLandingTests.edit
@@ -684,10 +687,16 @@ class MemberUpstreamTests(unittest.TestCase):
         self.merge("T001.*app.py.*src/nested/new.py")
 
     def test_upstream_edit_follows_landed_rename(self):
+        git(self.member, "config", "diff.renameLimit", "1")
+        git(self.member, "config", "merge.renameLimit", "1000")
         (self.sidecar / "src").mkdir()
-        (self.sidecar / "app.py").rename(self.sidecar / "src/service.py")
+        service = self.initial_app.replace(b"line 50\n", b"service\n")
+        (self.sidecar / "app.py").unlink()
+        (self.sidecar / "helper.py").unlink()
+        (self.sidecar / "src/service.py").write_bytes(service)
+        (self.sidecar / "src/tools.py").write_bytes(self.initial_helper.replace(b"helper 50\n", b"tools\n"))
         first = self.land()
-        task = self.prepare_second_task("src/service.py", self.initial_app.replace(b"line 100\n", b"task\n"))
+        task = self.prepare_second_task("src/service.py", service.replace(b"line 100\n", b"task\n"))
         self.advance("app.py", self.initial_app.replace(b"line 1\n", b"upstream\n"))
         self.merge("T002.*src/service.py")
         isolation.land_member(self.coordinator, "web", "T002", "Add config", task, self.second_base, first["landing"])

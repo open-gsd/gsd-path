@@ -1970,7 +1970,7 @@ def merge_member_upstream(coordinator: Path, member: str) -> Dict[str, object]:
                                  + ", ".join(paths))
         upstream_paths = _tree_delta(checkout, previous, upstream)
         changed = list(upstream_paths)
-        renames = git_text(checkout, "diff", "--find-renames", "--diff-filter=R", "--name-status",
+        renames = git_text(checkout, "diff", "--find-renames", "-l0", "--diff-filter=R", "--name-status",
                            "-z", previous, before, "--").split("\0")
         changed.extend(new for old, new in zip(renames[1::3], renames[2::3]) if old in upstream_paths)
         authorizations = set(git_output(checkout, "for-each-ref", "--format=%(refname)",
