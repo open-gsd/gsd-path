@@ -68,11 +68,16 @@ def prepare_uncommitted_archive(
     shipped: bool = False,
     edit_prepared_prefix: bool = False,
     no_terminal_newline: bool = False,
+    pull_request: bool = False,
 ) -> tuple[str, str, str]:
     project = repo / ".project"
     intent = project / "intent"
     intent.mkdir(parents=True)
     head_state = state_text(phase="ship", status="active")
+    if pull_request:
+        head_state = head_state.replace(
+            "archive: null", "archive: null\nintegration_default: pull-request\nintegration: pull-request"
+        )
     if no_terminal_newline:
         head_state = head_state.rstrip("\n")
     state_path = project / "STATE.md"
@@ -162,6 +167,30 @@ def discussion_text(follow_up: str = "required") -> tuple[str, str]:
 
 
 class PipelineUndoTests(unittest.TestCase):
+    def test_apply_retires_candidate_before_undo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_repo(Path(tmp))
+            head, archive, _ = prepare_uncommitted_archive(repo, pull_request=True)
+            auth = "refs/gsd-path/authorizations/demo/push/refs/heads/gsd-path-candidate/M001"
+            run_git(repo, "update-ref", auth, head)
+            with mock.patch("scripts.forge_checks.run", return_value={"status": "unknown"}) as retire:
+                target = pipeline_undo.preview(repo)["target"]
+                retire.assert_not_called()
+                self.assertIn(head, " ".join(target["effects"]))
+                with self.assertRaisesRegex(pipeline_undo.UndoError, "candidate"):
+                    pipeline_undo.apply_undo(repo, "uncommitted-archive", head)
+                retire.assert_called_once_with(repo.resolve(), "retire")
+                self.assertTrue((repo / archive).is_dir())
+                self.assertIsNone(pipeline_undo.pending_transaction(repo))
+
+                def cleaned(*args):
+                    run_git(repo, "update-ref", "-d", auth, head)
+                    return {"status": "retired"}
+
+                retire.side_effect = cleaned
+                pipeline_undo.apply_undo(repo, "uncommitted-archive", head)
+                self.assertFalse((repo / archive).exists())
+
     def test_preview_and_apply_plan_checkpoint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = init_repo(Path(tmp))

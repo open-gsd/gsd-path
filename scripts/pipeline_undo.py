@@ -1058,6 +1058,14 @@ def preview(repo: Path) -> dict[str, object]:
                 "blocked": [],
             }
     state, _, path = load_state(resolved)
+    if (transaction is None and target.get("kind") not in (None, "lookahead")
+            and state.integration == "pull-request"):
+        branch = str(state.branch).replace("gsd-path/", "gsd-path-candidate/", 1)
+        auth = f"refs/gsd-path/authorizations/{state.project}/push/refs/heads/{branch}"
+        candidate = _optional_rev(resolved, auth)
+        if candidate:
+            target["candidate"] = candidate
+            target["effects"].append(f"close the temporary draft and retire {branch} at {candidate}")
     return {
         "schema": UNDO_SCHEMA,
         "status": "preview",
@@ -1145,6 +1153,22 @@ def apply_undo(repo: Path, kind: str, expected_head: str) -> dict[str, object]:
     head = _optional_rev(resolved, "HEAD")
     if head != expected_head:
         raise UndoError("HEAD moved after preview; rerun preview")
+
+    if target.get("candidate"):
+        try:
+            if archive_milestone.__package__:
+                from scripts import forge_checks
+            else:
+                import forge_checks
+        except ImportError as error:
+            raise UndoError("Use the bundled undo helper to retire the ship candidate") from error
+        result = forge_checks.run(resolved, "retire")
+        if result["status"] != "retired":
+            raise UndoError("Could not retire the ship candidate. Retry cleanup before undo.")
+        target.pop("candidate")
+        target["effects"].pop()
+        if preview(resolved)["target"] != target:
+            raise UndoError("Undo target changed during candidate cleanup. Rerun preview.")
 
     if kind == "checkpoint":
         parent = target["parent"]
