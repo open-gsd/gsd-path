@@ -128,7 +128,7 @@
   "test_review_fingerprint.py": 400.0,
   "test_review_panel.py": 0.0,
   "test_review_repairs.py": 251.9,
-  "test_review_started.py": 450.0,
+  "test_review_started.py": 700.0,
   "test_reviewed_head_covers.py": 3.5,
   "test_router_contract.py": 3.7,
   "test_runtime_lifecycle.py": 87.8,

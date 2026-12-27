@@ -104,6 +104,7 @@ _RUNTIME_ACTIVATION_ORDER = (
     "model_policy",
 )
 RECOVERY_BLOCKED = "recovery blocked"
+REPORT_LIMIT = 1024 * 1024  # bytes; a real review has some ten thousand
 LEFTOVER_ISOLATE = "task {} is landed; remove its leftover isolate: {}"
 # The stops the build contract answers with build/blocked when the round raises them (steps 1 and 2);
 # the same stops from review, panel, or skeptics stay with the parent.
@@ -1584,6 +1585,25 @@ def advance(state: Dict[str, object], collect: Callable[[Dict[str, object]], Non
     return True
 
 
+def read_report(sidecar: Path, relative: str) -> bytes:
+    """The only way the driver reads the report of a child: a real file of its own sidecar, within the limit.
+
+    The two path checks are the ones of collect_artifact. They run again after
+    the read, because a process that the child left behind can swap a folder.
+    """
+
+    def checked() -> Path:
+        if isolation._is_link_like(sidecar.lstat()):
+            raise isolation.IsolationError(f"report sidecar is a link: {sidecar}")
+        root = isolation.require_directory(sidecar, "report sidecar")
+        isolation._safe_destination(root, relative)  # no link in the folders above the file
+        return isolation._real_file(root, relative, "report")
+
+    report = pipeline_state._plain_bytes(checked(), "report", REPORT_LIMIT)
+    checked()
+    return report
+
+
 def retire_sidecar(primary: Path, state: Dict[str, object]) -> None:
     """Clean and retire a collected child's sidecar; a failure stays pending for the next run."""
     sidecar = Path(str(state["worktree"]))
@@ -1775,9 +1795,12 @@ class Review:
         for key in lenses.keys() & states.keys():
             state = states[key]
             if not state.get("cleanup_complete"):
-                refused = Path(str(state["worktree"])) / relatives[key]
-                if refused.is_file():
-                    Path(str(state["_path"])).with_name("refused.md").write_bytes(refused.read_bytes())
+                try:
+                    refused = read_report(Path(str(state["worktree"])), relatives[key])
+                except (*STOP_ERRORS, OSError):
+                    pass  # no copy of a report that the check refuses; the reason is in the record
+                else:
+                    Path(str(state["_path"])).with_name("refused.md").write_bytes(refused)
                 isolation.retire(self.primary, Path(str(state["worktree"])), str(state["branch"]), True)
                 update_state(state, cleanup_complete=True, cleanup_pending=False, cleanup_error=None)
             paths[key].unlink(missing_ok=True)  # the driver's own copy, which another HEAD made useless
@@ -1816,12 +1839,17 @@ class Review:
                     return
             else:
                 try:
+                    report = read_report(sidecar, relative)
+                except (*STOP_ERRORS, OSError) as error:
+                    update_state(state, outcome="blocked", reason=str(error), helper="isolation.py")
+                    return
+                try:
                     validated = contracts.validate_wave_evidence(sidecar, self.project_dir, relative)
                 except contracts.HandoffError as error:
                     update_state(state, outcome="blocked", reason=str(error), helper="check_handoffs.py wave")
                     return
                 update_state(state, verdict=validated["verdict"], owned=validated.get("owned"), validated=True,
-                             validated_sha256=hashlib.sha256(staged.read_bytes()).hexdigest())
+                             validated_sha256=hashlib.sha256(report).hexdigest())
                 try:
                     collected = isolation.collect_artifact(self.primary, sidecar, str(state["base"]),
                                                            str(state["branch"]), relative, relative, None)
@@ -2026,12 +2054,17 @@ def collect_file(primary: Path, receipt: Dict[str, object], state: Dict[str, obj
         staged = sidecar / relative
         if staged.is_file():
             try:
+                report = read_report(sidecar, relative)
+            except (*STOP_ERRORS, OSError) as error:
+                update_state(state, outcome="blocked", reason=str(error), helper="isolation.py")
+                return
+            try:
                 fields = validate(staged)
             except review_findings.ReviewFindingsError as error:
                 update_state(state, outcome="blocked", reason=str(error), helper="review_findings.py")
                 return
             update_state(state, validated=True,
-                         validated_sha256=hashlib.sha256(staged.read_bytes()).hexdigest(), **fields)
+                         validated_sha256=hashlib.sha256(report).hexdigest(), **fields)
         else:
             canonical = primary / relative
             if (not state.get("validated") or not canonical.is_file()

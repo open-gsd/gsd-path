@@ -6,13 +6,16 @@ the same command must be the way out.
 """
 
 import json
+import os
 import shutil
 import sys
+import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from tests.test_completion_dead_ends import ARCHIVE, PROJECT_ROOT, CompletionCase, dispatch_driver, run_git
+from tests.test_completion_dead_ends import ARCHIVE, PIPELINE, PROJECT_ROOT, CompletionCase, dispatch_driver, run_git
 
 REVIEW = ".project/review/wave-{}.cycle{}{}"
 NOT_ACCEPTED = "wave 1 cycle 2 was started and has no accepted review"
@@ -33,6 +36,43 @@ ODD_REVIEWER = textwrap.dedent(
     text = staged.read_bytes().decode("utf-8")
     label = {"verdict": "Wave verdict:", "cycle": "Cycle:", "adversarial": "Lens: adversarial"}[how]
     staged.write_bytes(re.sub(rf"(?m)^({label}.*)$", r"\\1\\n\\1", text).encode("utf-8"))
+    """
+)
+
+CANARY = "CANARY outside the project"
+
+# Runs the stand-in reviewer and leaves something else than a good report at its path.
+BAD_REPORTER = textwrap.dedent(
+    """
+    import os, re, shutil, subprocess, sys
+    from pathlib import Path
+    how, outside, brief = sys.argv[1], Path(sys.argv[2]), sys.stdin.buffer.read()
+    subprocess.run([sys.executable, str(Path(__file__).with_name("fake_reviewer.py"))], input=brief, check=True)
+    report = Path(re.search(r"(?m)^Write exactly this output file: (.+)$", brief.decode("utf-8")).group(1))
+    text = report.read_bytes()
+    inside = report.parent.parent / "other"
+    if how == "normal":
+        report.write_bytes(text.replace(b"Wave verdict: pass", b"Wave verdict: pass\\nWave verdict: pass"))
+    elif how == "larger":
+        report.write_bytes(text + b"x" * 1024 * 1024)
+    elif how.startswith("linked-folder"):
+        shutil.copytree(report.parent, inside)
+        shutil.rmtree(report.parent)
+        target = outside / "review" if how.endswith("outside") else inside
+        report.parent.symlink_to(target, target_is_directory=True)
+    else:
+        report.unlink()
+    if how == "link-outside":
+        report.symlink_to(outside / "review" / report.name)
+    elif how == "link-inside":
+        inside.mkdir()
+        (inside / report.name).write_bytes(text)
+        report.symlink_to(inside / report.name)
+    elif how == "folder":
+        report.mkdir()
+        (report / "file.txt").write_bytes(text)
+    elif how == "pipe":
+        os.mkfifo(report)
     """
 )
 
@@ -245,6 +285,133 @@ class StartedReviewTests(StartedCase):
         self.move("build", "active", "build started")
         self.commit("build: start repaired milestone")
         self.assert_completes([1])
+
+    def test_repairs_and_a_started_cycle(self) -> None:
+        """Repair limits, a second recovery and an owner's ruling do not hide a started review."""
+        cause = "build blocked: wave 1: bad graph"
+        repair = ("plan", "active", "build plan repair requested")
+        review = self.root / ".project/review"
+        pair = {"wave-1.cycle1.md", "wave-1.cycle1.started.json", "wave-1.cycle2.started.json"}
+
+        def block() -> str:
+            self.move("build", "blocked", cause)
+            self.commit("build: checkpoint blocked build")
+            return self.head(self.root)
+
+        def resume(change: tuple, restored: list) -> None:
+            names = {path.name for path in review.iterdir()}
+            backup = Path(self.pipeline("prepare-build-recovery")["path"])
+            self.assertEqual({path.name for path in backup.iterdir()}, names)
+            self.edit(".project/plan/PLAN.md", change)
+            approved = self.pipeline("approve", "--kind", "plan", "--expected-head", self.head(self.root))
+            self.assertEqual(approved["recovery_reviews"]["restored"], restored)
+            self.assertEqual({path.name for path in review.iterdir()}, names if restored else set())
+            self.move("build", "active", "build started")
+            self.commit("build: start repaired milestone")
+
+        self.missed_then_refused()
+        block()
+        # The computer with the local records of the refused review is lost.
+        self.go_back(self.head(self.root))
+        self.move(*repair)
+        resume(("- max_review_cycles: 3", "- max_review_cycles: 4"), [1])
+        self.assertEqual({path.name for path in review.iterdir()}, pair)
+        self.assert_refused(NOT_ACCEPTED)
+
+        # The second recovery has a review that was refused again after the first one.
+        self.reason(self.odd_review("verdict", cycle=2, verdict="blocked"))
+        block()
+        moved = self.cli(PIPELINE, "transition", "--expect-phase", "build", "--expect-status", "blocked",
+                         "--expect-branch", "gsd-path/M001", "--expect-archive", "null",
+                         "--set-phase", "plan", "--set-status", "active", "--event", repair[2])
+        self.assertIn("settle dispatch records before recovery", moved.stderr)
+        # The same review command settles it, also while the build is blocked.
+        self.assertEqual(self.review(self.root, "--wait", "60", cycle=2, verdict="blocked")["status"], "blocked")
+        self.commit("build: record wave 1 cycle 2 review")
+        self.move(*repair)
+        resume(("- max_review_cycles: 4", "- max_review_cycles: 5"), [1])
+        self.assertEqual({path.name for path in review.iterdir()}, pair | {"wave-1.cycle2.md"})
+        self.assert_refused("wave 1 is still unfinished")
+
+        # The commits of the reviews between the repairs do not reset or spend the count.
+        head = block()
+        self.assertIn("two repairs for the same fault", self.pipeline("route")["route"]["reason"])
+        self.pipeline("renew-repair", "--expected-head", head, "--ruling", "Yes, try the graph once more.")
+        resume(("- review_panel: off", "- review_panel: off\n- finding_skeptics: off"), [])
+        self.follow(self.assert_refused("wave 1 has no review cycle"))
+        self.assert_completes([1])
+
+
+class ReportCopyTests(StartedCase):
+    """A retry keeps a copy of the refused report, and reads nothing but that report for it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.outside = Path(temporary.name).resolve()
+        (self.outside / "review").mkdir()
+        self.secret = self.outside / "review/wave-1.cycle1.md"
+        self.secret.write_text(CANARY, encoding="utf-8")
+        try:
+            (self.outside / "probe").symlink_to(self.secret)
+            self.links = True
+        except OSError:
+            self.links = False
+
+    def test_only_a_real_report_is_copied(self) -> None:
+        self.fixture(self.root)
+        (self.root / "bad_reporter.py").write_bytes(BAD_REPORTER.encode("utf-8"))
+        self.commit("a reviewer with bad files")
+        self.land()
+        landed = self.head(self.root)
+        cases = {"normal": "exactly one `Wave verdict:` line", "larger": "report exceeds", "folder": "no review file",
+                 "missing": "no review file"}
+        if self.links:
+            cases.update({"link outside": "not a real file", "link inside": "not a real file",
+                          "linked folder outside": "symlink parent", "linked folder inside": "symlink parent"})
+        if hasattr(os, "mkfifo"):
+            cases["pipe"] = "no review file"
+        for name, reason in cases.items():
+            with self.subTest(name):
+                self.go_back(landed)
+                command = f"{sys.executable} {self.root / 'bad_reporter.py'} {name.replace(' ', '-')} {self.outside}"
+                refused = self.review(self.root, "--wait", "60", "--child-command", command)
+                self.passed()
+                records = dispatch_driver.records_root(self.root) / "reviews"
+                copies = [path.read_text(encoding="utf-8") for path in records.rglob("refused.md")]
+                self.assertEqual([text.count("Wave verdict:") for text in copies], [2] if name == "normal" else [])
+                self.assertFalse([path for path in records.rglob("*")
+                                  if path.is_file() and CANARY in path.read_text(encoding="utf-8", errors="replace")])
+                self.assertEqual(self.secret.read_text(encoding="utf-8"), CANARY)
+                self.assertIn(reason, self.reason(refused))
+
+    def test_report_swapped_after_the_check(self) -> None:
+        if not self.links:
+            self.skipTest("this computer makes no links")
+        check = dispatch_driver.isolation._real_file
+        for name in ("file", "folder", "sidecar"):
+            with self.subTest(name):
+                sidecar = self.outside / f"sidecar-{name}"
+                report = sidecar / REVIEW.format(1, 1, ".md")
+                report.parent.mkdir(parents=True)
+                report.write_bytes(b"real\n")
+                self.assertEqual(dispatch_driver.read_report(sidecar, REVIEW.format(1, 1, ".md")), b"real\n")
+                other = self.outside / f"other-{name}"
+                shutil.copytree(sidecar, other)
+                (other / REVIEW.format(1, 1, ".md")).write_text(CANARY, encoding="utf-8")
+                path = {"file": report, "folder": report.parent, "sidecar": sidecar}[name]
+
+                def swap(*arguments):
+                    checked = check(*arguments)
+                    if not path.is_symlink():
+                        path.rename(self.outside / f"old-{name}")
+                        path.symlink_to(other / path.relative_to(sidecar), target_is_directory=name != "file")
+                    return checked
+
+                with mock.patch.object(dispatch_driver.isolation, "_real_file", swap):
+                    with self.assertRaises(dispatch_driver.STOP_ERRORS):
+                        dispatch_driver.read_report(sidecar, REVIEW.format(1, 1, ".md"))
 
 
 class PinnedGateTests(StartedCase):
