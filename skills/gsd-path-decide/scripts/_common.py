@@ -27,7 +27,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import BinaryIO, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import BinaryIO, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 
 # Chosen by what imports, not os.name, so tests can emulate Windows on POSIX.
@@ -557,6 +557,247 @@ def _patch_ids(repo: Path, commits: Sequence[str]) -> list[Optional[str]]:
         raise ValueError("could not compute patch ids")
     by_commit = {commit: patch for patch, commit in (line.split() for line in ids.stdout.splitlines())}
     return [by_commit.get(commit) for commit in commits]
+
+
+ADOPTED_LANDING_MODE = "adopted-landing"
+ACCEPTED_CHANGE = "Accepted: "
+
+
+def _git_value(repo: Path, *arguments: str) -> Optional[str]:
+    result = run_git(repo, *arguments)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+@contextlib.contextmanager
+def _plain_git(repo: Path) -> Iterator[Callable[..., List[str]]]:
+    """Git in a throwaway repository on the objects of `repo`.
+
+    No settings, attributes or merge drivers of the user or the project apply
+    there, so a merge has one answer everywhere, and `repo` is not written to.
+    A call returns the fields of its -z output, or raises ValueError.
+    """
+    objects = _git_value(repo, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+    if objects is None:
+        raise ValueError(f"Git cannot read {repo}")
+    with tempfile.TemporaryDirectory(prefix="gsd-path-landing-") as directory:
+        plain = Path(directory)
+        (plain / "objects" / "info").mkdir(parents=True)
+        (plain / "refs").mkdir()
+        for name, text in (
+            ("HEAD", "ref: refs/heads/none\n"),
+            ("config", "[core]\n\trepositoryformatversion = 0\n\tbare = true\n\tattributesFile = /dev/null\n"),
+            ("empty", ""),
+            ("objects/info/alternates", f"{objects}\n"),
+        ):
+            (plain / name).write_bytes(text.encode("utf-8", "surrogateescape"))
+        env = {key: value for key, value in git_environment().items()
+               if not key.startswith(("GIT_CONFIG", "GIT_ATTR"))}
+        env.update(GIT_DIR=str(plain), GIT_CONFIG_GLOBAL=str(plain / "empty"),
+                   GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1")
+
+        def git(*arguments: str, codes: Sequence[int] = (0,), input: Optional[str] = None) -> List[str]:
+            done = run_git(plain, *arguments, input=input, env=env)
+            if done.returncode not in codes:
+                raise ValueError("Git could not make the merge that proves the landing; it needs Git 2.38 or "
+                                 f"later and a complete clone: {done.stderr.strip() or 'no output'}")
+            return done.stdout.split("\0")[:-1]
+        yield git
+
+
+def _merge_again(git: Callable[..., List[str]], base: str, theirs: str, landing: str, tip: str,
+                 touched: Set[str]) -> List[Dict[str, str]]:
+    """Merge the tree `theirs` into the trees `landing` and `tip`, all without their .project.
+
+    Returns for both the files that a person is asked about, with what it holds
+    there: mode, type and object, or "absent". Only a file that stands under this
+    name in `theirs`, and that is not in `touched`, is not asked about.
+    """
+    refs = ("base", "theirs", "landing", "tip")
+    git("fast-import", "--quiet", "--force", input="".join(
+        f"commit refs/heads/{ref}\nmark :{mark}\ncommitter Path <path> 0 +0000\ndata 0\n"
+        + ("from :1\n" if mark > 1 else "") + f'M 040000 {tree} ""\nD .project\n\n'
+        for mark, (ref, tree) in enumerate(zip(refs, (base, theirs, landing, tip)), 1)))
+
+    def asked(target: str) -> Dict[str, str]:
+        merged, *named = git("merge-tree", "--write-tree", "-z", "--name-only", "--no-messages",
+                             target, "theirs", codes=(0, 1))
+        named += git("diff-tree", "-r", "-z", "--name-only", "--no-renames", target, merged)
+        if not named:
+            return {}
+        shipped = set(git("ls-tree", "-r", "-z", "--name-only", "theirs"))
+        # -t: a folder that stands where the milestone had a file is held as that folder.
+        now = dict(row.split("\t", 1)[::-1] for row in git("ls-tree", "-r", "-t", "-z", target))
+        # A file of the milestone that is gone under its name: its work may stand anywhere.
+        gone = touched & shipped - set(git("ls-tree", "-r", "-z", "--name-only", target))
+        asks = gone | {path for path in named if gone or path not in shipped or path in touched}
+        # Git names a file that meets a folder "<path>~<side>"; the person decides about <path>.
+        return {path: now.get(path, "absent") for path in sorted(
+            path if path in now or path in shipped else path.rpartition("~")[0] or path for path in asks)}
+    return [asked("landing"), asked("tip")]
+
+
+def _touched(git: Callable[..., List[str]], rows: Sequence[Sequence[str]], line: Set[str]) -> Set[str]:
+    """Every path that the milestone changed itself, from its commits with their parents, newest first.
+
+    A merge of the default branch's own `line` counts only where it differs from
+    both sides, unless it takes a file of the milestone away; any other commit
+    counts with everything it brings in.
+    """
+    syncs = {row[0]: row[1] for row in rows if len(row) == 3 and row[2] in line}
+    touched = set(git(
+        "diff-tree", "--stdin", "-r", "-c", "-z", "--name-only", "--no-commit-id", "--no-renames",
+        input="".join(" ".join(row[:1] if row[0] in syncs else row[:2]) + "\n" for row in rows)))
+    for commit, before in reversed(list(syncs.items())):
+        # A sync that takes a file of the milestone away may have moved its work anywhere.
+        gone = git("diff-tree", "-r", "-z", "--name-only", "--no-renames", "--diff-filter=D", before, commit)
+        if touched & set(gone):
+            touched |= set(git("diff-tree", "-r", "-z", "--name-only", "--no-renames", before, commit))
+    return touched
+
+
+def _state_field(repo: Path, commit: str, name: str) -> Optional[str]:
+    text = _git_value(repo, "show", f"{commit}:.project/STATE.md") or ""
+    match = re.search(rf"(?m)^{name}: (\S+)\r?$", text)
+    return match.group(1) if match else None
+
+
+def landed_changes(repo: Path, ship: str, landing: str, tip: str, accept: Sequence[str] = ()) -> List[str]:
+    """Prove that the milestone's work is in `landing` and still in `tip` (#617, #605).
+
+    The work is in a commit when merging `ship` into it once more, from the
+    commit where the milestone branch left the default branch, changes no file
+    that the milestone touched and has no conflict in one.
+
+    A named file passes only when a person accepted what the commit holds, in
+    `accept` or in the published milestone tag. Returns the tag lines, or raises ValueError.
+    """
+    line = (_git_value(repo, "rev-list", "--first-parent", tip) or "").split()
+    if landing not in line:
+        raise ValueError(f"{landing} is not on the default branch first-parent history; "
+                         "name a commit of that line")
+    if run_git(repo, "merge-base", "--is-ancestor", ship, landing).returncode != 0 and run_git(
+            repo, "diff-tree", "--quiet", ship, landing, "--", ".project").returncode != 0:
+        raise ValueError(f"{landing} does not hold .project as shipped")
+    known = set(line[line.index(landing):])
+    branch = _state_field(repo, ship, "branch")
+    rows = [row.split() for row in (
+        _git_value(repo, "rev-list", "--first-parent", "--parents", ship) or "").splitlines()]
+    start = next((number for number, row in enumerate(rows)
+                  if row[0] in known and _state_field(repo, row[0], "branch") != branch), None)
+    if branch is None or start is None:
+        raise ValueError("the commit where the milestone branch left the default branch is not known")
+    trees = (_git_value(repo, "rev-parse", *(
+        f"{commit}^{{tree}}" for commit in (rows[start][0], ship, landing, tip))) or "").split()
+    if len(trees) != 4:
+        raise ValueError("Git cannot read the commits of the milestone")
+    with _plain_git(repo) as git:
+        missing, changed = _merge_again(git, *trees, _touched(git, rows[:start], set(line)))
+    changed = {path: held for path, held in changed.items() if missing.get(path) != held}
+    unknown = sorted(set(accept) - {*missing, *changed})
+    if unknown:
+        raise ValueError(f"--accept-later names files that need no decision: {_path_list(unknown)}")
+    recorded = accepted_changes(repo, f"refs/remotes/origin/tags/{_milestone_tag(repo, ship)}") if (
+        missing or changed) else []
+    lines, refused = [], ""
+    for label, files in ((f"Not in the landing {landing}", missing), ("Changed later", changed)):
+        own = [f"{ACCEPTED_CHANGE}{held} {json.dumps(path)}" for path, held in files.items()]
+        asked = [path for path, entry in zip(files, own) if path not in accept and entry not in recorded]
+        lines += own
+        refused += f"{label}: {_path_list(asked)}. " if asked else ""
+    if refused:
+        raise ValueError(
+            f"the default branch does not hold these files as the milestone left them. {refused}"
+            "Put lost work back there and rerun the same command; when the landing lacks a file, with "
+            "--adopt-landed and the default-branch commit that holds everything. If a file is right as it is, "
+            "a person decides that, not the agent: rerun with --accept-later <path> for each such file")
+    return lines
+
+
+def landed_changes_problem(repo: Path, ship: str, landing: str, tip: str) -> Optional[str]:
+    """Why `landed_changes` does not prove the landing, else None."""
+    try:
+        landed_changes(repo, ship, landing, tip)
+    except ValueError as error:
+        return str(error)
+    return None
+
+
+def _path_list(paths: Sequence[str]) -> str:
+    return ", ".join(paths[:20]) + (f" and {len(paths) - 20} more" if len(paths) > 20 else "")
+
+
+def _milestone_tag(repo: Path, ship: str) -> Optional[str]:
+    if re.fullmatch(r"[0-9a-f]{40}", ship) is None:
+        return None
+    body = _git_value(repo, "show", "-s", "--format=%B", ship) or ""
+    archive = re.search(r"(?m)^Archive: \.project/archive/([0-9a-z-]+)$", body)
+    return f"milestone/{archive.group(1)}" if archive else None
+
+
+def _tag_lines(repo: Path, ref: str) -> List[str]:
+    if _git_value(repo, "cat-file", "-t", ref) != "tag":
+        return []
+    return (_git_value(repo, "for-each-ref", "--format=%(contents)", ref) or "").splitlines()
+
+
+def accepted_changes(repo: Path, ref: str) -> List[str]:
+    """The later changes that a person accepted, as the milestone tag `ref` records them."""
+    return [line for line in _tag_lines(repo, ref) if line.startswith(ACCEPTED_CHANGE)]
+
+
+def adopted_landing(repo: Path, ship: str) -> Optional[str]:
+    """The landing the milestone tag of `ship` records as adopted; a claim, not a proof."""
+    tag = f"refs/tags/{_milestone_tag(repo, ship)}"
+    landing = _git_value(repo, "rev-parse", "--verify", "--quiet", f"{tag}^{{commit}}")
+    claimed = {f"Mode: {ADOPTED_LANDING_MODE}", f"Ship: {ship}", f"Landing: {landing}"}
+    return landing if landing and claimed <= set(_tag_lines(repo, tag)) else None
+
+
+def landing_needs_proof(repo: Path, ship: str, landing: str) -> bool:
+    """Whether a pull-request landing is adopted or an updated head, not the ship commit merged as it was."""
+    if _state_field(repo, ship, "integration") != "pull-request":
+        return False
+    parents = (_git_value(repo, "rev-list", "--parents", "-n", "1", landing) or "").split()[1:]
+    return adopted_landing(repo, ship) is not None or (len(parents) == 2 and parents[1] != ship)
+
+
+def updated_head_problem(repo: Path, ship: str, head: str, default: str) -> Optional[str]:
+    """Why `head` is more than `ship` plus clean merges of the default branch (#605).
+
+    Each merge is made again, and its tree must be the same, so a hand-made
+    resolution or an extra edit inside the merge does not pass.
+    """
+    if head == ship:
+        return None
+    walked = run_git(repo, "rev-list", "--first-parent", "--parents", f"{ship}..{head}")
+    rows = [line.split() for line in walked.stdout.splitlines()]
+    if walked.returncode != 0 or not rows:
+        return f"{head} is not available or does not follow the ship commit"
+    for commit, *parents in rows:
+        if len(parents) != 2:
+            paths = (_git_value(repo, "diff-tree", "-r", "--no-commit-id", "--name-only",
+                                "--no-renames", commit) or "").splitlines()
+            return f"{commit} adds work after the ship commit: {_path_list(paths) or 'no files'}"
+        if run_git(repo, "merge-base", "--is-ancestor", parents[1], default).returncode != 0:
+            return f"{commit} merges work that is not on the default branch"
+        try:
+            with _plain_git(repo) as git:
+                again = git("merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", *parents, codes=(0, 1))
+        except ValueError as error:
+            return str(error)
+        if again != [_git_value(repo, "rev-parse", f"{commit}^{{tree}}")]:
+            return f"the merge {commit} is not the clean merge of its parents"
+    if rows[-1][1] != ship:
+        return f"{head} does not follow the ship commit"
+    return None
+
+
+def merge_landing_problem(repo: Path, ship: str, landing: str) -> Optional[str]:
+    """Why `landing` is not a two-parent merge of `ship` or of its updated head, else None."""
+    parents = (_git_value(repo, "rev-list", "--parents", "-n", "1", landing) or "").split()[1:]
+    if len(parents) != 2:
+        return "the landing is not a two-parent merge"
+    return updated_head_problem(repo, ship, parents[1], parents[0])
 
 
 def rebase_landing_problem(repo: Path, ship: str, landing: str) -> Optional[str]:

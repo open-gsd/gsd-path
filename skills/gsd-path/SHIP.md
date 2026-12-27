@@ -411,8 +411,14 @@ The persisted `STATE.archive` field is the transaction identity.
      when `main` did not move). It then writes and pushes the annotated
      milestone tag containing the PR URL, ship SHA, and landing SHA. A
      milestone that was rebase-merged before this support existed recovers by
-     rerunning ship. A closed unmerged PR, squash, merge queue, moved
-     head, duplicate PR, or non-GitHub.com origin blocks. The remote bound
+     rerunning ship. GitHub's "Update branch" is allowed before the merge: the
+     PR head may be the ship commit plus merges of `main`, when the helper makes
+     each merge again and gets the same tree (Git 2.38 or later), and the
+     landing passes the proof below. Any other
+     commit after the ship commit blocks, and the message names its files. A
+     closed unmerged PR, squash, merge queue, duplicate PR, or non-GitHub.com
+     origin blocks. Reopen a closed PR to merge it or to run
+     `abandon-integration`. The remote bound
      branch may be absent after a valid merge because GitHub may auto-delete it.
    - `external-landing` is for an origin where Path cannot open the review
      itself, such as GitLab, Gitea, or GitHub Enterprise Server. It needs no
@@ -430,6 +436,44 @@ The persisted `STATE.archive` field is the transaction identity.
      then writes and pushes the annotated milestone tag containing the ship
      SHA and landing SHA. A squash, rebase, fast-forward, or different merge
      message blocks.
+
+   A `pull-request` milestone whose work reached `main` in another way than
+   its pull request (split or squash merges, or a request that was closed, or
+   merged with later commits in it) needs the user's explicit ruling. Show them
+   `git diff --stat <ship commit> <default-branch commit>`, then run
+   `python3 <absolute archive_milestone.py> integrate --repo <root> --slug <STATE.milestone> --adopt-landed <default-branch SHA>`.
+   The ruling chooses the commit; it does not replace the proof. The named
+   commit must be on `main`'s first-parent history and hold the shipped `.project`.
+
+   The proof for an adopted landing and for an updated PR: Git merges the ship
+   commit once more into the landing, with the commit where the milestone branch
+   left `main` as merge base. When that merge changes no file and no mode and has
+   no conflict, the work is there. The current `main` must pass the same test.
+   Every file that Git names is asked about, except one that stands under this
+   name in the ship commit and that the milestone did not touch. When a file that
+   the milestone touched and shipped is gone under its name, nothing is excepted
+   and the gone file is asked about too. The milestone touched what its own
+   commits changed; a merge of `main` counts only where it differs from both
+   sides, unless it takes a file of the milestone away, then everything it brings
+   counts. The proof runs at `integrate`,
+   `validate-integrated`, `bind-next`, and handoff recovery; the tag is only the
+   record. A refusal has two lists. `Not in the landing`: the named commit lacks
+   the work. `Changed later`: `main` took it back, or rewrote it on or next to
+   the milestone's lines; any later edit of a file that the milestone added, and
+   of upstream's part in a file that both changed, counts too. Show the user
+   `git diff <ship commit> <landing> -- <path>` for the first list and
+   `git diff <landing> origin/main -- <path>` for the second, and ask for each
+   file: put the work back (recommended when it was lost), or keep what `main`
+   has. When the landing lacks a file, land it and adopt the commit that holds
+   everything. Only the user may decide to keep what `main` has; never decide
+   this yourself. Then rerun the same `integrate` with `--accept-later <path>`,
+   once for each file of either list. The milestone tag records the accepted
+   content and mode; another change of that file asks again. The published tag
+   is replaced only when it is still the one that the proof looked at.
+   Adoption makes no merge and publishes only an `adopted-landing` tag. It needs
+   the ship commit on origin's bound branch, or in `main`, and no open milestone
+   PR. After an interruption, rerun the same command with the same SHA. `bind-next` keeps the previous bound branch when `main`
+   does not contain the ship commit, because no other ref reaches it.
 
    A passing run returns the same proof exposed by `validate-integrated`.
    A non-zero result blocks; rerun the exact `integrate` command to resume a
