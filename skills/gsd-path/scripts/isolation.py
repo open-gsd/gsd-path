@@ -1970,9 +1970,14 @@ def merge_member_upstream(coordinator: Path, member: str) -> Dict[str, object]:
                                  + ", ".join(paths))
         upstream_paths = _tree_delta(checkout, previous, upstream)
         changed = list(upstream_paths)
-        renames = git_text(checkout, "diff", "--find-renames", "-l0", "--diff-filter=R", "--name-status",
-                           "-z", previous, before, "--").split("\0")
+        rename_diff = ("diff", "--find-renames", "-l0", "--diff-filter=R", "--name-status", "-z", previous)
+        renames = git_text(checkout, *rename_diff, before, "--").split("\0")
         changed.extend(new for old, new in zip(renames[1::3], renames[2::3]) if old in upstream_paths)
+        sources = git_text(checkout, *rename_diff, upstream, "--").split("\0")[1::3]
+        parents = {str(parent) for source in sources for parent in PurePosixPath(source).parents if parent.parts}
+        if parents:
+            directories = git_text(checkout, "ls-tree", "-r", "-d", "--name-only", "-z", upstream).split("\0")
+            changed.extend(parents.difference(directories))
         authorizations = set(git_output(checkout, "for-each-ref", "--format=%(refname)",
                                         TASK_AUTHORIZATION_PREFIX).splitlines())
         retained = {

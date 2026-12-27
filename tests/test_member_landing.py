@@ -696,10 +696,27 @@ class MemberUpstreamTests(unittest.TestCase):
         git(self.member, "mv", "src/old", "src/new")
         git(self.member, "commit", "-qm", "move directory")
         git(self.member, "update-ref", "refs/remotes/origin/main", "HEAD")
-        self.merge("conflict.*local.py")
+        self.merge("T002.*src/old/local.py.*land or end")
         self.assertEqual(git(self.member, "config", "merge.directoryRenames"), "true")
         isolation.land_member(self.coordinator, "web", "T002", "Add config", task, self.second_base, first["landing"])
         self.assertEqual(git(self.bound, "show", "HEAD:src/old/local.py"), "second")
+        self.assertEqual(self.verdicts(), {"T001": "recovered", "T002": "recovered"})
+
+    def test_upstream_directory_move_protects_sidecar_only_addition(self):
+        git(self.member, "config", "merge.directoryRenames", "true")
+        self.edit()
+        self.land()
+        task = self.prepare_second_task("src/old/local.py")
+        git(self.member, "mv", "src/old", "src/new")
+        git(self.member, "commit", "-qm", "move directory")
+        git(self.member, "update-ref", "refs/remotes/origin/main", "HEAD")
+        self.merge("T002.*src/old/local.py.*land or end")
+        (self.member / "src/old").mkdir()
+        self.advance("src/old/remaining.py")
+        merged = self.merge()
+        self.assertEqual(merged["state"], "merged")
+        isolation.land_member(self.coordinator, "web", "T002", "Add config", task, self.second_base, merged["was"])
+        self.assertEqual(git(self.bound, "show", "HEAD:src/old/local.py"), "added")
         self.assertEqual(self.verdicts(), {"T001": "recovered", "T002": "recovered"})
 
     def test_landed_directory_move_does_not_relocate_upstream_addition(self):
