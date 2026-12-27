@@ -2476,7 +2476,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     raise ArchiveError(f"--adopt-landed expects a 40-hex SHA, got {adopt_landed!r}")
             accept_landing = targets.get("")
             result = integration.integrate(
-                arguments.repo, arguments.slug, adopt_bound, adopt_landed, arguments.accept_later, accept_landing
+                arguments.repo, arguments.slug, adopt_bound, adopt_landed, arguments.accept_later,
+                accept_auto_merge=accept_landing,
             )
         else:
             result = validate(arguments.repo)
