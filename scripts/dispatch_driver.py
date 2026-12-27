@@ -1795,12 +1795,6 @@ class Review:
         for key in lenses.keys() & states.keys():
             state = states[key]
             if not state.get("cleanup_complete"):
-                try:
-                    refused = read_report(Path(str(state["worktree"])), relatives[key])
-                except (*STOP_ERRORS, OSError):
-                    pass  # no copy of a report that the check refuses; the reason is in the record
-                else:
-                    Path(str(state["_path"])).with_name("refused.md").write_bytes(refused)
                 isolation.retire(self.primary, Path(str(state["worktree"])), str(state["branch"]), True)
                 update_state(state, cleanup_complete=True, cleanup_pending=False, cleanup_error=None)
             paths[key].unlink(missing_ok=True)  # the driver's own copy, which another HEAD made useless

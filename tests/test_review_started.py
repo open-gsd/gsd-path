@@ -147,8 +147,6 @@ class StartedReviewTests(StartedCase):
         self.assertTrue("T001" in findings and "sc1" in findings, findings)
         brief = next((dispatch_driver.records_root(self.root) / "reviews").glob("*cycle_2/attempt-2/brief.md"))
         self.assertIn("was not accepted: wave-1.cycle2.md must have exactly one", brief.read_text(encoding="utf-8"))
-        kept = brief.parent.with_name("attempt-1") / "refused.md"
-        self.assertEqual(kept.read_text(encoding="utf-8").count("Wave verdict: blocked"), 2)
         self.commit("build: record wave 1 cycle 2 review")
         self.assert_refused("wave 1 is still unfinished")
         self.move("ship", "active", "build done; final review pending")
@@ -342,8 +340,8 @@ class StartedReviewTests(StartedCase):
         self.assert_completes([1])
 
 
-class ReportCopyTests(StartedCase):
-    """A retry keeps a copy of the refused report, and reads nothing but that report for it."""
+class RefusedReportTests(StartedCase):
+    """A refused report is never copied; its reason stays and the same command starts the reviewer again."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -359,7 +357,7 @@ class ReportCopyTests(StartedCase):
         except OSError:
             self.links = False
 
-    def test_only_a_real_report_is_copied(self) -> None:
+    def test_a_refused_report_is_never_copied(self) -> None:
         self.fixture(self.root)
         (self.root / "bad_reporter.py").write_bytes(BAD_REPORTER.encode("utf-8"))
         self.commit("a reviewer with bad files")
@@ -379,10 +377,12 @@ class ReportCopyTests(StartedCase):
                 refused = self.review(self.root, "--wait", "60", "--child-command", command)
                 self.passed()
                 records = dispatch_driver.records_root(self.root) / "reviews"
-                copies = [path.read_text(encoding="utf-8") for path in records.rglob("refused.md")]
-                self.assertEqual([text.count("Wave verdict:") for text in copies], [2] if name == "normal" else [])
-                self.assertFalse([path for path in records.rglob("*")
-                                  if path.is_file() and CANARY in path.read_text(encoding="utf-8", errors="replace")])
+                self.assertEqual(self.attempts(1), 2)
+                self.assertEqual(list(records.rglob("refused.md")), [])
+                texts = [path.read_text(encoding="utf-8", errors="replace")
+                         for path in records.rglob("*") if path.is_file()]
+                self.assertFalse([text for text in texts if CANARY in text or "# Review — wave 1, cycle 1" in text])
+                self.assertIn(reason, next(records.rglob("attempt-2/brief.md")).read_text(encoding="utf-8"))
                 self.assertEqual(self.secret.read_text(encoding="utf-8"), CANARY)
                 self.assertIn(reason, self.reason(refused))
 
