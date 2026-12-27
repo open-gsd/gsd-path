@@ -35,7 +35,7 @@ try:
     from scripts import (_common, archive_milestone, build_state, discussion_validate, isolation,
                          pipeline_state, review_findings, review_panel, workflow_run, task_context, model_policy)
     from scripts import check_handoffs as contracts
-    from scripts.pipeline_git import is_bound_branch
+    from scripts.isolation import dispatch_primary
 except ImportError:  # bundled copy inside a skill's scripts directory
     import _common
     import archive_milestone
@@ -49,7 +49,7 @@ except ImportError:  # bundled copy inside a skill's scripts directory
     import review_panel
     import workflow_run
     import model_policy
-    from pipeline_git import is_bound_branch
+    from isolation import dispatch_primary
 
 if os.name == "nt":
     import msvcrt
@@ -223,22 +223,6 @@ def attempts_used(root: Path, task_id: str) -> int:
     """Dispatches of this task in this milestone, excluding question redispatches."""
     return sum(1 for path in (root / task_id).glob("attempt-*/state.json")
                if load_state(path).get("origin") == "dispatch")
-
-
-def dispatch_primary(worktree: Path) -> Path:
-    """The bound-branch primary that owns dispatch records for a task checkout."""
-    worktree = worktree.resolve()
-    if is_bound_branch(isolation.require_attached(worktree)):
-        return worktree
-    matches = [
-        path.resolve()
-        for path, branch in isolation._registered_worktrees(worktree).items()
-        if branch and is_bound_branch(branch.removeprefix("refs/heads/"))
-    ]
-    if len(matches) != 1:
-        raise isolation.IsolationError(
-            "dispatch records require exactly one primary worktree for the bound branch")
-    return matches[0]
 
 
 def should_open_native_shell(root: Path, task_id: str, base: str) -> bool:
@@ -1089,7 +1073,7 @@ def stop(receipt: Dict[str, object], error: BaseException) -> Dict[str, object]:
 
 
 def check_worktree(checkout: Path, receipt: Optional[dict] = None) -> None:
-    result = isolation.probe_worktree(checkout)
+    result = workflow_run.host_probe(checkout)
     if receipt is not None:
         receipt["steps"].append({"script": "isolation.probe_worktree", "result": result})
     if result["status"] != "ok":

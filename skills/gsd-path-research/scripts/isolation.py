@@ -505,6 +505,22 @@ def _registered_worktrees(primary: Path) -> Dict[Path, Optional[str]]:
     return records
 
 
+def dispatch_primary(worktree: Path) -> Path:
+    """The bound-branch primary that owns dispatch records for a task checkout."""
+    worktree = worktree.resolve()
+    if is_bound_branch(require_attached(worktree)):
+        return worktree
+    matches = [
+        path.resolve()
+        for path, branch in _registered_worktrees(worktree).items()
+        if branch and is_bound_branch(branch.removeprefix("refs/heads/"))
+    ]
+    if len(matches) != 1:
+        raise IsolationError(
+            "dispatch records require exactly one primary worktree for the bound branch")
+    return matches[0]
+
+
 def _same_directory(path: Path, expected: os.stat_result) -> bool:
     try:
         current = path.lstat()
@@ -793,8 +809,12 @@ def _permission_refused(detail: str) -> bool:
     return any(marker in detail.lower() for marker in (*_PERMISSION_MARKERS, "access is denied"))
 
 
-def _worktree_leftovers(primary: Path, destination: Optional[Path] = None) -> List[str]:
-    """Describe actual Path registrations, including those whose folders Git already deleted."""
+def _abandoned_probe(name: str) -> bool:
+    match = re.fullmatch(r"probe-([0-9]{1,9})-[0-9a-f]{8}", name)
+    return bool(match and (int(match[1]) == os.getpid() or not _common.process_alive(int(match[1]))))
+
+
+def _registry_entries(primary: Path) -> Dict[Path, Path]:
     registry = common_git_dir(primary) / "worktrees"
     entries = {}
     for entry in registry.iterdir() if registry.is_dir() else ():
@@ -804,14 +824,23 @@ def _worktree_leftovers(primary: Path, destination: Optional[Path] = None) -> Li
             entries[(entry / link).resolve().parent] = entry
         except (OSError, UnicodeError):
             continue
+    return entries
+
+
+def _worktree_leftovers(primary: Path, destination: Optional[Path] = None) -> List[str]:
+    """Describe actual Path registrations, including those whose folders Git already deleted."""
+    registry = common_git_dir(primary) / "worktrees"
+    entries = _registry_entries(primary)
     leftovers = []
     records = _registered_worktrees(primary)
+    for path in entries:
+        records.setdefault(path, None)
     for path, ref in records.items():
-        if path != destination and not (ref or "").startswith(("refs/heads/gsd-path-task/",
-                                                               "refs/heads/gsd-path-verify/")):
-            continue
-        if path != destination and path.exists() and not (ref or "").startswith("refs/heads/gsd-path-verify/probe-"):
-            continue
+        if path != destination and not (path.parent.name == "verify" and _abandoned_probe(path.name)):
+            if not (ref or "").startswith(("refs/heads/gsd-path-task/", "refs/heads/gsd-path-verify/")):
+                continue
+            if path.exists() and not ref.startswith("refs/heads/gsd-path-verify/probe-"):
+                continue
         folder = "present" if os.path.lexists(path) else "missing"
         leftovers.append(f"folder {path} ({folder}), registry {entries.get(path, registry)}, "
                          f"worktree {path}, branch {ref or 'detached'}")
@@ -860,16 +889,12 @@ def probe_worktree(primary: Path) -> Dict[str, object]:
     # Don't accumulate branches on a remove-only denial. Another running command can have a live probe.
     prefix = f"refs/heads/{VERIFY_BRANCH_PREFIX}{WORKTREE_PROBE_PREFIX}"
 
-    def abandoned(name: str) -> bool:
-        match = re.fullmatch(r"probe-([0-9]{1,9})-[0-9a-f]{8}", name)
-        return bool(match and (int(match[1]) == os.getpid() or not _common.process_alive(int(match[1]))))
-
     for ref in git_output(primary, "for-each-ref", "--format=%(refname)", prefix + "*").splitlines():
-        if abandoned(ref.rsplit("/", 1)[-1]):
+        if _abandoned_probe(ref.rsplit("/", 1)[-1]):
             return refused("cleanup", f"previous probe still owns {ref}")
     # A failed add can leave an initializing registration even after Git releases its ref.
-    for path, registered in _registered_worktrees(primary).items():
-        if registered is None and path.parent.name == "verify" and abandoned(path.name):
+    for path in _registry_entries(primary):
+        if path.parent.name == "verify" and _abandoned_probe(path.name):
             return refused("cleanup", f"previous probe is still registered at {path}", path)
 
     base = current_sha(primary)
@@ -2857,7 +2882,7 @@ def reauthorize_task(repo: Path, task_id: str, reason: str) -> Dict[str, object]
         raise IsolationError(
             "--reauthorize needs dispatch_driver.py; run isolation.py from the installed build skill") from error
     try:
-        primary = dispatch_driver.dispatch_primary(repo)
+        primary = dispatch_primary(repo)
         lock = dispatch_driver.acquire_lock(primary)
     except dispatch_driver.DriverStop as error:
         raise IsolationError(str(error)) from error
@@ -6429,7 +6454,9 @@ def main(argv: Optional[Sequence[str]] = None, *, probed_checkout: Optional[Path
         if arguments.command in ("isolate-task", "isolate-verify", "activate-task", "retire", "runtime-hotfix",
                                  "isolate-member-task", "activate-member-task", "retire-member-task"):
             checkout = arguments.repo
-            if getattr(arguments, "member", None):
+            if arguments.command == "activate-task":
+                checkout = dispatch_primary(checkout)
+            elif getattr(arguments, "member", None):
                 checkout, _ = member_checkout(checkout, arguments.member)
             if checkout.resolve() != probed_checkout:
                 probe = probe_worktree(checkout)

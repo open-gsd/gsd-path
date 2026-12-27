@@ -24,6 +24,18 @@ class StepFailed(RuntimeError):
     pass
 
 
+def host_probe(checkout: Path) -> dict:
+    helper = Path(__file__).resolve().with_name("isolation.py")
+    if Path(isolation.__file__).resolve() == helper:
+        return isolation.probe_worktree(checkout)
+    completed = subprocess.run(
+        [sys.executable, "-B", str(helper), "probe-worktree", "--repo", str(checkout)],
+        capture_output=True, encoding="utf-8", errors="replace")
+    if not completed.stdout.strip():
+        raise isolation.IsolationError(completed.stderr.strip() or "worktree probe failed")
+    return json.loads(completed.stdout)
+
+
 def _table_rows(body):
     """Cells of a Markdown table's data rows (header and separator skipped)."""
     lines = [line.strip() for line in (body or "").splitlines() if line.strip().startswith("|")]
@@ -58,7 +70,7 @@ def run_workflow(repo: Path, action: str, project_dir: str, expected_head: str =
         # Only the same helper in this invocation can reuse a successful probe. Never
         # pass a skip flag to another process or substitute a different pinned runtime.
         if (script == "isolation.py" and probed_checkout is not None
-                and Path(isolation.__file__).resolve() == helpers / script):
+                and helpers == scripts and Path(isolation.__file__).resolve() == scripts / script):
             with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
                 code = isolation.main(arguments, probed_checkout=probed_checkout)
             completed = subprocess.CompletedProcess(command, code, out.getvalue(), err.getvalue())
@@ -119,7 +131,7 @@ def run_workflow(repo: Path, action: str, project_dir: str, expected_head: str =
         else:
             repositories = []
         for checkout in repositories:
-            probe = isolation.probe_worktree(checkout)
+            probe = host_probe(checkout)
             if probe["status"] != "ok":
                 steps.append({"script": "isolation.py probe-worktree", "result": probe})
                 return {"status": "blocked", "code": "worktree-refused", "reason": probe["message"],

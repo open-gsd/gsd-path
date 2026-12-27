@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -75,6 +76,73 @@ class WorktreePreflightTests(test_dispatch_driver.DispatchDriverCase):
         self.assertIn("--no-checkout", adds[0])
         self.assertNotIn("--no-checkout", adds[1])
         self.assertTrue(Path(result["steps"][1]["result"]["worktree"]).is_dir())
+
+    def test_pinned_cli_keeps_product_steps_and_host_cleanup_check(self):
+        root = self.root
+        self.fixture(root)
+        runtime = root.parent / "runtime"
+        runtime.mkdir()
+        (runtime / "isolation.py").write_text(
+            'import json, sys\n'
+            'def probe_worktree(primary): return {"status": "ok"}\n'
+            'def main(argv): print(json.dumps({"mode": "serial", "pinned": argv[0]}))\n'
+            'if __name__ == "__main__": main(sys.argv[1:])\n', encoding="utf-8")
+        control = root / ".gsd-path"
+        control.mkdir(exist_ok=True)
+        (control / "runtime.json").write_text("{}", encoding="utf-8")
+        (control / "status_runtime.py").write_text(f"print({str(runtime)!r})", encoding="utf-8")
+        command = """
+import json, sys
+from pathlib import Path
+from scripts import dispatch_driver as driver
+root = Path(sys.argv[1])
+driver._activate_pinned_runtime(root)
+receipt = {"steps": []}
+try:
+    driver.check_worktree(root, receipt)
+except driver.DriverStop:
+    pass
+print(json.dumps([receipt["steps"][0]["result"], driver.workflow_run.run_workflow(
+    root, "prepare-task", ".project", sys.argv[2], "T001", 1)]))
+"""
+
+        def prepare():
+            return json.loads(subprocess.check_output(
+                [sys.executable, "-B", "-c", command, str(root), self.head(root)], encoding="utf-8"))
+
+        probe, result = prepare()
+        self.assertEqual(probe["status"], "ok")
+        self.assertIn("worktree", probe)
+        self.assertEqual(result["status"], "complete", result)
+        self.assertEqual([step["result"]["pinned"] for step in result["steps"]],
+                         ["isolate-task", "isolate-verify"])
+        branch = "gsd-path-verify/probe-0-abcdef12"
+        git(root, "branch", branch)
+        before = snapshot(root)
+        probe, result = prepare()
+        self.assertEqual(probe["stage"], "cleanup")
+        self.assertEqual(result.get("code"), "worktree-refused")
+        self.assertIn(branch, result["reason"])
+        self.assertEqual(snapshot(root), before)
+
+    def test_parallel_activation_and_reauthorization_use_primary_placement(self):
+        head = self.fixture(self.root)
+        task = isolation.isolate_task(self.root, head, "T001", 2)
+        checkout = Path(task["worktree"])
+        verify = checkout.parent.parent / "verify"
+        verify.write_text("unavailable", encoding="utf-8")
+        alternate = self.root.parent / "alternate"
+        before = snapshot(self.root), snapshot(checkout)
+        with mock.patch.dict(os.environ, {"GSD_PATH_WORKTREE_ROOT": str(alternate)}):
+            for args in (["--base", head, "--agent", "build_t001", "--task-file",
+                          ".project/tasks/T001-demo.md", "--task-branch", task["task_branch"]],
+                         ["--reauthorize", "--reason", "service unavailable"]):
+                result = self.isolation_cli("activate-task", "--repo", str(checkout), "--task-id", "T001", *args)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(str(verify), result.stderr)
+                self.assertIn("worktree creation was refused", result.stderr)
+                self.assertEqual((snapshot(self.root), snapshot(checkout)), before)
+                self.assertFalse(alternate.exists())
 
     def test_inspection_stops_before_staging_and_before_collection(self):
         root = self.root
@@ -184,6 +252,23 @@ class WorktreePreflightTests(test_dispatch_driver.DispatchDriverCase):
                 self.assertEqual(snapshot(self.root), before)
                 git(self.root, "worktree", "remove", "--force", str(folder))
                 git(self.root, "branch", "-D", f"gsd-path-verify/{folder.name}")
+
+    def test_missing_registry_head_preserves_probe_location_with_or_without_ref(self):
+        self.fixture(self.root)
+        with deny(self.root, "remove", partial=True) as calls:
+            first = isolation.probe_worktree(self.root)
+            self.assertEqual(first["stage"], "removal")
+            entry = next((self.root / ".git/worktrees").iterdir())
+            folder = Path((entry / "gitdir").read_text(encoding="utf-8").strip()).parent
+            (entry / "HEAD").unlink()
+            for keep_ref in (True, False):
+                if not keep_ref:
+                    git(self.root, "update-ref", "-d", f"refs/heads/gsd-path-verify/{folder.name}")
+                again = isolation.probe_worktree(self.root)
+                self.assertEqual(again["stage"], "cleanup")
+                self.assertIn(str(entry), again["message"])
+                self.assertIn(str(folder), again["message"])
+                self.assertEqual(calls, ["add", "remove"])
 
     def test_older_half_retired_checkout_is_reported_and_preserved(self):
         head = self.fixture(self.root)
