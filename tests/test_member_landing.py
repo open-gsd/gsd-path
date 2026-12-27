@@ -722,7 +722,7 @@ class MemberUpstreamTests(unittest.TestCase):
         git(self.member, "mv", "src/old", "src/new")
         git(self.member, "commit", "-qm", "move directory")
         git(self.member, "update-ref", "refs/remotes/origin/main", "HEAD")
-        self.merge("T002.*src/old/local.py.*land or end")
+        self.merge("T002.*src/old/local.py.*land or end T002.*retire-member-task")
         self.assertEqual(git(self.member, "config", "merge.directoryRenames"), "true")
         isolation.land_member(self.coordinator, "web", "T002", "Add config", task, self.second_base, first["landing"])
         self.assertEqual(git(self.bound, "show", "HEAD:src/old/local.py"), "second")
@@ -744,6 +744,35 @@ class MemberUpstreamTests(unittest.TestCase):
         isolation.land_member(self.coordinator, "web", "T002", "Add config", task, self.second_base, merged["was"])
         self.assertEqual(git(self.bound, "show", "HEAD:src/old/local.py"), "added")
         self.assertEqual(self.verdicts(), {"T001": "recovered", "T002": "recovered"})
+
+    def assert_running_directory_move_keeps_upstream_addition(self):
+        self.edit()
+        first = self.land()
+        task = ".project/tasks/T002-move.md"
+        contract = TASK.replace("T001", "T002").replace("Change app", "Move folder").replace(
+            "app.py", "src/old/base.py\n  - src/new/base.py")
+        (self.coordinator / task).write_bytes(contract.encode())
+        git(self.coordinator, "add", task)
+        git(self.coordinator, "commit", "-qm", "add move task")
+        base = git(self.coordinator, "rev-parse", "HEAD")
+        sidecar = Path(isolation.isolate_member_task(self.coordinator, "web", "T002")["worktree"])
+        isolation.activate_member_task(self.coordinator, "web", "T002", "coder", task, base)
+        (sidecar / "src/old").rename(sidecar / "src/new")
+        self.advance("src/old/added.py")
+        self.assertEqual(self.merge()["state"], "merged")
+        isolation.land_member(self.coordinator, "web", "T002", "Move folder", task, base, first["landing"])
+        self.assertEqual(git(self.bound, "show", "HEAD:src/new/base.py"), "base")
+        self.assertEqual(git(self.bound, "show", "HEAD:src/old/added.py"), "upstream")
+        self.assertFalse((self.bound / "src/new/added.py").exists())
+        self.assertEqual(self.verdicts(), {"T001": "recovered", "T002": "recovered"})
+
+    def test_running_directory_move_with_git_defaults(self):
+        self.assert_running_directory_move_keeps_upstream_addition()
+
+    def test_running_directory_move_with_directory_renames_enabled(self):
+        git(self.member, "config", "merge.directoryRenames", "true")
+        self.assert_running_directory_move_keeps_upstream_addition()
+        self.assertEqual(git(self.member, "config", "merge.directoryRenames"), "true")
 
     def test_landed_directory_move_does_not_relocate_upstream_addition(self):
         git(self.member, "config", "merge.directoryRenames", "true")
@@ -914,7 +943,9 @@ class MemberUpstreamTests(unittest.TestCase):
     def test_unfinished_merge_is_left_for_its_owner(self):
         upstream = self.advance()
         git(self.bound, "merge", "--no-ff", "--no-commit", upstream)
-        self.assertIn(str(self.bound), self.merge("unfinished merge.*owner.*finish or abort"))
+        error = self.merge("unfinished merge.*owner.*finish or abort")
+        self.assertIn(str(self.bound), error)
+        self.assertNotIn("MERGE_HEAD", error)
         self.assertEqual(git(self.bound, "rev-parse", "MERGE_HEAD"), upstream)
         self.assertEqual(git(self.bound, "show", ":lib.py"), "upstream")
 

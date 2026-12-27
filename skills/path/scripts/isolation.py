@@ -1858,7 +1858,7 @@ def _commit_member_source(sidecar: Path, journal: Dict[str, object], allowed: Se
 def _pick_member_landing(bound: Path, journal: Dict[str, object]) -> str:
     if current_sha(bound) != journal["expected_parent"] or uncommitted_paths(bound):
         raise IsolationError("member bound checkout moved or is dirty before landing")
-    picked = run_git(bound, "cherry-pick", str(journal["source"]))
+    picked = run_git(bound, "-c", "merge.directoryRenames=false", "cherry-pick", str(journal["source"]))
     if picked.returncode != 0:
         run_git(bound, "cherry-pick", "--abort")
         detail = (picked.stderr or picked.stdout).strip() or "cherry-pick conflict"
@@ -1992,7 +1992,7 @@ def merge_member_upstream(coordinator: Path, member: str) -> Dict[str, object]:
             overlap = _common.overlapping_paths(changed, sorted(declared))
             if overlap:
                 raise IsolationError(f"{bound}: task {task_id} overlaps upstream: {', '.join(overlap)}. Please "
-                                     f"land or end {task_id}, then run the same command again")
+                                     f"land or end {task_id} (retire-member-task), then run the same command again.")
         message = f"merge: member default branch {default} into {branch}\n\nUpstream: {upstream}"
         git_dir = Path(git_output(bound, "rev-parse", "--absolute-git-dir"))
         dirty = ", ".join(sorted(uncommitted_paths(bound)))
@@ -2006,7 +2006,7 @@ def merge_member_upstream(coordinator: Path, member: str) -> Dict[str, object]:
                     or run_git(bound, "diff", "--cached", "--quiet", "AUTO_MERGE", "--").returncode
                     or run_git(bound, "diff", "--quiet").returncode
                     or git_output(bound, "ls-files", "--others", "--exclude-standard")):
-                raise IsolationError(f"{bound}: unfinished merge (MERGE_HEAD) {dirty}. "
+                raise IsolationError(f"{bound}: unfinished merge{': ' + dirty if dirty else ''}. "
                                      "Ask the owner to finish or abort it, then retry.")
             git_output(bound, "merge", "--abort" if before == original else "--quit")
         elif dirty:
