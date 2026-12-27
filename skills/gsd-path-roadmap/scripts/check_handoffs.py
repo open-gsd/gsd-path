@@ -3,6 +3,8 @@
 """Validate the durable hand-off packets that bridge GSD Path phases."""
 
 import argparse
+import hashlib
+import importlib
 import json
 import re
 import subprocess
@@ -16,16 +18,28 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 if __package__:
     from .pipeline_state import PipelineStateError, load_state
     from . import _common
-    from .archive_milestone import ArchiveError, canonical_wave_files
+    from .archive_milestone import (
+        ArchiveError, canonical_wave_files, canonical_wave_panel_skip_files,
+        canonical_wave_start_files,
+        plan_review_panel_config, validate_panel_skip_receipt)
+    from .discussion_validate import plan_wave_depths
 else:
     try:
         from pipeline_state import PipelineStateError, load_state
         import _common
-        from archive_milestone import ArchiveError, canonical_wave_files
+        from archive_milestone import (
+            ArchiveError, canonical_wave_files, canonical_wave_panel_skip_files,
+            canonical_wave_start_files,
+            plan_review_panel_config, validate_panel_skip_receipt)
+        from discussion_validate import plan_wave_depths
     except ImportError:  # pragma: no cover - package imports used by tests
         from scripts.pipeline_state import PipelineStateError, load_state
         from scripts import _common
-        from scripts.archive_milestone import ArchiveError, canonical_wave_files
+        from scripts.archive_milestone import (
+            ArchiveError, canonical_wave_files, canonical_wave_panel_skip_files,
+            canonical_wave_start_files,
+            plan_review_panel_config, validate_panel_skip_receipt)
+        from scripts.discussion_validate import plan_wave_depths
 
 
 PIPELINE = "gsd-path/v2"
@@ -64,18 +78,6 @@ WAVE_REVIEW_NAME = re.compile(
     r"(?:\.(?P<lens>contract|adversarial))?\.md$"
 )
 VALID_REVIEW_DEPTHS = frozenset({"full", "deep", "verify-only"})
-
-
-def _max_wave_cycle(root: Path, project_dir: str, wave: int) -> int:
-    review_dir = root / PurePosixPath(project_dir) / "review"
-    if not review_dir.is_dir():
-        return 0
-    maximum = 0
-    for path in review_dir.iterdir():
-        named = WAVE_REVIEW_NAME.fullmatch(path.name)
-        if named and int(named.group("wave")) == wave:
-            maximum = max(maximum, int(named.group("cycle")))
-    return maximum
 
 
 WAVE_SC_HEADING = re.compile(r"^### (SC[1-9]\d*) — (.+): (pass|fail)$")
@@ -1689,6 +1691,16 @@ def _plan_waves(plan: str) -> Tuple[Dict[int, str], List[int]]:
     return depths, waves
 
 
+def _require_task_title(task_id: str, text: str, *, initial: bool) -> None:
+    """Refuse a title that the landing would make permanent (#603).
+
+    A running build refuses only an unfilled title, the same as completion does.
+    """
+    title = _task_scalar(text, task_id, "title")
+    if initial or PLACEHOLDER_PATTERN.fullmatch(title.strip().strip("`")):
+        _reject_placeholder(title, f"{task_id} title")
+
+
 def _require_task_structure(task_id: str, text: str, *, initial: bool) -> None:
     expected = {
         "status": "pending",
@@ -1730,6 +1742,8 @@ def _validate_task_graph(
         status = _task_scalar(text, task_id, "status")
         settled = status in ("done", "withdrawn")
         _require_task_structure(task_id, text, initial=initial and not settled)
+        if not settled:
+            _require_task_title(task_id, text, initial=initial)
         if status == "withdrawn" and not _common.withdrawn_citations(text):
             raise HandoffError(
                 f"{task_id} is withdrawn without an owner citation; append a "
@@ -1845,7 +1859,7 @@ def _owned_by_wave(
     for task_id, text in tasks.items():
         # A withdrawn tombstone owns no criteria to review (#483).
         if _task_wave(text, task_id) == wave and (
-            _task_scalar(text, task_id, "status") != "withdrawn"
+            _strict_frontmatter(text, task_id).get("status") != "withdrawn"
         ):
             owned.update(assigned[task_id])
     return sorted(owned, key=lambda name: int(name[2:]))
@@ -2330,135 +2344,326 @@ def _uncovered_claims(
     return [(claim_id, body) for claim_id, body in claims.items() if claim_id not in covered]
 
 
-def validate_wave_evidence(
-    root: Path, project_dir: str = DEFAULT_PROJECT_DIR, review: str = ""
-) -> Dict[str, object]:
-    """Check a wave artifact independently of the caller's current phase."""
+def _sibling(name: str):
+    return importlib.import_module(f"{__package__}.{name}" if __package__ else name)
 
-    if not review:
-        raise HandoffError("wave validation requires --review")
-    # Native Windows separators are accepted at the CLI boundary and
-    # normalized before interpretation; every other restriction applies
-    # unchanged (#470).
-    normalized_review = review.replace("\\", "/")
-    review_path = PurePosixPath(normalized_review)
-    name = review_path.name
-    named = WAVE_REVIEW_NAME.fullmatch(name)
-    if not named:
-        raise HandoffError(f"unrecognized wave review file: {name}")
-    expected_review = PurePosixPath(project_dir) / "review" / name
-    if review_path.is_absolute() or ".." in review_path.parts or review_path != expected_review:
-        raise HandoffError(
-            f"wave review must be the canonical path {expected_review.as_posix()}"
-        )
-    # The archive name check, run at the wave gate (#565). A per-family panel
-    # file that only claims a wave-cycle name must not wait until complete.
+
+def _new_cycle(root: Path, project_dir: str, wave: int, cycle: int, depth: str) -> str:
+    """The way out of every refused review: a new cycle, which works at build/active."""
+    if depth == "verify-only":
+        name = f"{project_dir}/review/wave-{wave}.cycle{cycle}.md"
+        return (f"write {name} from the recorded Verify evidence, run `check_handoffs.py wave "
+                f"--repo {root} --review {name}`, and commit it")
+    return (f"run `dispatch_driver.py review --repo {root} --wave {wave} --cycle {cycle} "
+            "--child-command '<owner command>'`")
+
+
+def review_field(text: str, name: str, label: str) -> str:
+    """The value of a field that decides something in a review.
+
+    It must stand on one line of its own, once, and outside comments, so that
+    a person and each command read the same answer.
+    """
+    # ponytail: this uses the comment pattern of _common; an opener that is never closed hides the rest.
+    visible = _common.strip_html_comments(text)
+    opener = _common._COMMENT_OR_CODE_SPAN.sub(lambda span: " " * len(span.group()), visible).find("<!--")
+    shown = re.findall(rf"(?m)^[^\S\n]*{re.escape(label)}(.*)$", visible if opener < 0 else visible[:opener])
+    written = re.findall(rf"(?m)^[^\S\n]*(?:<!--[^\S\n]*)?{re.escape(label)}", text)
+    if len(shown) != 1 or len(written) != 1:
+        raise HandoffError(f"{name} must have exactly one `{label}` line, outside comments")
+    value = shown[0].strip().strip("`")
+    if not value or value.startswith("<") or value.endswith(">"):
+        raise HandoffError(f"{name} {label.strip(':')} is empty or still a placeholder")
+    return value
+
+
+def product_fingerprint(root: Path, commit: str) -> str:
+    """One value for all tracked files outside .project at a commit: path, mode and content.
+
+    It is made from the tree that Git stores, so the line ends and the file
+    modes of a checkout do not change it.
+    """
+    tree = _common.run_git(root, "ls-tree", "-r", "-z", "--full-tree", commit)
+    if tree.returncode != 0:
+        raise HandoffError(f"cannot read the product files at {commit}: {tree.stderr.strip()}")
+    files = [entry for entry in tree.stdout.split("\0")
+             if entry and not entry.split("\t", 1)[1].startswith(".project/")]
+    return hashlib.sha256("\0".join(files).encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def start_review(root: Path, project_dir: str, wave: int, cycle: int, commit: str) -> Path:
+    """Write the start record of a review cycle: which product files its reviewers get.
+
+    It is committed before a reviewer starts, so every later reader knows that
+    the cycle was started, also when no review was accepted.
+    """
+    path = root / project_dir / "review" / f"wave-{wave}.cycle{cycle}.started.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"wave": wave, "cycle": cycle, "fingerprint": product_fingerprint(root, commit)}
+    _common.atomic_write(path, json.dumps(record) + "\n")
+    return path
+
+
+def _started_fingerprint(path: Path, wave: int, cycle: int, again: str) -> str:
+    """The product files that the reviewers of a started cycle got."""
     try:
-        canonical_wave_files(root / project_dir / "review")
-    except ArchiveError as error:
+        record = json.loads(_common.read_user_text(path))
+        fingerprint = record["fingerprint"]
+        if (record["wave"], record["cycle"]) != (wave, cycle) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise HandoffError(f"{path.name} is not a start record that the driver writes; {again}") from error
+    return fingerprint
+
+
+def _recorded(root: Path, relative: str, head: str = "HEAD") -> List[Tuple[str, str]]:
+    """The (commit, blob) versions of a path, newest first, since a commit added it.
+
+    A deleted file that came back unchanged keeps its history. Another file
+    that had the same name before, such as the review of an earlier milestone
+    or the one a build recovery set aside, is not part of it.
+    """
+    log = _common.run_git(
+        root, "-c", "log.showRoot=true", "log", "--first-parent", "-m", "--no-renames",
+        "--raw", "--no-abbrev", "--format=%H", head, "--", relative)
+    versions: List[Tuple[str, str]] = []
+    commit = ""
+    kept = _blob(root, relative) if head == "HEAD" else _common.run_git(
+        root, "rev-parse", "--verify", "--quiet", f"{head}:{relative}").stdout.strip()
+    for line in log.stdout.splitlines() if log.returncode == 0 else ():
+        if not line.startswith(":"):
+            commit = line or commit
+            continue
+        _old_mode, _mode, old, new, change = line.split("\t", 1)[0].split()
+        if not change.startswith("D"):
+            kept = new
+            versions.append((commit, new))
+        elif kept != old:
+            break
+    return versions
+
+
+def _blob(root: Path, relative: str) -> str:
+    """The Git object id of the file on disk."""
+    return _common.run_git(root, "hash-object", "--", relative).stdout.strip()
+
+
+def withdrawn_landing(root: Path, relative: str, head: str = "HEAD") -> Optional[Dict[str, str]]:
+    """The landing of a task that the owner withdrew afterwards, or None when it never landed."""
+    for commit, blob in reversed(_recorded(root, relative, head)):
+        text = _common.run_git(root, "cat-file", "blob", blob).stdout
+        if re.search(r"(?m)^status:[ \t]*done\b", text):
+            return {"commit": commit, "base": str(_strict_frontmatter(text, relative).get("base"))}
+    return None
+
+
+def _restore(root: Path, project_dir: str, wave: int, cycle: int, bases: Set[str]) -> str:
+    """The Git commands that bring back the lost review files of a cycle, or "" when there were none.
+
+    A wave is reviewed only after its tasks started, so the search begins at
+    the oldest task base and never reaches an earlier milestone.
+    """
+    commits = _common.run_git(root, "rev-list", "--first-parent", "HEAD").stdout.split()
+    start = next((commit for commit in reversed(commits) if commit in bases), None)
+    if start is None:
+        return ""
+    log = _common.run_git(
+        root, "log", "--first-parent", "-m", "--no-renames", "--diff-filter=AM", "--name-only",
+        "--format=%H", f"{start}..HEAD", "--", f"{project_dir}/review").stdout
+    found: Dict[str, str] = {}
+    commit = ""
+    for line in filter(None, log.splitlines()):
+        named = WAVE_REVIEW_NAME.fullmatch(PurePosixPath(line).name)
+        if "/" not in line:
+            commit = line
+        elif named and (int(named.group("wave")), int(named.group("cycle"))) == (wave, cycle):
+            found.setdefault(line, commit)
+    return " && ".join(f"git checkout {commit} -- {path}" for path, commit in sorted(found.items()))
+
+
+def _set_aside_cycles(root: Path, project_dir: str, wave: int) -> Set[int]:
+    """The review cycles of a wave that a build recovery of this milestone set aside.
+
+    The STATE Log names the recovery, its base proves the milestone, and the
+    backup holds every review of that base, unchanged. A directory with the
+    right name proves nothing.
+    """
+    recovery = _sibling("build_recovery")
+    state = recovery.runtime()
+    cycles: Set[int] = set()
+    try:
+        current, text, _path = load_state(root)
+    except PipelineStateError:
+        return cycles
+    for line in text.splitlines():
+        event = line.split(" — ", 2)[-1]
+        if not event.startswith(recovery.MARKER):
+            continue
+        try:
+            record = recovery._parse_recovery_record(json.loads(event[len(recovery.MARKER):]))
+            before = recovery.checkpoint_runtime()._git_text_at(root, record["base"], ".project/STATE.md")
+            if record["branch"] != current.branch or before is None or not (
+                recovery._recovery_base_proves_milestone(
+                    state._state_from_text(before), current, record["source"], False)
+            ):
+                continue
+            backup = root / project_dir / "plan" / f"build-recovery-{record['base']}" / "review"
+            recovery.validate_review_backup(root, record, backup)
+        except (ValueError, state.PipelineStateError):
+            continue
+        cycles |= {item.cycle for item in canonical_wave_files(backup)
+                   if item.wave == wave and item.lens != "panel"}
+    return cycles
+
+
+def _source_wave(tasks: Dict[str, str], task_id: str) -> int:
+    """The wave whose review judges a task: a repair belongs to the wave that it repairs."""
+    text = tasks[task_id]
+    wave = _task_wave(text, task_id)
+    if re.search(r"(?m)^## Review findings\s*$", text) is None:
+        return wave
+    earlier = [item for item in _task_deps(text, task_id)
+               if item in tasks and _task_wave(tasks[item], item) < wave]
+    if not earlier:
+        return wave
+    return _source_wave(tasks, max(earlier, key=lambda item: _task_wave(tasks[item], item)))
+
+
+def _landings(root: Path, project_dir: str, head: str, archived: bool) -> Dict[str, str]:
+    """The proven landing commit of each task, also of one that was withdrawn afterwards."""
+    isolation = _sibling("isolation")
+    folder = root / project_dir / "tasks"
+    try:
+        report = (isolation.verify_landed_task_files(root, sorted(folder.glob("T*.md")), ".project/tasks", head)
+                  if archived else isolation.recover(root, Path(project_dir) / "tasks"))
+    except (isolation.IsolationError, ValueError) as error:
         raise HandoffError(str(error)) from error
-    wave = int(named.group("wave"))
-    cycle = int(named.group("cycle"))
-    lens = named.group("lens")
+    landed = {}
+    for task in report["tasks"]:
+        found = task if task["verdict"] in isolation.LANDED_VERDICTS else (
+            withdrawn_landing(root, str(task["task"]), head) if task.get("status") == "withdrawn" else None)
+        if found:
+            landed[str(task["task_id"])] = str(found["commit"])
+    return landed
+
+
+def _stale_review(root: Path, project_dir: str, wave: int, name: str, fingerprint: Optional[str],
+                  tasks: Dict[str, str], withdrawn: Dict[str, str], archived: bool) -> Optional[str]:
+    """Why a passing review does not cover the product files of its wave, or None.
+
+    The fingerprint in the start record names the product files that the
+    reviewers saw. The branch must hold that state, and after it only the
+    proven landing of a task of another wave may change a file that a task of
+    this wave names: that wave's own review covers it. A changed file that no
+    task of the wave names does not count. A review without a start record (an
+    older version, or written by the orchestrator) counts by its file alone.
+    """
+    relative = f"{project_dir}/review/{name}"
+    versions = [] if archived else _recorded(root, relative)
+    if versions:
+        commit = versions[-1][0]
+        parent = _common.run_git(root, "rev-parse", "--verify", "--quiet", f"{commit}^").stdout.strip() or commit
+        for task_id, path in withdrawn.items():
+            before = _common.run_git(root, "show", f"{parent}:{path}").stdout
+            if not re.search(r"(?m)^status:[ \t]*withdrawn\b", before):
+                return f"is older than the withdrawal of {task_id}, which had landed"
+    if fingerprint is None:
+        return None
+    head = "HEAD"
+    if archived:
+        # Later milestones may change the same files: the final review names the head that shipped.
+        final = f"{project_dir}/review/FINAL.md"
+        head = _reviewed_head(_read(root, final), final)
+    own = {task_id for task_id in tasks if _source_wave(tasks, task_id) == wave}
+    # ponytail: member files live in another repository; final review binds their reviewed heads.
+    files = sorted({
+        name for task_id in own if not _strict_frontmatter(tasks[task_id], task_id).get("repo")
+        for name in _frontmatter_files(tasks[task_id])
+    })
+
+    def commits(*arguments: str) -> List[str]:
+        log = _common.run_git(root, *arguments)
+        if log.returncode != 0:
+            raise HandoffError(f"cannot read the history that {name} covers: {log.stderr.strip()}")
+        return log.stdout.split()
+
+    changed = commits("--literal-pathspecs", "log", "--first-parent", "-m", "--no-patch", "--format=%H",
+                      head, "--", *files) if files else []
+    landed: Optional[Dict[str, str]] = None
+    # Each state of the product files, newest first; ponytail: without files of its own a wave reads the whole history.
+    for commit in commits("rev-list", "--first-parent", head, "--", ".", ":(exclude).project"):
+        if product_fingerprint(root, commit) == fingerprint:
+            return None
+        if commit not in changed:
+            continue
+        if landed is None:
+            landed = _landings(root, project_dir, head, archived)
+        if not any(landing == commit and task_id not in own for task_id, landing in landed.items()):
+            return (f"is older than commit {commit[:12]}, which changed the files of the wave; "
+                    "its reviewers saw other product files"
+                    + (f"; undo it with `git revert --no-edit {commit[:12]}` or take it through the patch plan "
+                       "(see SHIP.md), then repeat the final review" if archived else ""))
+    return "is about product files that this branch does not hold"
+
+
+def _check_wave_file(root: Path, project_dir: str, name: str, wave: int, cycle: int, lens: Optional[str],
+                     depth: str, tasks: Dict[str, str], live: Sequence[str], withdrawn: Sequence[str],
+                     archived: bool) -> Tuple[str, List[str]]:
+    """Every check of one review file; returns its verdict and the criteria the wave owns."""
     intent = _read(root, _intent_path(project_dir))
     criteria = _success_criteria(intent)
     corrections = _corrections(intent)
-    plan = _read(root, f"{project_dir}/plan/PLAN.md")
-    rows = _coverage_rows(plan)
-    wave_depths, _waves = _plan_waves(plan)
-    tasks = _task_texts(root, project_dir)
-    expected_tasks = [
-        task_id
-        for task_id, task_text in tasks.items()
-        if _task_wave(task_text, task_id) == wave
-    ]
-    if not expected_tasks:
-        raise HandoffError(f"PLAN.md has no Wave {wave} tasks")
-    # A withdrawn tombstone produced no live work; the review covers the rest.
-    # But exclusion is earned: an uncited tombstone is a dropped obligation and
-    # fails this gate like every other one (#483).
-    live_tasks: List[str] = []
-    for task_id in expected_tasks:
-        if _task_scalar(tasks[task_id], task_id, "status") == "withdrawn":
-            if not _common.withdrawn_citations(tasks[task_id]):
-                raise HandoffError(
-                    f"{task_id} is withdrawn without an owner citation; append a "
-                    "`- Withdrawn — <YYYY-MM-DD>: <owner ruling verbatim>` Log entry"
-                )
-            continue
-        live_tasks.append(task_id)
-    expected_tasks = live_tasks
-    if not expected_tasks:
-        raise HandoffError(
-            f"Wave {wave} has only withdrawn tasks; it has no live work to review"
-        )
-    if wave not in wave_depths:
-        raise HandoffError(f"PLAN.md has no Wave {wave}")
-    expected_depth = wave_depths[wave]
-    if lens is None and expected_depth == "deep":
-        raise HandoffError(f"{name} must name its contract or adversarial lens")
-    if lens is not None and expected_depth != "deep":
-        raise HandoffError(f"{name} has a lens but PLAN.md depth is {expected_depth}")
-
     assigned: Dict[str, Set[str]] = {task_id: set() for task_id in tasks}
-    for criterion, task_id, _acceptance in rows:
+    for criterion, task_id, _acceptance in _coverage_rows(_read(root, f"{project_dir}/plan/PLAN.md")):
         if task_id in assigned and criterion in criteria:
             assigned[task_id].add(criterion)
     owned = _owned_by_wave(tasks, assigned, wave)
-    text = _read(root, review_path.as_posix())
-    is_last_cycle = cycle >= _max_wave_cycle(root, project_dir, wave)
-    if _line_value(text, "Cycle:") != str(cycle):
+    text = _read(root, f"{project_dir}/review/{name}")
+    lines = text.splitlines()
+    heading = "# Review — wave"
+    try:
+        named = review_field(text, name, heading) == f"{wave}, cycle {cycle}"
+    except HandoffError:
+        named = False
+    if not named:
+        raise HandoffError(f"{name} heading does not match its filename; exactly one line, outside comments, "
+                           f"must be `{heading} {wave}, cycle {cycle}`")
+    if review_field(text, name, "Cycle:") != str(cycle):
         raise HandoffError(f"{name} Cycle field does not match its filename")
-    recorded_depth = _line_value(text, "Depth:")
-    if recorded_depth not in VALID_REVIEW_DEPTHS:
-        raise HandoffError(f"{name} Depth does not match PLAN.md")
-    if is_last_cycle and recorded_depth != expected_depth:
+    if review_field(text, name, "Depth:") != depth:
         raise HandoffError(f"{name} Depth does not match PLAN.md")
     lens_fields = re.findall(r"(?m)^Lens:[ \t]*(\S.*?)[ \t]*$", text)
-    if lens is None and lens_fields:
+    if lens is None and lens_fields and not archived:
         raise HandoffError(f"{name} must not declare a review lens")
-    if lens is not None and lens_fields != [lens]:
+    if lens is not None and review_field(text, name, "Lens:") != lens:
         raise HandoffError(f"{name} Lens field does not match its filename")
-    overall = _line_value(text, "Wave verdict:")
+    overall = review_field(text, name, "Wave verdict:")
     if overall not in {"pass", "blocked"}:
         raise HandoffError(f"{name} Wave verdict is invalid")
-    reviewed = _line_value(text, "Tasks reviewed:")
-    enforce_plan_tasks = is_last_cycle and overall != "blocked"
-    if not reviewed.isdigit() or int(reviewed) < 1:
-        raise HandoffError(f"{name} Tasks reviewed does not match Wave {wave}")
-    if enforce_plan_tasks and int(reviewed) != len(expected_tasks):
-        raise HandoffError(f"{name} Tasks reviewed does not match Wave {wave}")
+    reviewed = review_field(text, name, "Tasks reviewed:")
 
-    lines = text.splitlines()
     task_headings = []
     for index, line in enumerate(lines):
-        match = WAVE_TASK_HEADING.fullmatch(line)
+        match = WAVE_TASK_HEADING.fullmatch(line.rstrip())
         if match:
             task_headings.append((index, match))
-    if len(task_headings) != int(reviewed):
+    if not reviewed.isdigit() or int(reviewed) < 1 or len(task_headings) != int(reviewed):
         raise HandoffError(f"{name} Tasks reviewed does not match Wave {wave}")
     reviewed_tasks = [match.group("task") for _, match in task_headings]
-    if enforce_plan_tasks:
-        if reviewed_tasks != expected_tasks:
-            raise HandoffError(
-                f"{name} must review exactly {', '.join(expected_tasks)} in task id order"
-            )
-    else:
-        unknown = [task_id for task_id in reviewed_tasks if task_id not in expected_tasks]
-        if unknown:
-            raise HandoffError(
-                f"{name} must review exactly {', '.join(expected_tasks)} in task id order"
-            )
-        plan_order = [task_id for task_id in expected_tasks if task_id in reviewed_tasks]
-        if reviewed_tasks != plan_order:
-            raise HandoffError(
-                f"{name} must review exactly {', '.join(expected_tasks)} in task id order"
-            )
+    # A blocked review can stop before it saw every task. An archive cannot tell
+    # whether a withdrawn task had landed; completion decided that.
+    required = [] if overall == "blocked" else [*live, *([] if archived else withdrawn)]
+    expected = [
+        task_id for task_id in sorted({*live, *withdrawn}) if task_id in required or task_id in reviewed_tasks
+    ]
+    if reviewed_tasks != expected:
+        wanted = ", ".join(sorted({*live, *([] if archived else withdrawn)}))
+        raise HandoffError(f"{name} must review exactly {wanted} in task id order")
     task_verdicts = []
-    for heading_index, heading in task_headings:
-        task_id = heading.group("task")
+    for heading_index, match in task_headings:
+        task_id = match.group("task")
         expected_title = _normalize_ws(_task_scalar(tasks[task_id], task_id, "title"))
-        if _normalize_ws(heading.group("title")) != expected_title:
+        if _normalize_ws(match.group("title")) != expected_title:
             raise HandoffError(
                 f"{name} title for {task_id} differs from task file; "
                 f"expected the exact `title:` value: {expected_title}"
@@ -2471,7 +2676,7 @@ def validate_wave_evidence(
             ),
             len(lines),
         )
-        verdict = heading.group("verdict")
+        verdict = match.group("verdict")
         marker = "✅" if verdict == "pass" else "❌"
         evidence = [
             line.strip()[len(f"- {marker} ") :]
@@ -2486,7 +2691,9 @@ def validate_wave_evidence(
         for item in evidence:
             item = task_review_observation(item, tasks[task_id])
             _non_placeholder(item, f"{name} task {task_id} {verdict} evidence")
-        uncovered = _uncovered_claims(
+        # The claims of a withdrawn task bind nobody. An archive can come from a
+        # release that did not ask for them.
+        uncovered = [] if task_id in withdrawn or archived else _uncovered_claims(
             lines[heading_index + 1 : end], tasks[task_id], task_id, corrections
         )
         if uncovered:
@@ -2499,16 +2706,6 @@ def validate_wave_evidence(
             )
         task_verdicts.append(verdict)
 
-    if not is_last_cycle:
-        return {
-            "phase": "wave",
-            "wave": wave,
-            "cycle": cycle,
-            "owned": owned if owned else [],
-            "review": review,
-            "verdict": overall,
-        }
-
     if overall == "pass" and "fail" in task_verdicts:
         raise HandoffError(f"{name} Wave verdict is pass while a task failed")
     try:
@@ -2518,14 +2715,7 @@ def validate_wave_evidence(
     if not owned:
         if coverage is not None and WAVE_SC_HEADING.search(_strip_comments(coverage)):
             raise HandoffError(f"{name} Intent coverage names SCs this wave does not own")
-        return {
-            "phase": "wave",
-            "wave": wave,
-            "cycle": cycle,
-            "owned": [],
-            "review": review,
-            "verdict": overall,
-        }
+        return overall, []
     if coverage is None:
         raise HandoffError(f"{name} is missing ## Intent coverage")
     verdicts: Dict[str, str] = {}
@@ -2590,14 +2780,176 @@ def validate_wave_evidence(
         )
     if overall == "pass" and "fail" in verdicts.values():
         raise HandoffError(f"{name} Wave verdict is pass while an owned SC failed")
-    return {
-        "phase": "wave",
-        "wave": wave,
-        "cycle": cycle,
-        "owned": owned,
-        "review": review,
-        "verdict": overall,
-    }
+    return overall, owned
+
+
+def wave_review(root: Path, project_dir: str, wave: int, *, cycle: Optional[int] = None,
+                lens: Optional[str] = None, archived: bool = False) -> Optional[Dict[str, object]]:
+    """Is this wave reviewed? The one answer for the driver, the wave gate, completion and the archive.
+
+    The last started cycle decides. The driver commits a start record before it
+    starts a reviewer, so a newer review that was refused, crashed or got lost
+    still replaces an older pass. The last cycle must pass every check by
+    itself, and the files it judged must be the ones its reviewers saw. Earlier
+    cycles are history: only a missing number counts. None means that the wave
+    needs no review of its own.
+
+    `cycle` and `lens` name the one file that a gate call judges, because the
+    lenses and the panel of a cycle arrive one after the other. An archive is
+    judged by its own bytes and by the head that its final review names,
+    because later milestones may change the same files.
+    """
+    _numbers, depths = plan_wave_depths(_read(root, f"{project_dir}/plan/PLAN.md"))
+    if wave not in depths:
+        raise HandoffError(f"PLAN.md has no Wave {wave}")
+    depth = depths[wave]
+    tasks = _task_texts(root, project_dir)
+    live: List[str] = []
+    withdrawn: Dict[str, str] = {}
+    waves = {task_id: _task_wave(text, task_id) for task_id, text in tasks.items()}
+    stray = next((task_id for task_id, number in waves.items() if number not in depths), None)
+    if stray:
+        raise HandoffError(f"{stray} names unknown Wave {waves[stray]}")
+    members = [task_id for task_id, number in waves.items() if number == wave]
+    if not members:
+        raise HandoffError(f"PLAN.md has no Wave {wave} tasks")
+    for task_id in members:
+        if _strict_frontmatter(tasks[task_id], task_id).get("status") != "withdrawn":
+            _require_task_title(task_id, tasks[task_id], initial=False)
+            live.append(task_id)
+            continue
+        # Exclusion is earned: an uncited tombstone is a dropped obligation (#483).
+        if not _common.withdrawn_citations(tasks[task_id]):
+            raise HandoffError(
+                f"{task_id} is withdrawn without an owner citation; append a "
+                "`- Withdrawn — <YYYY-MM-DD>: <owner ruling verbatim>` Log entry with the owner's real words"
+            )
+        path = next((root / project_dir / "tasks").glob(f"{task_id}-*.md")).relative_to(root).as_posix()
+        # A task that landed left code behind, so the review must say what is there now.
+        if archived or withdrawn_landing(root, path):
+            withdrawn[task_id] = path
+    review = root / project_dir / "review"
+    artifacts = [item for item in canonical_wave_files(review) if item.wave == wave]
+    started = {number: path for (owner, number), path in canonical_wave_start_files(review).items() if owner == wave}
+    if cycle is None and not artifacts and not started and (archived or not withdrawn) and (
+        # The next review cycle of its source wave judges a repair wave.
+        all(re.search(r"(?m)^## Review findings\s*$", tasks[task_id]) for task_id in live)
+    ):
+        return None
+    if not live and not withdrawn:
+        raise HandoffError(
+            f"Wave {wave} has only withdrawn tasks that never landed; it has no live work to review. "
+            f"Remove its review: `git rm {project_dir}/review/wave-{wave}.cycle*` and commit"
+        )
+    written = {item.cycle for item in artifacts} | ({cycle} if cycle else set())
+    if not written and not started:
+        raise HandoffError(f"wave {wave} has no review cycle; "
+                           + _new_cycle(root, project_dir, wave, 1, depth))
+    last = max(written | set(started))
+    missing = set(range(1, last)) - written
+    if missing:
+        # A cycle that a build recovery set aside keeps its number.
+        missing -= _set_aside_cycles(root, project_dir, wave)
+    if missing:
+        number = min(missing)
+        restore = "" if archived else _restore(root, project_dir, wave, number, {
+            str(_strict_frontmatter(tasks[task_id], task_id).get("base")) for task_id in members})
+        raise HandoffError(
+            f"review cycles for wave {wave} are not contiguous: cycle {number} is missing; "
+            + (f"restore it with `{restore}` and commit it" if restore
+               else _new_cycle(root, project_dir, wave, number, depth)))
+    if cycle is not None and cycle < last:
+        name = f"wave-{wave}.cycle{cycle}{f'.{lens}' if lens else ''}.md"
+        try:
+            passed = review_field(_read(root, f"{project_dir}/review/{name}"), name, "Wave verdict:") == "pass"
+        except HandoffError:
+            passed = False
+        return {"wave": wave, "cycle": cycle, "owned": [], "superseded": True,
+                "verdict": "pass" if passed else "blocked"}
+
+    if last not in written:
+        raise HandoffError(f"wave {wave} cycle {last} was started and has no accepted review; "
+                           + _new_cycle(root, project_dir, wave, last, depth))
+    again = _new_cycle(root, project_dir, wave, last + 1, depth)
+    whole = cycle is None
+    lenses = {item.lens for item in artifacts if item.cycle == last and item.lens != "panel"}
+    if not whole:
+        lenses.add(lens)
+    wanted = {"contract", "adversarial"} if depth == "deep" else {None}
+    if lenses - wanted or (whole and lenses != wanted):
+        raise HandoffError(
+            f"wave {wave} cycle {last} requires "
+            + ("contract and adversarial reviews" if depth == "deep" else "one base review")
+            + f" for PLAN depth {depth}; {again}")
+    if whole:
+        _check_panel(root, project_dir, wave, last, depth, again,
+                     any(item.cycle == last and item.lens == "panel" for item in artifacts))
+    fingerprint = _started_fingerprint(started[last], wave, last, again) if last in started else None
+    verdicts = []
+    owned: List[str] = []
+    for item in sorted(lenses if whole else {lens}, key=lambda value: value or "", reverse=True):
+        name = f"wave-{wave}.cycle{last}{f'.{item}' if item else ''}.md"
+        try:
+            verdict, owned = _check_wave_file(
+                root, project_dir, name, wave, last, item, depth, tasks, live, list(withdrawn), archived)
+        except HandoffError as error:
+            # A review that is not recorded yet can be corrected; a recorded one is history.
+            if archived or not _recorded(root, f"{project_dir}/review/{name}"):
+                raise
+            raise HandoffError(f"{error}; {again}") from error
+        if verdict == "pass":
+            stale = _stale_review(root, project_dir, wave, name, fingerprint, tasks, withdrawn, archived)
+            if stale:
+                raise HandoffError(f"{name} {stale}" + ("" if archived else f"; {again}"))
+        verdicts.append(verdict)
+    if whole and set(verdicts) != {"pass"}:
+        raise HandoffError(f"last review cycle for wave {wave} did not pass; land its fixes, then {again}")
+    return {"wave": wave, "cycle": last, "owned": owned, "verdict": verdicts[-1]}
+
+
+def _check_panel(root: Path, project_dir: str, wave: int, cycle: int, depth: str, again: str,
+                 has_panel: bool) -> None:
+    mode = str(plan_review_panel_config(_read(root, f"{project_dir}/plan/PLAN.md"))["mode"])
+    receipt = canonical_wave_panel_skip_files(root / project_dir / "review").get((wave, cycle))
+    if mode == "off" or depth == "verify-only":
+        if receipt is not None:
+            raise HandoffError(f"unexpected skipped-panel receipt: {receipt.name}; {again}")
+        return
+    if has_panel == (receipt is not None):
+        raise HandoffError(
+            f"wave {wave} cycle {cycle} requires exactly one panel artifact "
+            f"or canonical skipped-panel receipt; {again}")
+    if receipt is not None:
+        validate_panel_skip_receipt(receipt, mode)
+
+
+def validate_wave_evidence(
+    root: Path, project_dir: str = DEFAULT_PROJECT_DIR, review: str = ""
+) -> Dict[str, object]:
+    """Check a wave artifact independently of the caller's current phase."""
+
+    if not review:
+        raise HandoffError("wave validation requires --review")
+    # Native Windows separators are accepted at the CLI boundary and
+    # normalized before interpretation; every other restriction applies
+    # unchanged (#470).
+    normalized_review = review.replace("\\", "/")
+    review_path = PurePosixPath(normalized_review)
+    name = review_path.name
+    named = WAVE_REVIEW_NAME.fullmatch(name)
+    if not named:
+        raise HandoffError(f"unrecognized wave review file: {name}")
+    expected_review = PurePosixPath(project_dir) / "review" / name
+    if review_path.is_absolute() or ".." in review_path.parts or review_path != expected_review:
+        raise HandoffError(
+            f"wave review must be the canonical path {expected_review.as_posix()}"
+        )
+    try:
+        result = wave_review(root, project_dir, int(named.group("wave")),
+                             cycle=int(named.group("cycle")), lens=named.group("lens"))
+    except ArchiveError as error:
+        raise HandoffError(str(error)) from error
+    return {"phase": "wave", "review": review, **(result or {})}
 
 
 def criterion_surfaces(root: Path, project_dir: str = DEFAULT_PROJECT_DIR) -> Dict[str, str]:

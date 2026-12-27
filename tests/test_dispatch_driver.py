@@ -103,8 +103,12 @@ FAKE_REVIEWER = textwrap.dedent(
         lines.append(f"- ❌ {criterion} — found: wrong output, src/app.py:1\\n  fix: print hello"
                      if failed else f"- ✅ {criterion} — recorded Verify pass")
     lines += ["", "## Intent coverage", ""]
-    for task in tasks:
-        criterion, sc = criteria[task]
+    plan = Path(re.search(r"^PLAN.md: (.+)$", brief, re.M).group(1)).read_text(encoding="utf-8")
+    owners = dict(re.findall(r"^\\| (SC\\d) \\| (T\\d+) \\|", plan, re.M))
+    for criterion, sc in criteria.values():
+        task = owners.get(sc)
+        if task not in tasks:
+            continue
         failed = verdict == "blocked" and task == tasks[0]
         lines += [f"### {sc} — {criterion}: " + ("fail" if failed else "pass"),
                   ("- ❌ " if failed else "- ✅ ") + criterion + (" — found: wrong output, src/app.py:1\\n  fix: print hello" if failed else " — recorded Verify")]
@@ -181,6 +185,12 @@ class DispatchDriverCase(unittest.TestCase):
 
     def head(self, root: Path) -> str:
         return run_git(root, "rev-parse", "HEAD").stdout.strip()
+
+    def assert_only_started(self, root: Path, head: str) -> None:
+        """The review committed its start record on top of `head`, and nothing else."""
+        self.assertEqual(run_git(root, "rev-parse", "HEAD^").stdout.strip(), head)
+        self.assertEqual(run_git(root, "show", "--format=%s", "--name-only").stdout.split("\n\n"),
+                         ["build: start wave 1 cycle 1 review", ".project/review/wave-1.cycle1.started.json\n"])
 
     @contextmanager
     def holding_wrappers(self) -> Iterator[None]:
@@ -1117,7 +1127,7 @@ class DispatchDriverTests(DispatchDriverCase):
         self.assertEqual(self.round(root, "--wait", "60")["status"], "done")
         early = self.driver(root, "complete")
         self.assertEqual(early["status"], "blocked", early)
-        self.assertEqual(early["blocked"][0]["reason"], "review cycle waves do not match PLAN.md")
+        self.assertIn("wave 1 has no review cycle; run `dispatch_driver.py review", early["blocked"][0]["reason"])
         self.assertEqual(self.review(root, "--wait", "60")["status"], "pass")
         receipt = self.driver(root, "complete")
         self.assertEqual(receipt["status"], "done", receipt)

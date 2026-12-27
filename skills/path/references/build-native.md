@@ -47,8 +47,8 @@ reason, which names the likely cause and the workaround, and stop. Act only
 on its receipt:
 `done` means every wave task landed — run
 `review --wave <N> --cycle <C> --child-command '<owner command>' [--wait
-<owner seconds>]` for step 6 at `full` or `deep` depth: it records the clean
-review base, creates one verify sidecar per lens, briefs one reviewer child
+<owner seconds>]` for step 6 at `full` or `deep` depth: it commits the start
+record `wave-N.cycleC.started.json`, records the clean review base, creates one verify sidecar per lens, briefs one reviewer child
 per lens with every task's base and landing commit, validates each file in
 its sidecar, copies it to the canonical path, retires the sidecar, and only
 after every lens settles concludes: a passing cycle with no panel is
@@ -711,5 +711,12 @@ dispatch contract and perform steps 1–5 by hand.
 
 Run `python3 <absolute dispatch_driver.py> complete --repo <absolute primary>`
 even when the coders used native child tools. Follow the build skill's Completion
-handoff. The runtime owns landing evidence, transition, and checkpoint; ship owns
+handoff. When it refuses a review, run the command that it names, then
+`complete` again; a recorded review file is never edited. The last started
+cycle of a wave decides: when its reviewer was refused, failed or left no file,
+run the same `review` command for the same cycle again. The start record names
+all tracked files outside `.project` as the reviewers saw them. A review stays
+valid when a file changes that no task of its wave names. A review without a
+start record counts by its file alone. Never write, edit or delete a start
+record. The runtime owns landing evidence, transition, and checkpoint; ship owns
 project Verify. Never repeat a proven operation in a manual sequence.

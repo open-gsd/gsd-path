@@ -132,6 +132,9 @@ WAVE_SKEPTIC_PATTERN = re.compile(
 WAVE_REPAIR_PATTERN = re.compile(
     r"^wave-([1-9]\d*)\.cycle([1-9]\d*)\.repair-(T\d{3})\.json$"
 )
+WAVE_START_PATTERN = re.compile(
+    r"^wave-([1-9]\d*)\.cycle([1-9]\d*)\.started\.json$"
+)
 # A review file claims to be wave-cycle evidence when its name starts with a
 # wave number followed by "cycle" (a missing dot is a typo, not a note). Other
 # wave-* names are free-form review notes like any non-canonical review file.
@@ -298,10 +301,6 @@ if __package__:  # imported as scripts.archive_milestone
         archived_intent_criteria,
         parse_final_review,
         validate_gap_reviews,
-        meaningful_review_evidence,
-        archived_wave_tasks,
-        plan_wave_criteria,
-        validate_wave_review,
         plan_wave_depths,
         review_cycle_counts,
         manifest_cell,
@@ -333,10 +332,6 @@ else:  # standalone script or sibling import
             archived_intent_criteria,
             parse_final_review,
             validate_gap_reviews,
-            meaningful_review_evidence,
-            archived_wave_tasks,
-            plan_wave_criteria,
-            validate_wave_review,
             plan_wave_depths,
             review_cycle_counts,
             manifest_cell,
@@ -365,10 +360,6 @@ else:  # standalone script or sibling import
             archived_intent_criteria,
             parse_final_review,
             validate_gap_reviews,
-            meaningful_review_evidence,
-            archived_wave_tasks,
-            plan_wave_criteria,
-            validate_wave_review,
             plan_wave_depths,
             review_cycle_counts,
             manifest_cell,
@@ -848,6 +839,7 @@ def canonical_wave_files(reviews: Path) -> Sequence[WaveArtifact]:
             and WAVE_PANEL_SKIP_PATTERN.fullmatch(path.name) is None
             and WAVE_SKEPTIC_PATTERN.fullmatch(path.name) is None
             and WAVE_REPAIR_PATTERN.fullmatch(path.name) is None
+            and WAVE_START_PATTERN.fullmatch(path.name) is None
         )
         or not is_real_file(path)
         for path, match in matches
@@ -855,7 +847,7 @@ def canonical_wave_files(reviews: Path) -> Sequence[WaveArtifact]:
         raise ArchiveError(
             "canonical wave artifacts must be real wave-N.cycleC.md files "
             "(a .contract, .adversarial, or .panel lens suffix is allowed), "
-            "canonical .panel.skipped.json receipts, or auxiliary "
+            "canonical .panel.skipped.json receipts, .started.json records, or auxiliary "
             ".skeptic-<locator>.md and .repair-T###.json evidence"
         )
     return [
@@ -938,6 +930,14 @@ def canonical_wave_panel_skip_files(reviews: Path) -> dict[tuple[int, int], Path
             raise ArchiveError(f"panel skip receipt must be a real file: {path.name}")
         receipts[(int(match.group(1)), int(match.group(2)))] = path
     return receipts
+
+
+def canonical_wave_start_files(reviews: Path) -> dict[tuple[int, int], Path]:
+    """The start records of the driver; canonical_wave_files proves that each one is a real file."""
+    if reviews.is_symlink() or not reviews.is_dir():
+        return {}
+    return {(int(match.group(1)), int(match.group(2))): path for path in reviews.iterdir()
+            if (match := WAVE_START_PATTERN.fullmatch(path.name))}
 
 
 def canonical_wave_repair_files(reviews: Path) -> Sequence[RepairArtifact]:
@@ -1077,6 +1077,8 @@ def prepare_locked(project: Path, active_root: Path, slug: str) -> dict:
         require_archive_milestone(target.name, parsed_state)
         require_complete_transaction_inputs(active_root, target)
         require_canonical_transaction_inputs(active_root, target)
+        # Render-manifest asks this again, but after the move no new review cycle can start.
+        review_cycle_counts(active_root, shipping=True)
 
     archive = persisted_archive(project, state_path, slug, parsed_state)
     require_archive_milestone(archive.name, parsed_state)

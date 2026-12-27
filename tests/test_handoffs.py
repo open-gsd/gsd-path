@@ -2878,7 +2878,7 @@ Tasks reviewed: 2
             # A review that still lists the tombstone no longer matches the wave.
             review.write_bytes(original.encode("utf-8"))
             with self.assertRaisesRegex(
-                check_handoffs.HandoffError, "Tasks reviewed does not match Wave 1"
+                check_handoffs.HandoffError, "must review exactly T002 in task id order"
             ):
                 check_handoffs.validate_wave(root, review=relative)
 

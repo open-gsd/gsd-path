@@ -43,7 +43,9 @@ class DispatchDriverReviewTests(DispatchDriverCase):
         receipt = self.review(root, "--wait", "60", default_resources=True)
         self.assertEqual(receipt["status"], "pass", receipt)
         self.assertEqual(receipt["depth"], "full")
-        self.assertEqual(receipt["base"], head)
+        # The reviewers get the commit of the start record; the record of the review follows it.
+        self.assertEqual(receipt["base"], run_git(root, "rev-parse", "HEAD^").stdout.strip())
+        self.assertEqual(head, run_git(root, "rev-parse", "HEAD~2").stdout.strip())
         self.assertEqual(receipt["lenses"]["canonical"]["verdict"], "pass")
         self.assertFalse(receipt["panel_required"])
         review = root / ".project/review/wave-1.cycle1.md"
@@ -66,7 +68,7 @@ class DispatchDriverReviewTests(DispatchDriverCase):
         findings = receipt["findings"]
         self.assertEqual(findings.get("status", "ok"), "ok", findings)
         self.assertTrue(findings["fix_batches"], findings)
-        self.assertEqual(self.head(root), head)
+        self.assert_only_started(root, head)
         self.assertIn(".project/review/wave-1.cycle1.md", run_git(root, "status", "--porcelain", "-uall").stdout)
         self.assertEqual(self.branches(root), ["gsd-path/M001"])
 
@@ -248,7 +250,7 @@ class DispatchDriverReviewRepairTests(DispatchDriverCase):
                 self.assertTrue(any(item["kind"] == "helper-failure" and
                                     item["detail"] == "isolation.py retire: cleanup failed"
                                     for item in receipt["findings"]["structural_blockers"]))
-                self.assertEqual(self.head(root), head)
+                self.assert_only_started(root, head)
                 records = dispatch_driver.records_root(root) / "reviews"
                 for state in dispatch_driver.latest_states(records):
                     self.assertEqual(state["outcome"], "collected")
@@ -271,8 +273,9 @@ class DispatchDriverReviewRepairTests(DispatchDriverCase):
         self.assertEqual(self.round(root, "--wait", "60")["status"], "done")
         receipt = self.review(root, "--wait", "60", cycle=2)
         self.assertEqual(receipt["status"], "blocked", receipt)
-        self.assertEqual(receipt["blocked"][0]["reason"],
-                         f"previous cycle review is missing: {root.resolve() / '.project/review/wave-1.cycle1.md'}")
+        self.assertIn(f"previous cycle review is missing: {root.resolve() / '.project/review/wave-1.cycle1.md'}; "
+                      "run `dispatch_driver.py review ", receipt["blocked"][0]["reason"])
+        self.assertIn(" --cycle 1 ", receipt["blocked"][0]["reason"])
         self.assertEqual(self.branches(root), ["gsd-path/M001"])
 
     def test_review_refuses_verify_only_and_unlanded_waves(self) -> None:

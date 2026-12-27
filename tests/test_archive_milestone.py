@@ -924,7 +924,7 @@ wave: 1   # inline comment
             self.assertEqual(result.returncode, 0, result.stderr)
             stored = "demo works for credit - debit: - the board lists the store - the dashboard shows a badge"
             for relative, message in (
-                ("review/wave-1.cycle1.md", "does not match its owned success criteria"),
+                ("review/wave-1.cycle1.md", "SC1 heading text differs"),
                 ("review/FINAL.md", "heading text differs"),
             ):
                 with self.subTest(relative=relative):
@@ -969,7 +969,7 @@ wave: 1   # inline comment
                     wave.write_bytes(original.replace(old, f"- ✅ {criterion} — {evidence}").encode("utf-8"))
                     result = self.render_manifest(repo)
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("non-placeholder evidence", result.stderr)
+                    self.assertIn("wave-1.cycle1.md task T001 pass evidence", result.stderr)
 
     def test_render_manifest_checks_evidence_when_a_task_repeats_a_criterion_number(self) -> None:
         # Issue #374: a landed task with a repeated number must still archive.
@@ -1004,7 +1004,7 @@ wave: 1   # inline comment
                         result = self.render_manifest(repo)
                         self.assertNotEqual(result.returncode, 0)
                         self.assertIn(
-                            "wave-1.cycle1.md task T001 lacks non-placeholder evidence",
+                            "wave-1.cycle1.md task T001 pass evidence",
                             result.stderr,
                         )
 
@@ -2660,15 +2660,15 @@ python3 -c 'print(2)'
             self.make_repo(repo)
             project = repo / ".project"
             self.add_withdrawn_tombstone(project)
+            review = project / "review" / "wave-1.cycle1.md"
+            # The fixture commits the review before the landing; this one is new.
+            self.git(repo, "rm", "-q", "--cached", "--", str(review))
+            self.git(repo, "commit", "-q", "-m", "forget the early review")
+            review.write_bytes(review.read_bytes() + b"\n")
 
             self.assertEqual(discussion_validate.review_cycle_counts(project), [1])
-            self.assertEqual(
-                discussion_validate.archived_wave_tasks(project, [1]),
-                {1: [("T001", "demo")]},
-            )
 
             # A review that heads the tombstone no longer matches the live wave.
-            review = project / "review" / "wave-1.cycle1.md"
             review.write_bytes(
                 review.read_text(encoding="utf-8")
                 .replace("Tasks reviewed: 1", "Tasks reviewed: 2")
@@ -2679,7 +2679,7 @@ python3 -c 'print(2)'
                 .encode("utf-8"),
             )
             with self.assertRaisesRegex(
-                archive_milestone.ArchiveError, "do not match its wave task files"
+                archive_milestone.ArchiveError, "must review exactly T001 in task id order"
             ):
                 discussion_validate.review_cycle_counts(project)
 
@@ -2709,6 +2709,20 @@ python3 -c 'print(2)'
             )
             self.assertIn("status: withdrawn", task.read_text(encoding="utf-8"))
 
+            # T001 had landed, so the review from before the withdrawal does not cover it.
+            with self.assertRaisesRegex(
+                archive_milestone.ArchiveError, "older than the withdrawal of T001"
+            ):
+                discussion_validate.review_cycle_counts(project)
+
+            # It never landed: no work is left to complete.
+            task.write_bytes(task.read_text(encoding="utf-8").replace("status: withdrawn", "status: pending").encode("utf-8"))
+            subprocess.run(["git", "rm", "-q", "--cached", "--", str(task)], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "forget the landing"], cwd=repo, check=True)
+            subprocess.run(["git", "add", "--", str(task)], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "plan the task again"], cwd=repo, check=True)
+            task.write_bytes(task.read_text(encoding="utf-8").replace("status: pending", "status: withdrawn").encode("utf-8"))
+            (project / "review/wave-1.cycle1.md").unlink()
             with self.assertRaisesRegex(
                 archive_milestone.ArchiveError, "has only withdrawn tasks"
             ):
@@ -2785,7 +2799,7 @@ Tasks reviewed: 2
                 .replace("- ❌ demo works", "- ✅ demo works").encode("utf-8"),
             )
             with self.assertRaisesRegex(
-                archive_milestone.ArchiveError, "requires a later review cycle"
+                archive_milestone.ArchiveError, "must review exactly T001, T002"
             ):
                 discussion_validate.review_cycle_counts(project)
 
@@ -2864,11 +2878,21 @@ Tasks reviewed: 2
             repo = Path(temporary_directory)
             self.make_repo(repo)
             plan = repo / ".project" / "plan" / "PLAN.md"
-            plan.write_bytes(
-                plan.read_text(encoding="utf-8").replace("Review depth: full", "Review depth: deep").encode("utf-8")
-            )
+            full = plan.read_bytes()
+            deep = full.replace(b"Review depth: full", b"Review depth: deep")
+            plan.write_bytes(deep)
 
+            # Prepare refuses before it moves a file, because after the move no new review can start.
+            prepare = self.run_command(
+                sys.executable, str(ARCHIVE_SCRIPT), "prepare", "--repo", str(repo), "--slug", "demo", cwd=PROJECT_ROOT
+            )
+            self.assertNotEqual(prepare.returncode, 0)
+            self.assertIn("contract and adversarial reviews for PLAN depth deep", prepare.stderr)
+            self.assertEqual(plan.read_bytes(), deep)
+
+            plan.write_bytes(full)
             archive = self.prepare_archive(repo)
+            (archive / "plan" / "PLAN.md").write_bytes(deep)
             self.write_manifest(archive)
             preflight = self.preflight(repo)
 
@@ -3035,7 +3059,9 @@ Tasks reviewed: 2
     def test_deep_review_lens_content_is_validated(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             archive = Path(temporary_directory)
-            (archive / "plan").mkdir()
+            for directory in ("plan", "intent"):
+                (archive / directory).mkdir()
+            (archive / "intent" / "INTENT.md").write_bytes(b"# Intent\n\n## Success criteria\n\n1. demo works\n")
             (archive / "tasks").mkdir()
             (archive / "review").mkdir()
             (archive / "plan" / "PLAN.md").write_bytes(
@@ -3048,6 +3074,12 @@ Tasks reviewed: 2
 | T001 | demo | — | demo.py |
 
 Review depth: deep
+
+## Intent coverage
+
+| Criterion | Task | Acceptance |
+|-----------|------|------------|
+| SC1 | T001 | AC1 |
 """.encode("utf-8")
             )
             (archive / "tasks" / "T001-demo.md").write_bytes(
@@ -3082,13 +3114,15 @@ Tasks reviewed: 1
 """.encode("utf-8")
             )
 
-            with self.assertRaisesRegex(archive_milestone.ArchiveError, "review depth"):
+            with self.assertRaisesRegex(archive_milestone.ArchiveError, "Depth does not match PLAN.md"):
                 archive_milestone.review_cycle_counts(archive)
 
     def test_wave_review_cannot_substitute_another_plan_waves_tasks(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             archive = Path(temporary_directory)
-            (archive / "plan").mkdir()
+            for directory in ("plan", "intent"):
+                (archive / directory).mkdir()
+            (archive / "intent" / "INTENT.md").write_bytes(b"# Intent\n\n## Success criteria\n\n1. demo works\n")
             (archive / "tasks").mkdir()
             (archive / "review").mkdir()
             (archive / "plan" / "PLAN.md").write_bytes(
@@ -3105,6 +3139,12 @@ Tasks reviewed: 1
 | Task | Title | Deps | Files |
 |------|-------|------|-------|
 | T002 | second task | T001 | second.py |
+
+## Intent coverage
+
+| Criterion | Task | Acceptance |
+|-----------|------|------------|
+| SC1 | T001 | AC1 |
 """.encode("utf-8")
             )
             (archive / "tasks" / "T001-first.md").write_bytes(
@@ -3130,7 +3170,7 @@ Tasks reviewed: 1
 
             with self.assertRaisesRegex(
                 archive_milestone.ArchiveError,
-                "tasks and titles do not match its wave task files in order",
+                "must review exactly T001 in task id order",
             ):
                 archive_milestone.review_cycle_counts(archive)
 
@@ -3406,7 +3446,7 @@ Tasks reviewed: 1
             preflight = self.preflight(repo)
 
             self.assertNotEqual(preflight.returncode, 0)
-            self.assertIn("non-placeholder evidence", preflight.stderr)
+            self.assertIn("pass evidence is empty", preflight.stderr)
 
     def test_review_evidence_distinguishes_generics_from_placeholders(self) -> None:
         for observation in (
@@ -3418,9 +3458,7 @@ Tasks reviewed: 1
             "`Queues unavailable: <stored reason>`",
         ):
             with self.subTest(observation=observation):
-                self.assertTrue(discussion_validate.meaningful_review_evidence(
-                    [f"- ✅ {observation}"], "✅"
-                ))
+                check_handoffs._non_placeholder(observation, "evidence")
         for observation in (
             "<T>",
             "<record observation>",
@@ -3429,9 +3467,8 @@ Tasks reviewed: 1
             "none",
         ):
             with self.subTest(observation=observation):
-                self.assertFalse(discussion_validate.meaningful_review_evidence(
-                    [f"- ✅ {observation}"], "✅"
-                ))
+                with self.assertRaises(check_handoffs.HandoffError):
+                    check_handoffs._non_placeholder(observation, "evidence")
 
     def test_contains_placeholder_skips_code_spans_not_whole_quoted_tokens(self) -> None:
         self.assertFalse(
@@ -3523,7 +3560,7 @@ Tasks reviewed: 1
             preflight = self.preflight(repo)
 
             self.assertNotEqual(preflight.returncode, 0)
-            self.assertIn("SC1 lacks non-placeholder evidence", preflight.stderr)
+            self.assertIn("SC1 lacks pass evidence", preflight.stderr)
 
     def test_preflight_rejects_a_passing_wave_for_an_unknown_task(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

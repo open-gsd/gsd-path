@@ -30,6 +30,10 @@ tasks in this wave as the rubric. For each task:
    the diff cannot check the criterion. Never use the primary worktree
    or branch tip as task evidence. Do not create or remove Git worktrees
    yourself.
+   A task that the owner withdrew after it landed keeps its section. Its
+   criteria bind nobody: judge the code that is there now, removed or kept,
+   against the owner's ruling in its Log. A task withdrawn before it landed
+   has no section.
 4. Mark `pass` or `fail`. Before the evidence separator (` — `), name the
    criterion (see Review file format below): copy the complete task
    acceptance or interface criterion verbatim, or — on a `pass` line only —
@@ -91,6 +95,9 @@ a different reason. Use only the wave-review template.
 these rules, and `scripts/review_findings.py` cannot group a failure whose
 criterion text does not match. Apply the rules before you write the file.
 
+- **Header fields.** The `# Review — wave N, cycle C` heading, `Wave verdict:`,
+  `Cycle:`, `Depth:`, `Tasks reviewed:` and, in a deep review, `Lens:` each
+  stand on one line, once, outside comments.
 - **Section order.** Put the `## T### —` sections in task id order (T001
   before T002). The order of the PLAN.md wave table does not apply. A `pass`
   review has one section for each task of the wave.

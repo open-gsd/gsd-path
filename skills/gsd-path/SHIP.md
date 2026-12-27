@@ -263,7 +263,9 @@ The persisted `STATE.archive` field is the transaction identity.
    `wave-N.cycleC.repair-T###.json` receipts are auxiliary evidence, not review
    verdicts; their payload identity must match their filename. Same-wave repair
    tasks enter review coverage only after their receipt's source cycle, and a
-   later review cycle is required. Concrete evidence may contain generic types
+   later review cycle is required. A `wave-N.cycleC.started.json` start record
+   moves with its review; a started last cycle without a passing review blocks
+   the archive. Concrete evidence may contain generic types
    such as `Result<T>` or comparisons. Markdown code spans with matching
    backtick delimiters may contain placeholder-shaped quoted evidence, such
    as `Queues unavailable: <stored reason>`. A whole value containing only

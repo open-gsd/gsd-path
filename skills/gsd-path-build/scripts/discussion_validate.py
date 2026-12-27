@@ -12,7 +12,7 @@ import re
 import shutil
 from datetime import date
 from pathlib import Path, PurePosixPath
-from typing import Optional, Sequence
+from typing import Sequence
 
 if __package__:
     from .pipeline_state import PipelineState
@@ -700,299 +700,9 @@ def validate_gap_reviews(archive: Path, reviewed_head: str) -> None:
             raise ArchiveError(f"{path.name} pass must use Fix direction: none")
 
 
-def meaningful_review_evidence(lines: Sequence[str], marker: str, task_text: str = "") -> bool:
-    if __package__:
-        from .check_handoffs import task_review_observation
-    else:
-        try:
-            from check_handoffs import task_review_observation
-        except ImportError:  # pragma: no cover - package import used by tests
-            from scripts.check_handoffs import task_review_observation
-
-    prefix = f"- {marker} "
-    evidence = []
-    for line in lines:
-        stripped = line.strip()
-        if not stripped.startswith(prefix):
-            continue
-        item = task_review_observation(stripped.removeprefix(prefix), task_text)
-        # Keep the code spans intact: unquoting first would drop a leading or
-        # trailing backtick and unbalance every span after it, so quoted code
-        # would read as an unfilled placeholder.
-        evidence.append(item.strip())
-    return bool(evidence) and all(
-        item.strip("`")
-        and item.strip("`").casefold() not in {"none", "n/a", "null"}
-        and archive_milestone.PLACEHOLDER_PATTERN.fullmatch(item.strip("`")) is None
-        # Blank the code spans before the scan, so a placeholder-shaped token
-        # that is quoted evidence is not read as an unfilled placeholder.
-        and re.search(
-            r"(?<!\w)<[a-zA-Z][^<>\n]*>",
-            archive_milestone.CODE_SPAN_PATTERN.sub(" ", item),
-        ) is None
-        for item in evidence
-    )
-
-
-def archived_wave_tasks(
-    archive: Path, wave_numbers: Sequence[int]
-) -> dict[int, Sequence[tuple[str, str]]]:
-    tasks: dict[int, list[tuple[str, str]]] = {
-        wave: [] for wave in wave_numbers
-    }
-    withdrawn: set[int] = set()
-    seen = set()
-    for path in archive_milestone.canonical_task_files(archive / "tasks"):
-        content = path.read_text(encoding="utf-8")
-        task_id = archive_milestone.frontmatter_value(content, "id")
-        title = archive_milestone.frontmatter_value(content, "title")
-        wave_text = archive_milestone.frontmatter_value(content, "wave")
-        if task_id is None or title is None or wave_text is None:
-            raise ArchiveError(f"{path.name} is missing id, title, or wave")
-        if task_id in seen or not path.name.startswith(f"{task_id}-"):
-            raise ArchiveError(f"{path.name} has an invalid or repeated task id")
-        seen.add(task_id)
-        try:
-            wave = int(wave_text)
-        except ValueError as error:
-            raise ArchiveError(f"{path.name} has an invalid wave") from error
-        if wave not in tasks:
-            raise ArchiveError(f"{path.name} names unknown Wave {wave}")
-        if archive_milestone.contains_placeholder(title):
-            raise ArchiveError(f"{path.name} has an incomplete title")
-        # A cited withdrawn tombstone produced no live work, so no wave review
-        # heads it — the same exclusion the wave gate applies (#483, #578). An
-        # uncited tombstone is a dropped obligation and still fails.
-        if archive_milestone.frontmatter_value(content, "status") == "withdrawn":
-            if not _common.withdrawn_citations(content):
-                raise ArchiveError(
-                    f"{task_id} is withdrawn without an owner citation; append a "
-                    "`- Withdrawn — <YYYY-MM-DD>: <owner ruling verbatim>` Log entry"
-                )
-            withdrawn.add(wave)
-            continue
-        tasks[wave].append((task_id, title))
-    for wave, members in tasks.items():
-        if not members:
-            if wave in withdrawn:
-                raise ArchiveError(
-                    f"plan Wave {wave} has only withdrawn tasks; it has no live work to review"
-                )
-            raise ArchiveError(f"plan Wave {wave} has no task files")
-    return tasks
-
-
-def plan_wave_criteria(
-    archive: Path,
-    plan_text: str,
-    wave_tasks: dict[int, Sequence[tuple[str, str]]],
-) -> dict[int, Sequence[tuple[str, str]]]:
-    intent_path = archive / "intent" / "INTENT.md"
-    if not intent_path.exists() and not intent_path.is_symlink():
-        return {wave: () for wave in wave_tasks}
-    criteria = archived_intent_criteria(archive)
-    lines = plan_text.splitlines()
-    if lines.count("## Intent coverage") != 1:
-        raise ArchiveError("PLAN.md requires one Intent coverage section")
-    coverage = section_lines(lines, "## Intent coverage", "PLAN.md")
-    rows = []
-    for line in coverage:
-        if not re.match(r"^\|\s*SC\d", line.strip()):
-            continue
-        match = PLAN_COVERAGE_ROW_PATTERN.fullmatch(line.strip())
-        if match is None:
-            raise ArchiveError("PLAN.md has a malformed Intent coverage row")
-        rows.append((match.group(1), match.group(2), match.group(3).strip()))
-    if not rows:
-        raise ArchiveError("PLAN.md Intent coverage has no rows")
-    known_tasks = {
-        task_id for tasks in wave_tasks.values() for task_id, _title in tasks
-    }
-    seen = set()
-    for sc_id, task_id, acceptance in rows:
-        number = int(sc_id.removeprefix("SC"))
-        if number not in criteria:
-            raise ArchiveError(f"PLAN.md Intent coverage names unknown {sc_id}")
-        if task_id not in known_tasks:
-            raise ArchiveError(f"PLAN.md Intent coverage names unknown {task_id}")
-        if not acceptance or archive_milestone.contains_placeholder(acceptance):
-            raise ArchiveError("PLAN.md Intent coverage has incomplete acceptance evidence")
-        if (sc_id, task_id, acceptance) in seen:
-            raise ArchiveError("PLAN.md Intent coverage repeats a row")
-        seen.add((sc_id, task_id, acceptance))
-    result = {}
-    for wave, tasks in wave_tasks.items():
-        task_ids = {task_id for task_id, _title in tasks}
-        owned_numbers = sorted(
-            {
-                int(sc_id.removeprefix("SC"))
-                for sc_id, task_id, _acceptance in rows
-                if task_id in task_ids
-            }
-        )
-        result[wave] = tuple(
-            (f"SC{number}", criteria[number]) for number in owned_numbers
-        )
-    return result
-
-
-def validate_wave_review(
-    path: Path,
-    expected_tasks: Sequence[tuple[str, str]],
-    expected_criteria: Sequence[tuple[str, str]],
-    expected_depth: str,
-    expected_lens: Optional[str] = None,
-    task_texts: Optional[dict[str, str]] = None,
-    *,
-    is_last_cycle: bool = True,
-) -> Sequence[str]:
-    lines = path.read_text(encoding="utf-8").splitlines()
-    depth = completed_field(lines, "Depth:", path.name)
-    if depth not in {"full", "deep", "verify-only"}:
-        raise ArchiveError(f"{path.name} has an invalid review depth")
-    if is_last_cycle and depth != expected_depth:
-        raise ArchiveError(f"{path.name} has an invalid review depth")
-    if expected_lens is not None:
-        lens = completed_field(lines, "Lens:", path.name)
-        if lens != expected_lens:
-            raise ArchiveError(f"{path.name} Lens field does not match its filename")
-    wave_verdict = completed_field(lines, "Wave verdict:", path.name)
-    reviewed = completed_field(lines, "Tasks reviewed:", path.name)
-    if not reviewed.isdigit() or int(reviewed) < 1:
-        raise ArchiveError(f"{path.name} requires a positive task count")
-
-    headings = []
-    for index, line in enumerate(lines):
-        match = WAVE_TASK_HEADING_PATTERN.fullmatch(line)
-        if match:
-            headings.append((index, match.group(1), match.group(2), match.group(3)))
-    if len(headings) != int(reviewed):
-        raise ArchiveError(f"{path.name} task count does not match Tasks reviewed")
-    task_ids = [task_id for _, task_id, _, _ in headings]
-    if len(task_ids) != len(set(task_ids)):
-        raise ArchiveError(f"{path.name} repeats a reviewed task")
-    actual_tasks = [(task_id, " ".join(title.split())) for _, task_id, title, _ in headings]
-    normalized_expected = [
-        (task_id, " ".join(title.split())) for task_id, title in expected_tasks
-    ]
-    expected_by_id = dict(normalized_expected)
-    enforce_plan_tasks = is_last_cycle and wave_verdict != "blocked"
-    if enforce_plan_tasks:
-        if actual_tasks != normalized_expected:
-            raise ArchiveError(
-                f"{path.name} tasks and titles do not match its wave task files in order"
-            )
-    else:
-        known_ids = set(expected_by_id)
-        for task_id in task_ids:
-            if task_id not in known_ids:
-                raise ArchiveError(
-                    f"{path.name} tasks and titles do not match its wave task files in order"
-                )
-        plan_order = [task_id for task_id, _title in normalized_expected]
-        reviewed_order = [task_id for task_id in plan_order if task_id in task_ids]
-        if task_ids != reviewed_order:
-            raise ArchiveError(
-                f"{path.name} tasks and titles do not match its wave task files in order"
-            )
-        for _index, task_id, title, _verdict in headings:
-            expected_title = expected_by_id.get(task_id)
-            if expected_title is not None and " ".join(title.split()) != expected_title:
-                raise ArchiveError(
-                    f"{path.name} tasks and titles do not match its wave task files in order"
-                )
-
-    verdicts = []
-    for position, (heading_index, _task_id, _title, verdict) in enumerate(headings):
-        next_task = (
-            headings[position + 1][0]
-            if position + 1 < len(headings)
-            else len(lines)
-        )
-        next_section = next(
-            (
-                index
-                for index in range(heading_index + 1, next_task)
-                if lines[index].startswith("## ")
-            ),
-            next_task,
-        )
-        task_lines = lines[heading_index + 1 : next_section]
-        marker = "✅" if verdict == "pass" else "❌"
-        if not meaningful_review_evidence(task_lines, marker, (task_texts or {}).get(_task_id, "")):
-            raise ArchiveError(
-                f"{path.name} task {task_ids[position]} lacks non-placeholder evidence"
-            )
-        verdicts.append(verdict)
-
-    if not is_last_cycle:
-        return verdicts
-
-    coverage_indexes = [
-        index for index, line in enumerate(lines) if line == "## Intent coverage"
-    ]
-    if not expected_criteria:
-        if coverage_indexes:
-            start = coverage_indexes[0] + 1
-            end = next(
-                (
-                    index
-                    for index in range(start, len(lines))
-                    if lines[index].startswith("## ")
-                ),
-                len(lines),
-            )
-            if any(WAVE_SC_HEADING_PATTERN.fullmatch(line) for line in lines[start:end]):
-                raise ArchiveError(f"{path.name} names unowned success criteria")
-        return verdicts
-    if len(coverage_indexes) != 1:
-        raise ArchiveError(f"{path.name} requires one Intent coverage section")
-    coverage_start = coverage_indexes[0] + 1
-    coverage_end = next(
-        (
-            index
-            for index in range(coverage_start, len(lines))
-            if lines[index].startswith("## ")
-        ),
-        len(lines),
-    )
-    criterion_headings = []
-    for index in range(coverage_start, coverage_end):
-        line = lines[index]
-        if not line.startswith("### "):
-            continue
-        match = WAVE_SC_HEADING_PATTERN.fullmatch(line)
-        if match is None:
-            raise ArchiveError(f"{path.name} has an invalid Intent coverage heading")
-        criterion_headings.append(
-            (index, match.group(1), " ".join(match.group(2).split()), match.group(3))
-        )
-    actual = [(sc_id, text) for _, sc_id, text, _ in criterion_headings]
-    if len(actual) != len(expected_criteria) or any(
-        sc_id != expected_id or not _common.quotes_criterion(text, expected)
-        for (sc_id, text), (expected_id, expected) in zip(actual, expected_criteria)
-    ):
-        raise ArchiveError(
-            f"{path.name} Intent coverage does not match its owned success criteria"
-        )
-    for position, (heading_index, sc_id, _text, verdict) in enumerate(
-        criterion_headings
-    ):
-        section_end = (
-            criterion_headings[position + 1][0]
-            if position + 1 < len(criterion_headings)
-            else coverage_end
-        )
-        marker = "✅" if verdict == "pass" else "❌"
-        if not meaningful_review_evidence(
-            lines[heading_index + 1 : section_end], marker
-        ):
-            raise ArchiveError(f"{path.name} {sc_id} lacks non-placeholder evidence")
-        if verdict == "fail" and wave_verdict == "pass":
-            raise ArchiveError(
-                f"{path.name} passes while owned success criterion {sc_id} fails"
-            )
-    return verdicts
+# check_handoffs.wave_review is the one check of a wave review. An older
+# archive_milestone that is loaded with this module still imports these names.
+meaningful_review_evidence = archived_wave_tasks = plan_wave_criteria = validate_wave_review = None
 
 
 def plan_wave_depths(plan_text: str) -> tuple[Sequence[int], dict[int, str]]:
@@ -1023,173 +733,68 @@ def plan_wave_depths(plan_text: str) -> tuple[Sequence[int], dict[int, str]]:
     return wave_numbers, wave_depths
 
 
-def review_cycle_counts(archive: Path) -> Sequence[int]:
-    plan = archive / "plan" / "PLAN.md"
-    plan_text = plan.read_text(encoding="utf-8")
-    wave_numbers, wave_depths = plan_wave_depths(plan_text)
-    wave_tasks = archived_wave_tasks(archive, wave_numbers)
+def review_cycle_counts(archive: Path, *, shipping: bool = False) -> Sequence[int]:
+    """The review cycles of every reviewed wave, in an archive or in the active project.
+
+    `shipping` asks about the active project what its archive will be asked.
+    """
+    if __package__:
+        from . import check_handoffs
+    else:
+        try:
+            import check_handoffs
+        except ImportError:  # pragma: no cover - package import used by tests
+            from scripts import check_handoffs
+
+    wave_numbers, wave_depths = plan_wave_depths((archive / "plan" / "PLAN.md").read_text(encoding="utf-8"))
+    review = archive / "review"
+    wave_artifacts = archive_milestone.canonical_wave_files(review)
+    archive_milestone.validate_wave_skeptic_files(review, wave_depths, wave_artifacts)
+    cycles: dict[int, set[int]] = {}
+    for artifact in wave_artifacts:
+        cycles.setdefault(artifact.wave, set()).add(artifact.cycle)
+    if not set(cycles) <= set(wave_numbers):
+        raise ArchiveError("review cycle waves do not match PLAN.md")
+
+    moved = archive.parent.name == "archive"
+    root = archive.parent.parent.parent if moved else archive.parent
+    counts = []
+    try:
+        for wave in wave_numbers:
+            reviewed = check_handoffs.wave_review(
+                root, archive.relative_to(root).as_posix(), wave, archived=moved or shipping)
+            if reviewed is not None:
+                counts.append(reviewed["cycle"])
+    except check_handoffs.HandoffError as error:
+        raise ArchiveError(str(error)) from error
     task_texts = {
         path.name.split("-", 1)[0]: path.read_text(encoding="utf-8")
         for path in archive_milestone.canonical_task_files(archive / "tasks")
     }
-    wave_criteria = plan_wave_criteria(archive, plan_text, wave_tasks)
-
-    artifacts = {}
-    panel_config = archive_milestone.plan_review_panel_config(plan_text)
-    panel_skip_receipts = archive_milestone.canonical_wave_panel_skip_files(archive / "review")
-    repair_receipts = archive_milestone.canonical_wave_repair_files(archive / "review")
-    repair_introductions = {}
-    for receipt in repair_receipts:
+    if all(archive_milestone.frontmatter_value(text, "status") == "withdrawn" for text in task_texts.values()):
+        raise ArchiveError("the plan has only withdrawn tasks; it has no live work to complete")
+    repaired = set()
+    for receipt in archive_milestone.canonical_wave_repair_files(review):
         task_text = task_texts.get(receipt.task)
         if task_text is None or "## Review findings" not in task_text:
-            raise ArchiveError(
-                f"{receipt.path.name} does not name an archived repair task"
-            )
-        if receipt.task in repair_introductions:
+            raise ArchiveError(f"{receipt.path.name} does not name an archived repair task")
+        if receipt.task in repaired:
             raise ArchiveError(f"multiple repair receipts name {receipt.task}")
-        repair_introductions[receipt.task] = (receipt.wave, receipt.cycle)
-    wave_artifacts = archive_milestone.canonical_wave_files(archive / "review")
-    archive_milestone.validate_wave_skeptic_files(archive / "review", wave_depths, wave_artifacts)
-    # A repair wave — every task of the wave carries a Review findings section —
-    # is judged by the next review cycle of its source wave, never by an
-    # artifact of its own (build-native.md); an artifact it does have is still
-    # validated below. The heading test matches build_state's parsed-section
-    # rule, so a template comment mentioning the section does not qualify.
-    repair_waves = {
-        wave for wave in wave_numbers
-        if wave_tasks[wave]
-        and all(
-            re.search(r"(?m)^## Review findings\s*$", task_texts[task_id])
-            for task_id, _ in wave_tasks[wave]
-        )
-    }
-    for path, wave, cycle, lens in wave_artifacts:
-        if lens == "panel":
-            artifacts.setdefault(wave, {}).setdefault(cycle, {})[lens] = path
-            continue
-        lines = path.read_text(encoding="utf-8").splitlines()
-        expected_heading = f"# Review — wave {wave}, cycle {cycle}"
-        if lines.count(expected_heading) != 1:
-            raise ArchiveError(f"{path.name} heading does not match its filename")
-        recorded_cycle = completed_field(lines, "Cycle:", path.name)
-        if recorded_cycle != str(cycle):
-            raise ArchiveError(f"{path.name} Cycle field does not match its filename")
-        verdict = completed_field(lines, "Wave verdict:", path.name)
-        if verdict not in {"pass", "blocked"}:
-            raise ArchiveError(f"{path.name} has an invalid wave verdict")
-        artifacts.setdefault(wave, {}).setdefault(cycle, {})[lens] = path
-    if any(wave not in wave_numbers for wave in artifacts) or any(
-        wave not in artifacts for wave in wave_numbers if wave not in repair_waves
-    ):
-        raise ArchiveError("review cycle waves do not match PLAN.md")
-    for receipt in repair_receipts:
-        if receipt.wave not in artifacts or receipt.cycle not in artifacts[receipt.wave]:
-            raise ArchiveError(
-                f"{receipt.path.name} does not match an archived review cycle"
-            )
+        repaired.add(receipt.task)
+        if receipt.cycle not in cycles.get(receipt.wave, ()):
+            raise ArchiveError(f"{receipt.path.name} does not match an archived review cycle")
         if (
-            any(task_id == receipt.task for task_id, _ in wave_tasks[receipt.wave])
-            and max(artifacts[receipt.wave]) <= receipt.cycle
+            archive_milestone.frontmatter_value(task_text, "wave") == str(receipt.wave)
+            and max(cycles[receipt.wave]) <= receipt.cycle
         ):
-            raise ArchiveError(
-                f"{receipt.path.name} requires a later review cycle for its repair task"
-            )
-
-    counts = []
-    for wave in sorted(artifacts):
-        cycles = artifacts[wave]
-        if sorted(cycles) != list(range(1, max(cycles) + 1)):
-            raise ArchiveError(f"review cycles for wave {wave} are not contiguous")
-        wave_verdicts = {}
-        task_verdicts = {}
-        for cycle, reviews in cycles.items():
-            depth = wave_depths[wave]
-            gate = {lens: path for lens, path in reviews.items() if lens != "panel"}
-            if depth == "deep":
-                if set(gate) != {"contract", "adversarial"}:
-                    raise ArchiveError(
-                        f"wave {wave} cycle {cycle} requires contract and adversarial "
-                        "reviews for PLAN depth deep"
-                    )
-                expected = tuple(
-                    (gate[lens], depth, lens) for lens in ("contract", "adversarial")
-                )
-            else:
-                if set(gate) != {None}:
-                    raise ArchiveError(
-                        f"wave {wave} cycle {cycle} requires one base review "
-                        f"for PLAN depth {depth}"
-                    )
-                expected = ((gate[None], depth, None),)
-            receipt = panel_skip_receipts.pop((wave, cycle), None)
-            if panel_config["mode"] != "off" and depth in {"full", "deep"}:
-                has_panel = "panel" in reviews
-                if has_panel == (receipt is not None):
-                    raise ArchiveError(
-                        f"wave {wave} cycle {cycle} requires exactly one panel artifact "
-                        "or canonical skipped-panel receipt"
-                    )
-                if receipt is not None:
-                    archive_milestone.validate_panel_skip_receipt(
-                        receipt, str(panel_config["mode"])
-                    )
-            elif receipt is not None:
-                raise ArchiveError(f"unexpected skipped-panel receipt: {receipt.name}")
-
-            wave_verdicts[cycle] = []
-            task_verdicts[cycle] = []
-            expected_tasks = [
-                task
-                for task in wave_tasks[wave]
-                if task[0] not in repair_introductions
-                or repair_introductions[task[0]][0] != wave
-                or cycle > repair_introductions[task[0]][1]
-            ]
-            for path, depth, lens in expected:
-                lines = path.read_text(encoding="utf-8").splitlines()
-                wave_verdicts[cycle].append(completed_field(lines, "Wave verdict:", path.name))
-                task_verdicts[cycle].extend(
-                    validate_wave_review(
-                        path,
-                        expected_tasks,
-                        wave_criteria[wave],
-                        depth,
-                        lens,
-                        task_texts,
-                        is_last_cycle=cycle == max(cycles),
-                    )
-                )
-            if cycle != max(cycles) and "blocked" not in wave_verdicts[cycle]:
-                # A superseded pass cycle is allowed only when it could not close
-                # the wave: it fails the checks a last cycle must pass.
-                try:
-                    for path, depth, lens in expected:
-                        validate_wave_review(
-                            path,
-                            expected_tasks,
-                            wave_criteria[wave],
-                            depth,
-                            lens,
-                            task_texts,
-                            is_last_cycle=True,
-                        )
-                except ArchiveError:
-                    pass
-                else:
-                    raise ArchiveError(
-                        f"superseded review cycle {cycle} for wave {wave} "
-                        "must include a blocked Wave verdict"
-                    )
-
-        last_cycle = max(cycles)
-        if any(verdict != "pass" for verdict in wave_verdicts[last_cycle]):
-            raise ArchiveError(f"last review cycle for wave {wave} did not pass")
-        if any(task_verdict != "pass" for task_verdict in task_verdicts[last_cycle]):
-            raise ArchiveError(f"last review cycle for wave {wave} has a failed task")
-        counts.append(last_cycle)
-    if panel_skip_receipts:
-        names = ", ".join(path.name for path in panel_skip_receipts.values())
-        raise ArchiveError(f"skipped-panel receipts do not match review cycles: {names}")
+            raise ArchiveError(f"{receipt.path.name} requires a later review cycle for its repair task")
+    unmatched = [
+        path.name
+        for (wave, cycle), path in archive_milestone.canonical_wave_panel_skip_files(review).items()
+        if cycle not in cycles.get(wave, ())
+    ]
+    if unmatched:
+        raise ArchiveError(f"skipped-panel receipts do not match review cycles: {', '.join(unmatched)}")
     return counts
 
 
@@ -1331,7 +936,11 @@ def validate_manifest(project: Path, archive: Path, state: PipelineState) -> tup
         r"(?:\s+Attested:\s+([1-9]\d*))?",
         fields["Waves:"],
     )
-    if not counts:
+    task_texts = {
+        path.name.split("-", 1)[0]: path.read_text(encoding="utf-8")
+        for path in archive_milestone.canonical_task_files(archive / "tasks")
+    }
+    if all(archive_milestone.frontmatter_value(text, "status") == "withdrawn" for text in task_texts.values()):
         raise ArchiveError("manifest Waves field has an invalid format")
     recorded_waves, done_tasks, total_tasks = (int(counts.group(index)) for index in (1, 2, 3))
     cycles = [int(value) for value in counts.group(4).split("/")]
@@ -1449,9 +1058,6 @@ if __package__:  # imported as scripts.discussion_validate
         MANIFEST_FIELDS,
         MANIFEST_HEADINGS,
         MANIFEST_TEMP_NAME,
-        PLAN_COVERAGE_ROW_PATTERN,
-        WAVE_SC_HEADING_PATTERN,
-        WAVE_TASK_HEADING_PATTERN,
         ArchiveError,
     )
 else:  # standalone script or sibling import
@@ -1472,8 +1078,5 @@ else:  # standalone script or sibling import
         MANIFEST_FIELDS,
         MANIFEST_HEADINGS,
         MANIFEST_TEMP_NAME,
-        PLAN_COVERAGE_ROW_PATTERN,
-        WAVE_SC_HEADING_PATTERN,
-        WAVE_TASK_HEADING_PATTERN,
         ArchiveError,
     )

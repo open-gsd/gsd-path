@@ -71,19 +71,24 @@ VERIFY_BLOCK_PATTERN = re.compile(r"```bash[ \t]*\n(?P<block>.*?)```", re.DOTALL
 # One definition shared by every gate that reads the representation.
 WITHDRAWN_CITATION = re.compile(
     r"^- Withdrawn — (?P<date>\d{4}-\d{2}-\d{2}): (?P<ruling>.+)$", re.MULTILINE)
+# What is left of a ruling that nobody filled in.
+_NOT_A_RULING = re.compile(
+    r"<[^<>\n]*>|\b(?:owner ruling(?: verbatim)?|none|n/a|null|tbd|todo)\b", re.IGNORECASE)
 
 
 def withdrawn_citations(task_text: str) -> list[str]:
     """The owner citations in a withdrawn task's Log, as `date: ruling`.
 
     The Log is the append-only record of rulings; a Withdrawn line in any
-    other section is not the citation the gates accept (#483).
+    other section is not the citation the gates accept (#483). A blank ruling
+    or the template text is not the owner's words, so it does not count.
     """
     body = section_body(task_text, "Log")
     if body is None:
         return []
     return [f"{m.group('date')}: {m.group('ruling')}"
-            for m in WITHDRAWN_CITATION.finditer(body)]
+            for m in WITHDRAWN_CITATION.finditer(body)
+            if re.search(r"[^\W\d_]", _NOT_A_RULING.sub("", m.group("ruling")))]
 
 
 # The pre-#518 Corrections form: `- <date>: <ruling>` under `## Corrections`.
