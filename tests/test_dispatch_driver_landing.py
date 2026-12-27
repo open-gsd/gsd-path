@@ -2,6 +2,7 @@
 import io
 import itertools
 import json
+import os
 import re
 import shlex
 import shutil
@@ -282,6 +283,43 @@ class DispatchDriverEarlierVerifyTests(DispatchDriverCase):
         self.assertEqual(self.head(root), head)
         self.assertNotIn("status: done", (root / ".project/tasks/T002-demo.md").read_text(encoding="utf-8"))
 
+    def serial_second_wave(self) -> dict:
+        managed = self.root.parent / "managed"
+        with mock.patch.dict(os.environ, {"GSD_PATH_WORKTREE_ROOT": str(managed)}):
+            task_parent = dispatch_driver.isolation.sidecar_root(self.root, "task", "T002").parent
+            task_parent.mkdir(parents=True, exist_ok=True)
+            task_parent.chmod(0o555)
+            try:
+                receipt = self.round(self.root, "--wait", "60", wave=2)
+            finally:
+                task_parent.chmod(0o755)
+
+        probes = [Path(step["result"]["worktree"]).parent.name for step in receipt["steps"]
+                  if step["script"] == "isolation.probe_worktree" and step["result"]["status"] == "ok"]
+        self.assertEqual(probes, ["verify"])
+        return receipt
+
+    def test_inherited_heavy_verify_serializes_otherwise_independent_tasks(self) -> None:
+        root = self.root
+        self.fixture(root, wave_t002=2, files_t002="src/app.py", verify_t002="test -f src/app.py")
+        test_handoffs.HandoffValidationTests().write_coverage_task(
+            root, "T003", "- None", wave=2, files="src/b.py", verify="test -f src/b.py")
+        for task_id in ("T001", "T003"):
+            task = root / f".project/tasks/{task_id}-demo.md"
+            task.write_bytes(task.read_text(encoding="utf-8").replace(
+                "\n## Log", "\nHeavy: yes\n\n## Log").encode("utf-8"))
+        plan = root / ".project/plan/PLAN.md"
+        plan.write_bytes(plan.read_text(encoding="utf-8").replace(
+            "| T002 | Demo task T002 | — | src/app.py |\n",
+            "| T002 | Demo task T002 | — | src/app.py |\n| T003 | Demo task T003 | — | src/b.py |\n").encode("utf-8"))
+        run_git(root, "add", ".")
+        run_git(root, "commit", "-qm", "plan: T002 inherits the heavy Verify of T001")
+        first = self.round(root, "--wait", "60")
+        self.assertEqual(first["status"], "done", first)
+        receipt = self.serial_second_wave()
+        self.assertEqual([(row["task"], row["mode"]) for row in receipt["landed"]],
+                         [("T002", "serial"), ("T003", "serial")], receipt)
+
     def test_tasks_that_share_an_earlier_task_land_in_sequence_so_its_verify_sees_both(self) -> None:
         root = self.root
         # T001 owns a.py and b.py and its Verify permits only one of them. T002 adds a.py and T003 adds
@@ -302,8 +340,7 @@ class DispatchDriverEarlierVerifyTests(DispatchDriverCase):
         run_git(root, "commit", "-qm", "plan: T002 and T003 edit the files of T001")
         self.assertEqual(self.round(root, "--wait", "60")["status"], "done")
 
-        receipt = self.round(root, "--wait", "60", wave=2)
-
+        receipt = self.serial_second_wave()
         self.assertEqual(receipt["status"], "blocked", receipt)
         self.assertEqual([item["task"] for item in receipt["landed"]], ["T002"])
         blocked = receipt["blocked"][0]

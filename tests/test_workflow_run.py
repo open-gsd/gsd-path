@@ -152,7 +152,8 @@ class WorkflowRunTests(unittest.TestCase):
             for rerun, expected in ((True, self.assertIn), (False, self.assertNotIn)):
                 with self.subTest(rerun=rerun):
                     commands.clear()
-                    with mock.patch.object(workflow_run.subprocess, "run", side_effect=fake_run):
+                    with mock.patch.object(workflow_run.isolation, "probe_worktree", return_value={"status": "ok"}), \
+                            mock.patch.object(workflow_run.subprocess, "run", side_effect=fake_run):
                         workflow_run.run_workflow(
                             root, "prepare-final", ".project", head, rerun=rerun
                         )

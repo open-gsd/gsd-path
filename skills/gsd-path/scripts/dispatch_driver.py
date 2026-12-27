@@ -35,7 +35,7 @@ try:
     from scripts import (_common, archive_milestone, build_state, discussion_validate, isolation,
                          pipeline_state, review_findings, review_panel, workflow_run, task_context, model_policy)
     from scripts import check_handoffs as contracts
-    from scripts.pipeline_git import is_bound_branch
+    from scripts.isolation import dispatch_primary
 except ImportError:  # bundled copy inside a skill's scripts directory
     import _common
     import archive_milestone
@@ -49,7 +49,7 @@ except ImportError:  # bundled copy inside a skill's scripts directory
     import review_panel
     import workflow_run
     import model_policy
-    from pipeline_git import is_bound_branch
+    from isolation import dispatch_primary
 
 if os.name == "nt":
     import msvcrt
@@ -223,22 +223,6 @@ def attempts_used(root: Path, task_id: str) -> int:
     """Dispatches of this task in this milestone, excluding question redispatches."""
     return sum(1 for path in (root / task_id).glob("attempt-*/state.json")
                if load_state(path).get("origin") == "dispatch")
-
-
-def dispatch_primary(worktree: Path) -> Path:
-    """The bound-branch primary that owns dispatch records for a task checkout."""
-    worktree = worktree.resolve()
-    if is_bound_branch(isolation.require_attached(worktree)):
-        return worktree
-    matches = [
-        path.resolve()
-        for path, branch in isolation._registered_worktrees(worktree).items()
-        if branch and is_bound_branch(branch.removeprefix("refs/heads/"))
-    ]
-    if len(matches) != 1:
-        raise isolation.IsolationError(
-            "dispatch records require exactly one primary worktree for the bound branch")
-    return matches[0]
 
 
 def should_open_native_shell(root: Path, task_id: str, base: str) -> bool:
@@ -698,6 +682,7 @@ def coder_sidecar(primary: Path, state: Dict[str, object]) -> Iterator[Path]:
     isolate was recreated. The file has content only while a `verify` claims the sidecar, so
     content without a lock holder means a hard kill: the next `verify` removes what it left.
     """
+    check_worktree(primary)
     task_id, base = str(state["task_id"]), str(state["base"])
     place = isolation.sidecar_root(primary, "verify", f"task-{task_id.lower()}-coder-verify")
     sidecar = place.parent.resolve() / place.name
@@ -1045,11 +1030,13 @@ def transition(primary: Path, project_dir: str, receipt: Dict[str, object], stat
 
 
 def run_step(primary: Path, project_dir: str, receipt: Dict[str, object], action: str, head: str,
-             task_id: Optional[str] = None, round_size: Optional[int] = None) -> List[Dict[str, object]]:
+             task_id: Optional[str] = None, round_size: Optional[int] = None, probed=()) -> List[Dict[str, object]]:
     """One workflow_run action; its steps join the receipt and a blocked result is a stop."""
-    result = workflow_run.run_workflow(primary, action, project_dir, head, task_id, round_size)
+    result = workflow_run.run_workflow(primary, action, project_dir, head, task_id, round_size, probed=probed)
     receipt["steps"].extend(result["steps"])
     if result["status"] != "complete":
+        if result.get("code") == "worktree-refused":
+            raise DriverStop(result["reason"], code=result["code"])
         raise DriverStop(f"{action} {task_id or ''}: {result['reason']}".rstrip())
     return result["steps"]
 
@@ -1080,8 +1067,17 @@ def stop(receipt: Dict[str, object], error: BaseException) -> Dict[str, object]:
     receipt["status"] = "blocked"
     receipt["blocked"].append({"reason": str(error), "code": getattr(error, "code", None),
                                **getattr(error, "details", {})})
-    receipt["next"] = "$gsd-path-forensics"
+    receipt["next"] = ("Resolve the worktree refusal and retry the same command."
+                       if receipt["blocked"][-1]["code"] == "worktree-refused" else "$gsd-path-forensics")
     return receipt
+
+
+def check_worktree(checkout: Path, receipt: Optional[dict] = None, kind: str = "verify") -> None:
+    result = workflow_run.host_probe(checkout, kind)
+    if receipt is not None:
+        receipt["steps"].append({"script": "isolation.probe_worktree", "result": result})
+    if result["status"] != "ok":
+        raise DriverStop(str(result["message"]), code="worktree-refused")
 
 
 # --- the round -------------------------------------------------------------
@@ -1093,6 +1089,7 @@ class Round:
         self.options = options
         self.project_dir = options.project_dir
         self.root = records_root(primary)
+        self.probed = set()
         self.proven: Dict[str, str] = {}  # task id -> landing commit proven by recover
         self.budgeted = (getattr(options, "task_limit", None) is not None
                          or budget_ledger(primary).is_file())
@@ -1102,13 +1099,6 @@ class Round:
         }
 
     # state transitions ----------------------------------------------------
-
-    def probe_worktrees(self) -> None:
-        """Stop before entry or dispatch when the host refuses to create a worktree."""
-        result = isolation.probe_worktree(self.primary)
-        self.receipt["steps"].append({"script": "isolation.probe_worktree", "result": result})
-        if result["status"] != "ok":
-            raise DriverStop(str(result["message"]), code="worktree-refused", probe=result)
 
     def enter(self) -> None:
         """The contract's checkpointed entry from plan/done, or recovery from build/blocked."""
@@ -1425,6 +1415,42 @@ class Round:
                            "Why: commit the verify ledger and task state before the next dispatch round\n"
                            f"Base: {isolation.current_sha(self.primary)}")
 
+    def select_tasks(self, candidates, in_flight, *, dispatch: bool):
+        active_ids = {state["task_id"] for state in in_flight}
+        # ponytail: the one-heavy-Verify-at-a-time rule lives here; move it into
+        # build_state.ready if the hand-dispatch path ever needs it too.
+        heavy_busy = any(state.get("verify_heavy") for state in in_flight)
+        capacity = self.options.capacity
+        selected = []
+        rejected = {item["task_id"] for item in self.receipt["blocked"]
+                    if item.get("code") == "model-selection"}
+        for task in candidates:
+            if capacity is not None and len(in_flight) + len(selected) >= capacity:
+                break
+            if task["wave"] != self.receipt["wave"]:
+                continue
+            if task["id"] in active_ids | rejected or (task["verify_heavy"] and heavy_busy):
+                continue
+            if dispatch:
+                used = attempts_used(self.root, task["id"])
+                if used >= self.options.max_attempts:
+                    raise DriverStop(f"task {task['id']} reached the attempt limit ({self.options.max_attempts}) "
+                                     "for this milestone; a person must rule", task=task["id"], attempts=used)
+                self.admit(task["id"])
+            candidate = retain_selection(self.root, {'task_id': task['id'], 'task_file': task['task_file'],
+                                                     'worktree': str(self.primary)})
+            try:
+                _, selection = selected_command(candidate, self.options, self.options.child_command)
+            except model_policy.PolicyError as error:
+                if dispatch:
+                    self.receipt['blocked'].append({'task_id': task['id'], 'reason': str(error),
+                                                    'code': 'model-selection'})
+                continue
+            task['model_selection'] = selection
+            heavy_busy = heavy_busy or task['verify_heavy']
+            selected.append(task)
+        return selected
+
     def dispatch_ready(self) -> bool:
         """Dispatch every selectable task. Returns True when the wave is complete."""
         in_flight = self.in_flight_states()
@@ -1456,42 +1482,14 @@ class Round:
         self.checkpoint_bookkeeping()
         if wave is None or wave > self.receipt["wave"]:
             return not in_flight
-        active_ids = {state["task_id"] for state in in_flight}
-        # ponytail: the one-heavy-Verify-at-a-time rule lives here; move it into
-        # build_state.ready if the hand-dispatch path ever needs it too.
-        heavy_busy = any(state.get("verify_heavy") for state in in_flight)
-        capacity = self.options.capacity
-        selected = []
-        rejected = {item["task_id"] for item in self.receipt["blocked"]
-                    if item.get("code") == "model-selection"}
-        for task in ready["ready"]:
-            if capacity is not None and len(in_flight) + len(selected) >= capacity:
-                break
-            if task["wave"] != self.receipt["wave"]:
-                continue
-            if task["id"] in active_ids | rejected or (task["verify_heavy"] and heavy_busy):
-                continue
-            used = attempts_used(self.root, task["id"])
-            if used >= self.options.max_attempts:
-                raise DriverStop(f"task {task['id']} reached the attempt limit ({self.options.max_attempts}) "
-                                 "for this milestone; a person must rule", task=task["id"], attempts=used)
-            self.admit(task["id"])
-            candidate = retain_selection(self.root, {'task_id': task['id'], 'task_file': task['task_file'],
-                                                     'worktree': str(self.primary)})
-            try:
-                _, selection = selected_command(candidate, self.options, self.options.child_command)
-            except model_policy.PolicyError as error:
-                self.receipt['blocked'].append({'task_id': task['id'], 'reason': str(error),
-                                                'code': 'model-selection'})
-                continue
-            task['model_selection'] = selection
-            heavy_busy = heavy_busy or task['verify_heavy']
-            selected.append(task)
+        selected = self.select_tasks(ready["ready"], in_flight, dispatch=True)
         if not selected:
             return False
         head = isolation.current_sha(self.primary)
         self.runner("lint-round", head)
         round_size = len(selected) + len(in_flight)
+        for task in selected:
+            self.check_placements(task.get("repo"), round_size)
         for task in selected:
             if task.get("repo"):
                 member = str(task["repo"])
@@ -1531,12 +1529,55 @@ class Round:
 
     def runner(self, action: str, head: str, task_id: Optional[str] = None,
                round_size: Optional[int] = None) -> List[Dict[str, object]]:
-        return run_step(self.primary, self.project_dir, self.receipt, action, head, task_id, round_size)
+        return run_step(self.primary, self.project_dir, self.receipt, action, head, task_id, round_size, self.probed)
+
+    def check_placements(self, member: Optional[str], size: int) -> None:
+        for checkout, kind in isolation.task_placements(self.primary, member, size):
+            if (checkout, kind) not in self.probed:
+                check_worktree(checkout, self.receipt, kind)
+                self.probed.add((checkout, kind))
+
+    def entry_candidates(self, in_flight):
+        tasks = build_state._load_tasks(self.primary, self.project_dir, self.primary / self.project_dir)
+        done = {task.task_id for task in tasks if task.status == "done"}
+        started = {state["task_id"] for state in in_flight}
+
+        def regression_sources(task):
+            for record in build_state._regression_sources(tasks, task):
+                source, retired = (record[0], record[2]) if isinstance(record, tuple) else (record, None)
+                yield source.task_id, source.verify_heavy and not retired
+
+        claimed = {source_id for task in tasks if task.task_id in started
+                   for source_id, _ in regression_sources(task)}
+        for task in tasks:
+            if task.wave != self.options.wave or task.status != "pending" or task.task_id in started:
+                continue
+            if not done.issuperset(task.deps):
+                continue
+            sources = dict(regression_sources(task))
+            if not claimed.isdisjoint(sources):
+                continue
+            claimed.update(sources)
+            yield {"id": task.task_id, "wave": task.wave, "repo": task.repo, "task_file": task.task_file,
+                   "verify_heavy": task.verify_heavy or any(sources.values())}
 
     def run(self) -> Dict[str, object]:
+        try:
+            in_flight = self.in_flight_states()
+            for state in in_flight:
+                self.check_placements(state.get("member"), 1)
+            if not any(state["mode"] == "serial" for state in in_flight):
+                selected = self.select_tasks(self.entry_candidates(in_flight), in_flight, dispatch=False)
+                for task in selected:
+                    self.check_placements(task.get("repo"), len(selected) + len(in_flight))
+        except STOP_ERRORS as error:
+            return stop(self.receipt, error)
+        with acquire_lock(self.primary):
+            return self._run_locked()
+
+    def _run_locked(self) -> Dict[str, object]:
         deadline = time.monotonic() + self.options.wait if self.options.wait else None
         try:
-            self.probe_worktrees()
             self.enter()
             self.configure_budget()
             self.recover()
@@ -2850,7 +2891,15 @@ def main(argv=None) -> int:
     _activate_pinned_runtime(primary)
     lock = None
     try:
-        if arguments.action not in ("status", "verify"):
+        if arguments.action == "finish":
+            member = task_frontmatter(primary, arguments.task_id)[1].get("repo")
+            if member:
+                checkout, _ = isolation.member_checkout(primary, member)
+                check_worktree(checkout, kind="task" if isolation.member_bound_exists(
+                    primary, member, checkout) else "bound")
+            else:
+                check_worktree(primary)
+        if arguments.action not in ("status", "verify", "round"):
             lock = acquire_lock(primary)
         if arguments.action == "panel":
             require_files(parser, arguments, "role_brief", "template")

@@ -171,6 +171,47 @@ class MemberIsolationTests(unittest.TestCase):
             isolation.retire_member_task(self.coordinator, "web", "T001")
         self.assertTrue(sidecar.exists())
 
+    def test_dirty_member_survives_diagnostic_words_in_workspace_path(self) -> None:
+        workspace = self.workspace / "directory not empty"
+        with mock.patch.dict(os.environ, {"GSD_PATH_WORKTREE_ROOT": str(workspace)}):
+            task = isolation.isolate_member_task(self.coordinator, "web", "T001")
+            sidecar = Path(task["worktree"])
+            (sidecar / "app.py").write_bytes(b"unfinished edit\n")
+            (sidecar / "notes").write_bytes(b"untracked notes\n")
+            with self.assertRaises(isolation.RemovalError):
+                isolation.retire_member_task(self.coordinator, "web", "T001")
+            self.assertEqual((sidecar / "app.py").read_bytes(), b"unfinished edit\n")
+            self.assertEqual((sidecar / "notes").read_bytes(), b"untracked notes\n")
+            self.assertEqual(git(sidecar, "branch", "--show-current").stdout.strip(), task["task_branch"])
+
+    def test_locked_member_preserves_files_when_reason_contains_diagnostic_words(self) -> None:
+        task = isolation.isolate_member_task(self.coordinator, "web", "T001")
+        sidecar = Path(task["worktree"])
+        git(self.member, "worktree", "lock", "--reason", "directory not empty", str(sidecar))
+        for force in (False, True):
+            with self.subTest(force=force), self.assertRaisesRegex(isolation.RemovalError, "locked"):
+                isolation.retire_member_task(self.coordinator, "web", "T001", force=force)
+            self.assertEqual((sidecar / "app.py").read_bytes(), b"v1\n")
+
+    def test_deletion_error_cannot_override_dirty_member_status(self) -> None:
+        task = isolation.isolate_member_task(self.coordinator, "web", "T001")
+        sidecar = Path(task["worktree"])
+        (sidecar / "app.py").write_bytes(b"unfinished edit\n")
+        original = isolation.run_git
+        removes = []
+
+        def fail_remove(repo, *args, **kwargs):
+            if args[:2] == ("worktree", "remove"):
+                removes.append(args)
+                return subprocess.CompletedProcess(args, 1, "", f"error: failed to delete '{sidecar}': Directory not empty")
+            return original(repo, *args, **kwargs)
+
+        with mock.patch.object(isolation, "run_git", side_effect=fail_remove):
+            with self.assertRaises(isolation.RemovalError):
+                isolation.retire_member_task(self.coordinator, "web", "T001")
+        self.assertEqual(len(removes), 1)
+        self.assertEqual((sidecar / "app.py").read_bytes(), b"unfinished edit\n")
+
     def test_retire_reports_failed_task_branch_deletion(self) -> None:
         result = isolation.isolate_member_task(self.coordinator, "web", "T001")
         original_run_git = isolation.run_git

@@ -5012,9 +5012,14 @@ class WorktreeProbeTests(unittest.TestCase):
         self.assert_nothing_left()
 
     def test_refused_removal_names_what_is_left(self) -> None:
-        with mock.patch.object(isolation, "_remove_worktree",
-                               side_effect=isolation.IsolationError("Operation not permitted")), \
-                mock.patch.object(isolation, "claude_code_version", return_value=None):
+        run_git = isolation.run_git
+
+        def refuse_remove(repo, *args):
+            if args[:2] == ("worktree", "remove"):
+                return subprocess.CompletedProcess(args, 1, "", "Operation not permitted")
+            return run_git(repo, *args)
+
+        with mock.patch.object(isolation, "run_git", side_effect=refuse_remove):
             result = isolation.probe_worktree(self.repo)
         self.assertEqual(result["status"], "refused", result)
         self.assertEqual(result["stage"], "removal")

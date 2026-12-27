@@ -117,7 +117,10 @@ class RemovalError(IsolationError):
     """Raised when the removal of a sidecar worktree fails."""
 
 
-run_git = _common.run_git
+def run_git(repo: Path, *arguments: str, **kwargs):
+    if arguments[:2] == ("worktree", "remove"):
+        kwargs["env"] = {**_common.git_environment(), "LC_ALL": "C"}
+    return _common.run_git(repo, *arguments, **kwargs)
 
 
 def git_output(repo: Path, *arguments: str) -> str:
@@ -493,16 +496,25 @@ def _registered_worktrees(primary: Path) -> Dict[Path, Optional[str]]:
         if not fields or not fields[0].startswith("worktree "):
             continue
         path = Path(fields[0].removeprefix("worktree ")).resolve()
-        branch = next(
-            (
-                line.removeprefix("branch ")
-                for line in fields[1:]
-                if line.startswith("branch ")
-            ),
-            None,
-        )
-        records[path] = branch
+        records[path] = next((line.removeprefix("branch ") for line in fields[1:]
+                              if line.startswith("branch ")), None)
     return records
+
+
+def dispatch_primary(worktree: Path) -> Path:
+    """The bound-branch primary that owns dispatch records for a task checkout."""
+    worktree = worktree.resolve()
+    if is_bound_branch(require_attached(worktree)):
+        return worktree
+    matches = [
+        path.resolve()
+        for path, branch in _registered_worktrees(worktree).items()
+        if branch and is_bound_branch(branch.removeprefix("refs/heads/"))
+    ]
+    if len(matches) != 1:
+        raise IsolationError(
+            "dispatch records require exactly one primary worktree for the bound branch")
+    return matches[0]
 
 
 def _same_directory(path: Path, expected: os.stat_result) -> bool:
@@ -635,48 +647,36 @@ def _force_rmtree(path: Path) -> None:
 
 
 def _remove_worktree(primary: Path, destination: Path, force: bool) -> None:
-    """Remove a sidecar worktree, tolerating populated submodules and locked trees.
+    """Recover failed folder deletion without pruning other worktrees."""
+    original = destination.lstat() if destination.is_dir() else None
+    if original:
+        _unlink_link_like(destination)  # never let Git traverse a junction (#462)
 
-    git refuses to remove worktrees whose submodules were ever initialized, and
-    forced removal can still fail deleting deep trees (Windows "Directory not
-    empty"). A dirty sidecar keeps git's refusal unless `force`, so forced
-    retries only run for a provably clean tree. The direct-delete fallback runs
-    only for git's tree-deletion failures, so any other git error leaves the
-    sidecar intact for diagnosis.
-    """
-    tree_delete_failure = ("failed to delete", "directory not empty", "permission denied")
-
-    if destination.is_dir():
-        # Defuse first: never let git traverse a junction or symlink (#462).
-        _unlink_link_like(destination)
-
-    def failure(*flags: str) -> str:
+    def remove(*flags: str) -> str:
         result = run_git(primary, "worktree", "remove", *flags, str(destination))
         return (result.stderr or result.stdout).strip() if result.returncode else ""
 
-    detail = failure("--force") if force else failure()
-    if not detail:
-        return
-    if not force and destination.is_dir():
-        status = run_git(
-            destination, "status", "--porcelain", "--untracked-files=all"
-        )
-        if status.returncode != 0 or status.stdout.strip():
-            raise IsolationError(detail or "git worktree remove failed")
+    def require_clean() -> None:
+        status = run_git(destination, "status", "--porcelain", "--untracked-files=all")
+        if status.returncode or status.stdout.strip():
+            raise IsolationError(detail)
+
+    detail = remove("--force") if force else remove()
+    if not force and detail == "fatal: working trees containing submodules cannot be moved or removed":
+        require_clean()
         run_git(destination, "submodule", "deinit", "--all", "--force")
-        detail = failure("--force")
-        if not detail:
-            return
-    if destination.is_dir() and any(
-        marker in detail.lower() for marker in tree_delete_failure
-    ):
+        detail = remove("--force")
+    # Git can unregister the checkout even when it fails to delete the directory.
+    # Match the operation, never a translated OS error or words in a filename.
+    if original and _same_directory(destination, original) and re.search("^error: failed to delete '", detail, re.M):
+        if not force:
+            require_clean()
         _force_rmtree(destination)
-        detail = failure("--force")
-    if detail and not destination.is_dir():
-        pruned = run_git(primary, "worktree", "prune")
-        if pruned.returncode == 0:
-            detail = ""
-    if detail or destination.is_dir() or destination.resolve() in _registered_worktrees(primary):
+        detail = remove("--force")
+    if os.path.lexists(destination) or destination.resolve() in _registered_worktrees(primary):
+        if _permission_refused(detail):
+            raise IsolationError(_worktree_refusal(primary, "removal", detail,
+                                                    _worktree_leftovers(primary, destination)))
         raise IsolationError(detail or "git worktree remove failed")
 
 
@@ -718,8 +718,13 @@ def create_named_worktree(
         raise IsolationError(f"worktree path already exists: {destination}." + RETIRE_HINT)
     destination.parent.mkdir(parents=True, exist_ok=True)
     ref = f"refs/heads/{branch}"
-    reserved = run_git(primary, "update-ref", ref, base, NULL_SHA)
+    # A signal can arrive between branch reservation and worktree registration.
+    log = () if checkout else ("--create-reflog", "-m", f"gsd-path probe {destination}")
+    reserved = run_git(primary, "update-ref", *log, ref, base, NULL_SHA)
     if reserved.returncode != 0:
+        detail = (reserved.stderr or reserved.stdout).strip()
+        if not checkout or _permission_refused(detail):
+            raise IsolationError(detail)
         raise IsolationError(f"branch already exists: {branch}")
     try:
         destination.mkdir()
@@ -779,85 +784,177 @@ def claude_code_version() -> Optional[str]:
     return match.group(0) if completed.returncode == 0 and match else None
 
 
+def _permission_refused(detail: str) -> bool:
+    return any(marker in detail.lower() for marker in (*_PERMISSION_MARKERS, "access is denied"))
+
+
+def _remove_empty_probe(primary: Path, path: Path) -> None:
+    if path.exists() and (_is_link_like(path.lstat()) or any(f.name != ".git" for f in path.iterdir())):
+        raise IsolationError(f"unexpected files in {path}")
+    git_output(primary, "worktree", "remove", "--force", str(path))
+
+
+def _clean_empty_probes(primary: Path, parent: Path) -> None:
+    """A dead check never gates a new one. Reclaim only our empty reservation."""
+    refs = git_output(primary, "for-each-ref", "--format=%(refname) %(objectname)",
+                      f"refs/heads/{VERIFY_BRANCH_PREFIX}{WORKTREE_PROBE_PREFIX}*")
+    if not refs:
+        return
+    registry = common_git_dir(primary) / "worktrees"
+    records = _registered_worktrees(primary)
+    for line in refs.splitlines():
+        ref, tip = line.split()
+        path = parent / ref.rsplit("/", 1)[-1]
+        match = re.fullmatch(r"probe-([0-9]{1,9})-[0-9a-f]{8}", path.name)
+        if not match or (int(match[1]) != os.getpid() and _common.process_alive(int(match[1]))):
+            continue
+        with contextlib.suppress(OSError, IsolationError):
+            log = git_output(primary, "reflog", "show", "-1", "--format=%gs", ref)
+            owned = log == f"gsd-path probe {path}"
+            if path in records:
+                entry = registry / path.name
+                if hasattr(os, "getuid") and entry.stat().st_uid != os.getuid():
+                    continue
+                # Older probes had no reflog message. Require the matching
+                # registration and absence of a checkout index in that case.
+                if not owned and (log or records[path] != ref):
+                    continue
+                if records[path] not in (None, ref) or (entry / "index").exists():
+                    continue
+                _remove_empty_probe(primary, path)
+            elif owned and ref not in records.values():
+                if path.exists():
+                    path.rmdir()  # interrupted before add, only if still empty
+            else:
+                continue
+            if owned:
+                git_output(primary, "update-ref", "-d", ref, tip)
+            else:
+                run_git(primary, "branch", "-d", ref.removeprefix("refs/heads/"))
+
+
+def _worktree_leftovers(primary: Path, destination: Optional[Path] = None) -> List[str]:
+    """Describe remaining checkouts only when the current operation failed."""
+    registry = common_git_dir(primary) / "worktrees"
+    leftovers = []
+    records = _registered_worktrees(primary)
+    for path, ref in records.items():
+        if path != destination and not path.name.startswith(WORKTREE_PROBE_PREFIX):
+            if path.exists() or not (ref or "").startswith(("refs/heads/gsd-path-task/", "refs/heads/gsd-path-verify/")):
+                continue
+        folder = "present" if os.path.lexists(path) else "missing"
+        leftovers.append(f"folder {path} ({folder}), registry {registry / path.name}, "
+                         f"worktree {path}, branch {ref or 'detached'}")
+    if destination and destination not in records and os.path.lexists(destination):
+        leftovers.append(f"folder {destination} (present, unregistered)")
+    refs = git_output(primary, "for-each-ref", "--format=%(refname)",
+                      "refs/heads/gsd-path-verify/", "refs/heads/gsd-path-task/")
+    registered = set(records.values())
+    leftovers.extend(f"branch {ref} (unregistered)" for ref in refs.splitlines() if ref not in registered)
+    return leftovers
+
+
 def _worktree_refusal(primary: Path, stage: str, detail: str, leftovers: Sequence[str]) -> str:
-    lines = [f"worktree {stage} was refused: {detail}"]
-    registry = str(common_git_dir(primary) / "worktrees")
-    lowered = detail.lower()
-    if any(marker in lowered for marker in _PERMISSION_MARKERS) and (
-        registry in detail or ".git/worktrees" in detail
-    ):
+    registry = common_git_dir(primary) / "worktrees"
+    lines = [f"worktree {stage} was refused: {detail}", f"Repository: {primary}. Git records checkouts in {registry}."]
+    normalized = detail.replace("\\", "/").lower()
+    full = "no space left" in normalized or "disk full" in normalized or "[errno 28]" in normalized
+    if full:
+        lines.append("The disk is full. Free space and retry the same command.")
+    elif _permission_refused(detail) and (registry.as_posix().lower() in normalized or ".git/worktrees" in normalized):
         lines.append(
-            f"Likely cause: a sandbox that refuses writes under {registry}, so Path cannot"
-            " create or remove its isolates and sidecars. The known example is the Claude Code"
-            " sandbox from 2.1.325, which allows only worktrees the session itself created."
+            f"Likely cause: a sandbox that refuses writes under {registry}. The Claude Code sandbox from 2.1.325"
+            " can protect this directory even with allowWrite. Host-created worktrees do not grant Path access."
         )
-    version = claude_code_version()
-    lines.append(f"Installed Claude Code: {version or 'unknown (could not run claude --version)'}.")
-    lines.append(
-        "Workaround: pin Claude Code below 2.1.325 (2.1.322 is known to work) and turn off"
-        " its auto-update."
-    )
+        version = claude_code_version()
+        lines.append(f"Installed Claude Code: {version or 'unknown (could not run claude --version)'}.")
+        lines.append("Workaround: pin Claude Code below 2.1.325 (2.1.322 was reported to work) and turn off"
+                     " its auto-update for this milestone, if your policy permits.")
+    else:
+        lines.append("Check write access to the checkout folder. For a new workspace, set "
+                     "GSD_PATH_WORKTREE_ROOT to a writable directory outside the repository.")
     if leftovers:
-        lines.append("The probe could not clean up: " + "; ".join(leftovers))
-    lines.append("No task was dispatched.")
+        lines.append("Left in place: " + "; ".join(leftovers))
+    if not full:
+        lines.append("Retry the same command after restoring access or in an approved terminal with access.")
     return "\n".join(lines)
 
 
-def probe_worktree(primary: Path) -> Dict[str, object]:
-    """Create and remove one throwaway worktree the way isolation does.
-
-    Runs before any dispatch so a host that refuses `git worktree add` (the
-    Claude Code sandbox from 2.1.325) stops the round with an explanation
-    instead of inside the first isolate. The probe leaves no branch, no
-    worktree entry, and no folder behind, whether it passes or fails.
-    """
+def probe_worktree(primary: Path, kind: str = "verify", coordinator: Optional[Path] = None) -> Dict[str, object]:
+    """Exercise Git's real registry and managed root without checking out product files or pinning placement."""
     primary = require_directory(primary, "primary worktree")
     if worktree_root(primary) != primary:
         raise IsolationError(f"primary is not its Git root: {primary}")
+
     base = current_sha(primary)
     name = f"{WORKTREE_PROBE_PREFIX}{os.getpid()}-{os.urandom(4).hex()}"
     branch = verify_branch_name(name)
     ref = f"refs/heads/{branch}"
-    # Not pinned: a probe must not write the placement receipt.
-    destination = sidecar_root(primary, "verify", name)
+    destination = (sidecar_root(coordinator, "verify", "project-verify").parent / name
+                   if coordinator else sidecar_root(primary, kind, name))
     created_parents = []
     parent = destination.parent
     while not parent.exists():
         created_parents.append(parent)
         parent = parent.parent
-    bound = git_output(primary, "branch", "--show-current") or "HEAD"
-    stage, detail = "creation", ""
+    stage = "creation"
     try:
+        with contextlib.suppress(OSError, IsolationError):
+            _clean_empty_probes(primary, destination.parent)
+        bound = git_output(primary, "branch", "--show-current") or "HEAD"
         create_named_worktree(primary, branch, destination, base, bound, checkout=False)
         stage = "removal"
-        _remove_worktree(primary, destination, True)
-    except IsolationError as error:
-        detail = str(error)
-    leftovers = []
-    if stage == "removal" and detail:
-        # The worktree exists but cannot be removed; say so rather than forcing it.
-        leftovers.append(f"worktree {destination} on branch {branch}")
-    else:
-        if run_git(primary, "show-ref", "--verify", "--quiet", ref).returncode == 0:
-            if run_git(primary, "update-ref", "-d", ref, base).returncode != 0:
-                leftovers.append(f"branch {branch}")
+        # One attempt only. The general sidecar remover has fallbacks for populated trees.
+        _remove_empty_probe(primary, destination)
+        if os.path.lexists(destination) or destination.resolve() in _registered_worktrees(primary):
+            raise IsolationError("git worktree remove left the probe behind")
+        git_output(primary, "update-ref", "-d", ref, base)
+    except (IsolationError, OSError) as error:
+        leftovers = _worktree_leftovers(primary, destination)
+        message = _worktree_refusal(primary, stage, str(error), leftovers)
+        return {"status": "refused", "stage": stage, "detail": str(error), "leftovers": leftovers,
+                "message": f"The build is unchanged. No task was dispatched.\n{message}"}
+    finally:
         for directory in created_parents:
             with contextlib.suppress(OSError):
                 directory.rmdir()
-        if os.path.lexists(destination):
-            leftovers.append(f"folder {destination}")
-        if destination.resolve() in _registered_worktrees(primary):
-            leftovers.append(f"worktree entry {destination}")
-    if not detail and not leftovers:
-        return {"status": "ok", "worktree": str(destination), "branch": branch}
-    detail = detail or "the probe left state behind"
-    return {
-        "status": "refused",
-        "stage": stage,
-        "detail": detail,
-        "leftovers": leftovers,
-        "message": _worktree_refusal(primary, stage, detail, leftovers),
-    }
+    return {"status": "ok", "worktree": str(destination), "branch": branch}
+
+
+def member_bound_exists(primary: Path, member: str, checkout: Path) -> bool:
+    if __package__:
+        from . import members
+    else:
+        import members
+    if not (primary / members.LOCK_PATH).is_file():
+        return False
+    _, _, entry = _member_context(primary, member)
+    return f"refs/heads/{entry['branch']}" in _registered_worktrees(checkout).values()
+
+
+def task_placements(primary: Path, member: Optional[str], round_size: int):
+    if member:
+        checkout, _ = member_checkout(primary, member)
+        placements = [(checkout, "task")]
+        if not member_bound_exists(primary, member, checkout):
+            placements.append((checkout, "bound"))
+        return placements
+    return [(primary, "verify"), (primary, "task")] if round_size > 1 else [(primary, "verify")]
+
+
+def final_worktree_repos(primary: Path) -> Iterator[Path]:
+    yield primary
+    try:
+        import members
+    except ImportError:  # package import used by tests
+        from scripts import members
+    lock = primary / members.LOCK_PATH
+    try:
+        entries = json.loads(lock.read_text(encoding="utf-8"))["members"] if lock.is_file() else []
+        for item in entries:
+            yield member_checkout(primary, item["name"])[0]
+    except (members.MembersError, OSError, ValueError, KeyError, TypeError) as error:
+        raise IsolationError(f"cannot resolve members for worktree probe: {error}") from error
 
 
 def isolate_task(
@@ -2099,12 +2196,11 @@ def ensure_verify_sidecar(primary: Path, base: str, branch: str) -> Dict[str, ob
             _unlink_link_like(destination)
         cleared = run_git(primary, "worktree", "remove", str(destination))
         if cleared.returncode != 0:
-            run_git(primary, "worktree", "prune")
-            if destination.resolve() in _registered_worktrees(primary):
-                raise IsolationError(
-                    (cleared.stderr or cleared.stdout).strip()
-                    or "could not clear stale worktree registration"
-                )
+            detail = (cleared.stderr or cleared.stdout).strip()
+            if _permission_refused(detail):
+                raise IsolationError(_worktree_refusal(primary, "removal", detail,
+                                                        _worktree_leftovers(primary, destination)))
+            raise IsolationError(detail or "could not clear stale worktree registration")
     existing = run_git(primary, "show-ref", "--verify", "--quiet", ref)
     if existing.returncode == 0:
         deleted = run_git(primary, "update-ref", "-d", ref)
@@ -2792,7 +2888,7 @@ def reauthorize_task(repo: Path, task_id: str, reason: str) -> Dict[str, object]
         raise IsolationError(
             "--reauthorize needs dispatch_driver.py; run isolation.py from the installed build skill") from error
     try:
-        primary = dispatch_driver.dispatch_primary(repo)
+        primary = dispatch_primary(repo)
         lock = dispatch_driver.acquire_lock(primary)
     except dispatch_driver.DriverStop as error:
         raise IsolationError(str(error)) from error
@@ -6260,6 +6356,8 @@ def parser() -> argparse.ArgumentParser:
         help="create and remove one throwaway worktree; exit 1 when the host refuses it",
     )
     probe_parser.add_argument("--repo", type=Path, required=True)
+    probe_parser.add_argument("--placement", choices=("task", "bound", "verify"), default="verify")
+    probe_parser.add_argument("--coordinator", type=Path)
 
     isolate_verify_parser = subparsers.add_parser(
         "isolate-verify", help="create a named verify sidecar"
@@ -6335,7 +6433,7 @@ def parser() -> argparse.ArgumentParser:
     return argument_parser
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Optional[Sequence[str]] = None, *, probed: Sequence[Tuple[Path, str]] = ()) -> int:
     argument_parser = parser()
     arguments = argument_parser.parse_args(argv)
     try:
@@ -6360,6 +6458,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "activate-member-task requires --agent, --task-file, and --base, "
                 "or --reauthorize alone (which uses the recorded activation)"
             )
+        # Hosts can invoke these directly, including after an update between prepare and activate.
+        if arguments.command in ("isolate-task", "isolate-verify", "activate-task", "retire", "runtime-hotfix",
+                                 "isolate-member-task", "activate-member-task", "retire-member-task"):
+            if arguments.command in ("isolate-task", "isolate-member-task"):
+                placements = task_placements(arguments.repo, getattr(arguments, "member", None),
+                                             getattr(arguments, "round_size", 1))
+            elif arguments.command == "activate-task":
+                placements = [(dispatch_primary(arguments.repo), "verify")]
+            elif getattr(arguments, "member", None):
+                placements = [(member_checkout(arguments.repo, arguments.member)[0], "task")]
+            else:
+                kind = "verify"
+                if arguments.command == "retire" and (
+                    (arguments.branch or "").startswith(TASK_BRANCH_PREFIX)
+                    or (arguments.worktree and arguments.worktree.parent.name == "task")
+                ):
+                    kind = "task"
+                placements = [(arguments.repo, kind)]
+            for checkout, kind in placements:
+                if (checkout.resolve(), kind) in probed:
+                    continue
+                probe = probe_worktree(checkout, kind)
+                if probe["status"] != "ok":
+                    raise IsolationError(str(probe["message"]))
         if arguments.command == "isolate-task":
             result = isolate_task(
                 arguments.repo,
@@ -6407,7 +6529,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 arguments.task_branch,
             )
         elif arguments.command == "probe-worktree":
-            result = probe_worktree(arguments.repo)
+            result = probe_worktree(arguments.repo, arguments.placement, arguments.coordinator)
             if result["status"] != "ok":
                 print(json.dumps(result, sort_keys=True))
                 print(result["message"], file=sys.stderr)

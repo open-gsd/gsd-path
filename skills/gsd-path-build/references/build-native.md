@@ -38,13 +38,52 @@ when a default is not beside that script, it resolves from the shipped
 `round` owns the entry transition described in Preconditions and branch
 binding, checkpointed as `build: start milestone`, and sets `build/blocked`
 on a dependency deadlock or a blocked
-recovery; every other stop stays with the parent. Before entry or any
-dispatch, `round` creates and removes one throwaway worktree in the managed
-worktree root (`isolation.py probe-worktree` runs the same check alone). When
-the host refuses it, the receipt is `blocked` with code `worktree-refused`,
-STATE and HEAD are unchanged, and nothing is dispatched: show the user its
-reason, which names the likely cause and the workaround, and stop. Act only
-on its receipt:
+recovery. Every other stop stays with the parent.
+
+### When the host refuses worktrees
+
+Before build entry, `round` tests the placements needed by the ready tasks.
+Parallel tasks need both task and Verify directories. Member tasks need
+their task directory and a bound directory when creating a bound checkout.
+Project Verify places member copies beside the coordinator's Verify copy. Task preparation,
+`verify`, `finish`, inspection preparation and collection, and
+`prepare-final` check the repositories they need before changing state.
+Each probe adds and removes a temporary named Git worktree without checking
+out files. Run `python3 <absolute isolation.py> probe-worktree --repo
+<absolute checkout>` in the same host to check one repository. The default
+placement is `verify`. Use `--placement task` or `--placement bound` to check
+the other directories.
+
+On `worktree-refused`, show the reason once and stop. The check leaves the
+build unchanged and spends no task attempt. Never run an isolated check in
+the user's checkout. If the disk is full, free space and retry. Otherwise
+check both places Git needs to write. Git records each checkout under
+`.git/worktrees` in the shared repository. Path puts the checkout files in a
+separate folder. If that folder is blocked, set `GSD_PATH_WORKTREE_ROOT` to
+a writable directory outside the repository before Path chooses the workspace.
+Moving the checkout folder does not move Git's records.
+
+The [Claude Code sandbox](https://code.claude.com/docs/en/sandbox-reference)
+was reported to protect `.git/worktrees` from version 2.1.325 even with
+`sandbox.filesystem.allowWrite`. Check the denied writes in `/sandbox`.
+[Host-created worktrees](https://code.claude.com/docs/en/worktrees) use
+their own branch and lifetime. They cannot substitute for Path's named
+branches, recorded bases and retirement checks. Have the owner permit the
+specific command where policy allows, or run that same command in an approved
+terminal with access to both locations. Version 2.1.322 worked for the
+reporter. If policy allows pinning a known working version, keep it fixed
+during the milestone. Use the probe to confirm access on any version.
+
+After restoring access, repeat the same command. Git may have removed a
+temporary check folder but left its record or branch. Path cleans up its
+own abandoned empty checks when possible. It leaves live checks, folders
+with files and uncertain cases alone and tests access under a fresh name.
+If the new check fails, the message lists what remains. Keep task and Verify
+checkouts for normal recovery.
+
+### Round results
+
+Act only on the receipt.
 `done` means every wave task landed — run
 `review --wave <N> --cycle <C> --child-command '<owner command>' [--wait
 <owner seconds>]` for step 6 at `full` or `deep` depth: it commits the start
