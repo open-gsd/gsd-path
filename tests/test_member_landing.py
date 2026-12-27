@@ -1,4 +1,6 @@
 import concurrent.futures
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -723,7 +725,35 @@ class MemberUpstreamTests(unittest.TestCase):
         (self.member / ".git/objects" / blob[:2] / blob[2:]).unlink()
         with mock.patch.dict(os.environ, {"GIT_NO_LAZY_FETCH": "0"}):
             self.merge("lib.py|" + blob)
+        git_environment = isolation._common.git_environment
+
+        def older_git_environment():
+            env = git_environment()
+            env.pop("GIT_NO_LAZY_FETCH", None)
+            return env
+
+        errors = io.StringIO()
+        with mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file"}):
+            with mock.patch.object(isolation._common, "git_environment", older_git_environment), \
+                    contextlib.redirect_stderr(errors):
+                code = isolation.main(["merge-member-upstream", "--repo", str(self.coordinator), "--member", "web"])
+            self.assertEqual(os.environ["GIT_ALLOW_PROTOCOL"], "file")
+        self.assertEqual(code, 1, errors.getvalue())
+        self.assertEqual(self.bound_tip(), self.member_base)
         self.assertIn("?" + blob, git(self.member, "rev-list", "--objects", "--missing=print", upstream))
+
+    def test_failed_prepare_hook_reports_aborted_merge(self):
+        self.advance()
+        hooks = self.root / "hooks"
+        hooks.mkdir()
+        git(self.member, "config", "core.hooksPath", hooks.as_posix())
+        hook = hooks / "prepare-commit-msg"
+        hook.write_bytes(b"#!/bin/sh\necho 'member preparation blocked' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        error = self.merge("member preparation blocked")
+        self.assertNotIn("git commit", error)
+        self.assertIn("merge aborted", error)
+        self.assertNotEqual(isolation.run_git(self.bound, "rev-parse", "--verify", "MERGE_HEAD").returncode, 0)
 
     def test_missing_remote_ref_does_not_merge_local_work(self):
         self.advance()

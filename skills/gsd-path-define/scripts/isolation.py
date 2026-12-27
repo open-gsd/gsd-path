@@ -1966,7 +1966,8 @@ def merge_member_upstream(coordinator: Path, member: str) -> Dict[str, object]:
             return dict(result, state="current", bound=before)
         message = f"merge: member default branch {default} into {branch}\n\nUpstream: {upstream}"
         merged = run_git(bound, "merge", "--no-ff", "--no-verify", "--no-edit", "--no-overwrite-ignore",
-                         "--no-autostash", "--commit", "-m", message, upstream)
+                         "--no-autostash", "--commit", "-m", message, upstream,
+                         env={**_common.git_environment(), "LC_ALL": "C"})
         if merged.returncode != 0:
             files = git_output(bound, "diff", "--name-only", "--diff-filter=U").splitlines()
             reason = "conflict: " + ", ".join(files) if files else (merged.stderr or merged.stdout).strip()
@@ -1974,6 +1975,8 @@ def merge_member_upstream(coordinator: Path, member: str) -> Dict[str, object]:
                 aborted = run_git(bound, "merge", "--abort")
                 if aborted.returncode != 0:
                     raise IsolationError(f"{reason}; could not abort merge in {bound}: {aborted.stderr.strip()}")
+                reason = reason.removesuffix("Not committing merge; use 'git commit' to complete the merge.")
+                reason = f"{reason.rstrip()}\nmerge aborted in {bound}".strip()
             raise IsolationError(reason)
         return dict(result, state="merged", bound=current_sha(bound),
                     note="Earlier tasks were checked before this merge. Project Verify at ship checks the whole project.")
@@ -6570,15 +6573,17 @@ def main(argv: Optional[Sequence[str]] = None, *, probed: Sequence[Tuple[Path, s
                     arguments.task_branch,
                 )
         elif arguments.command == "merge-member-upstream":
-            previous = os.environ.get("GIT_NO_LAZY_FETCH")
-            os.environ["GIT_NO_LAZY_FETCH"] = "1"
+            local_only = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+            previous = {key: os.environ.get(key) for key in local_only}
+            os.environ.update(local_only)
             try:
                 result = merge_member_upstream(arguments.repo, arguments.member)
             finally:
-                if previous is None:
-                    del os.environ["GIT_NO_LAZY_FETCH"]
-                else:
-                    os.environ["GIT_NO_LAZY_FETCH"] = previous
+                for key, value in previous.items():
+                    if value is None:
+                        del os.environ[key]
+                    else:
+                        os.environ[key] = value
         elif arguments.command == "isolate-member-task":
             result = isolate_member_task(arguments.repo, arguments.member, arguments.task_id)
         elif arguments.command == "activate-member-task":
