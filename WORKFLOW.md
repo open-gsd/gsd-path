@@ -716,7 +716,7 @@ The same name rules apply.
 
 Build start, the task brief check, undo, the member pre-push guard, and member
 close read the member record. The member bound branch starts at
-`origin/<recorded>`, the member merge subject ends with `into <recorded>`, and
+`origin/<recorded>`, the member integration merge subject ends with `into <recorded>`, and
 a member pull request targets `<recorded>`. When the remote default of the
 member no longer agrees with the record, `members.py validate` and member
 close stop with `remote default must be <recorded>`.
@@ -725,8 +725,10 @@ During build, only when a later task needs an upstream change, the router
 or build orchestrator asks for the user's approval before isolating that task.
 With approval, run `python3 -B <absolute isolation.py> merge-member-upstream
 --repo <coordinator> --member <name>`. It merges the locally available
-`origin/<recorded>` (the local default if there are no remotes) into Path's
-member checkout without fetching. The previous tip stays first parent, so
+`origin/<recorded>` into Path's member checkout without fetching. If any
+remote exists, the configured `origin` URL must match `MEMBERS.md`. Only a
+member with no remotes uses the local recorded default branch.
+The previous tip stays first parent, so
 landing records stay valid. Running tasks keep their original bases. Earlier
 checks predate the merge. Project Verify at ship checks the whole project.
 The command refuses pending landings, dirty checkouts, unfinished merges and
