@@ -298,6 +298,9 @@ See [UPDATE.md](UPDATE.md).
   command with a word that contains `refs/gsd-path/` or `runtime-hotfix`;
   see [runtime selection](skills/gsd-path/references/runtime-selection.md)
   for the receipt, the covered spellings, and the limits
+- the owner-only `--accept-auto-merge` option on `archive_milestone.py integrate`
+  and `close-members`. Only the owner may accept the exact milestone or member
+  merge in their own terminal
 - Git arguments that contain a shell parameter. Only plain `$name` and
   `${name}` expansions pass, and only inside plain double-quoted spans of
   read-only subcommands (`status`, `log`, `diff`, `show`, and the other

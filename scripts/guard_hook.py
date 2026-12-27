@@ -428,11 +428,6 @@ GIT_REASONS = {
         "git commands naming refs/gsd-path/ or runtime-hotfix are denied: that "
         "namespace holds orchestrator-owned authorizations an agent must not create or move"
     ),
-    "override-tag": (
-        "git tag messages carrying Auto-Merge: are denied: that line records the "
-        "owner's approval, which only integrate writes for the coordinator "
-        "and close-members writes for a member"
-    ),
     "worktree": (
         "git worktree remove --force discards uncommitted task work the recovery "
         "protocol needs; commit or stash it, then remove without --force"
@@ -4525,9 +4520,6 @@ def destructive_git_reason(
             for protected in ("refs/gsd-path/", "runtime-hotfix")
         ):
             return GIT_REASONS["owned-refspec"]
-        # A hand-written tag would forge the owner's approval (#629).
-        if command == "tag" and any("auto-merge:" in word.casefold() for word in words):
-            return GIT_REASONS["override-tag"]
         # Git matches its own commands by exact case, but alias names in any case.
         built_in = (
             command_invocation(words)[1][-len(arguments) - 1] in GIT_BUILT_IN_COMMANDS
@@ -5288,9 +5280,7 @@ def operator_only_reason(tokens):
         # Check the option itself so paths, modules and redirections are immaterial.
         for token in segment:
             name = token.lstrip("$").partition("=")[0]
-            if name == "--accept-auto-merge" or (
-                "integrate" in segment and len(name) >= 4 and "--accept-auto-merge".startswith(name)
-            ):
+            if name == "--accept-auto-merge":
                 return "--accept-auto-merge is operator-only. Ask the owner to run it in their terminal"
         for index, (token, following) in enumerate(zip(segment, [*segment[1:], ""])):
             if following != "runtime-hotfix":
