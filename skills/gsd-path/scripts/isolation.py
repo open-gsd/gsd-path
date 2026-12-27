@@ -2019,7 +2019,7 @@ def merge_member_upstream(coordinator: Path, member: str) -> Dict[str, object]:
             options = " ".join(shlex.split(options))
         except ValueError as error:
             raise IsolationError(f"invalid {options_key}: {error}") from error
-        if re.search(r"(?:^|\s)(?:-[qvn]*[Xs] ?|--strategy[-a-z]*[ =])(?:ours|theirs)(?:\s|$)", options):
+        if re.search(r"(?:^|\s)(?:-[qvne]*[Xs] ?|--strategy[-a-z]*[ =])(?:ours|theirs)(?:\s|$)", options):
             raise IsolationError(f"member {member}: {options_key} selects a merge side")
         if "ours" in run_git(bound, "config", "--get", "pull.twohead").stdout.split():
             raise IsolationError(f"member {member}: pull.twohead=ours would discard upstream changes")

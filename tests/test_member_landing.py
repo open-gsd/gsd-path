@@ -788,7 +788,7 @@ class MemberUpstreamTests(unittest.TestCase):
         self.assertEqual(scratch.read_bytes(), b"mine")
         scratch.unlink()
         key = "branch.gsd-path/acme-M001.mergeOptions"
-        for options in ("-Xours", "--strategy-option=theirs", "-s ours"):
+        for options in ("-Xours", "--strategy-option=theirs", "-s ours", "-eXours"):
             with self.subTest(options=options):
                 git(self.bound, "config", key, options)
                 self.merge("mergeOptions")

@@ -730,12 +730,15 @@ remote exists, the configured `origin` URL must match `MEMBERS.md`. Only a
 member with no remotes uses the local recorded default branch.
 If upstream changes touch a file or folder declared by a member task running
 or waiting to land, the command refuses the merge until you land or end that task.
-The previous tip stays first parent, so
-landing records stay valid. Running tasks keep their original bases. Earlier
+The merge keeps the previous tip as first parent, so landing records stay
+valid. Running tasks keep their original bases. Earlier
 checks predate the merge. Project Verify at ship checks the whole project.
 The command refuses pending landings, dirty checkouts, unfinished merges and
-rewritten upstream history. It aborts its own conflicting merge and names
-the files. Rerunning after success reports `current`.
+upstream rewrites since the last upstream merge or, before the first merge,
+the locked base. It also refuses branch merge options that select `ours` or
+`theirs` and `pull.twohead=ours`. Git skips recorded conflict resolutions
+for this merge. If files conflict, the command aborts its own merge and
+names the files. Rerunning after success reports `current`.
 
 Not supported: a new repository that Path creates uses `main`. This includes
 `members.py add --create`, which stops when the new repository has another
