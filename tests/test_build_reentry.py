@@ -1,6 +1,7 @@
 """Behavioral proof for returning a blocked build to its contract owner."""
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -675,6 +676,127 @@ class BuildReentryTests(unittest.TestCase):
         self.assertEqual(self.cli("route")["recovery"]["source"], "plan")
         self.cli("prepare-build-recovery")
 
+    def test_draft_refuses_handwritten_repair_events(self):
+        self.rewrite_state(phase="plan", status="active")
+        log = self.project / "STATE.md"
+        original = log.read_text(encoding="utf-8")
+        for event in (f"owner renewed plan repair: {self.base}: continue", "build blocked: new reason",
+                      "build recovery: {}"):
+            with self.subTest(event=event):
+                log.write_bytes((original + f"- 2026-01-01 — plan — {event}\n").encode())
+                failure = self.move("define", "active", "plan intent corrections requested", success=False)
+                self.assertIn("helper", failure)
+                self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.base)
+
+    def test_draft_refuses_nonregular_index_entries(self):
+        self.rewrite_state(phase="plan", status="active")
+        draft = self.project / "plan/PLAN.md"
+        draft.write_bytes(draft.read_bytes() + b"\nstaged draft\n")
+        git(self.repo, "add", ".project/plan/PLAN.md")
+        index = git(self.repo, "write-tree")
+        # Model the index Git produces when the file changes at add time.
+        # Use Git modes directly so Windows needs no symlink privilege.
+        for mode, oid in (("120000", git(self.repo, "rev-parse", "HEAD:.project/plan/PLAN.md")),
+                          ("160000", self.base)):
+            with self.subTest(mode=mode):
+                script = f"""
+import sys, subprocess
+sys.path.insert(0, {str(SCRIPT.parent)!r})
+import isolation, pipeline_state
+stage = isolation._stage_paths
+def switched(repo, flag, paths):
+    stage(repo, flag, paths)
+    if paths:
+        subprocess.run(["git", "update-index", "--add", "--cacheinfo",
+                        "{mode},{oid},.project/plan/PLAN.md"], cwd=repo, check=True)
+isolation._stage_paths = switched
+sys.exit(pipeline_state.main())
+"""
+                result = subprocess.run([
+                    sys.executable, "-B", "-c", script, "transition", "--repo", str(self.repo),
+                    "--expect-phase", "plan", "--expect-status", "active", "--expect-branch", "gsd-path/M001",
+                    "--expect-archive", "null", "--set-phase", "define", "--set-status", "active",
+                    "--event", "plan intent corrections requested"], capture_output=True, encoding="utf-8")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("link or submodule", result.stderr)
+                self.assertEqual(git(self.repo, "write-tree"), index)
+                self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.base)
+
+    @staticmethod
+    def file_link(link, target):
+        try:
+            link.symlink_to(target)
+        except OSError:
+            if sys.platform != "win32":
+                raise
+            os.link(target, link)
+
+    def test_linked_journal_is_not_read_or_removed(self):
+        journal = self.legacy_draft()
+        with tempfile.TemporaryDirectory() as directory:
+            outside = Path(directory) / "outside.json"
+            journal.replace(outside)
+            self.file_link(journal, outside)
+            try:
+                failure = self.cli("resume-checkpoint", success=False)
+                self.assertIn("journal", failure)
+                self.assertTrue(outside.is_file())
+                self.assertTrue(os.path.lexists(journal))
+            finally:
+                journal.unlink(missing_ok=True)
+
+    def test_journal_directory_cannot_redirect(self):
+        link = self.repo / ".git/gsd-path-bind-next"
+        with tempfile.TemporaryDirectory() as directory:
+            if sys.platform == "win32":
+                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), directory],
+                               check=True, capture_output=True)
+            else:
+                link.symlink_to(directory, target_is_directory=True)
+            try:
+                self.assertIn("journal", self.cli("route", success=False))
+            finally:
+                link.rmdir() if sys.platform == "win32" else link.unlink()
+
+    def test_linked_worktree_checks_its_own_journal(self):
+        primary = self.repo
+        with tempfile.TemporaryDirectory() as directory:
+            self.repo = Path(directory).resolve() / "linked"
+            git(primary, "worktree", "add", "-qb", "gsd-path/M002", str(self.repo))
+            self.project = self.repo / ".project"
+            self.rewrite_state(phase="plan", status="active", branch="gsd-path/M002")
+            admin = Path(git(self.repo, "rev-parse", "--absolute-git-dir"))
+            journal = admin / "gsd-path-state-checkpoint.json"
+            outside = Path(directory) / "journal.json"
+            outside.write_text(json.dumps(dict(
+                schema="gsd-path/state-checkpoint/v1", repo=str(self.repo), kind="plan-draft",
+                project_dir=".project", branch="gsd-path/M002", expected_head=self.base,
+                artifact_digest="a" * 64)), encoding="utf-8")
+            self.file_link(journal, outside)
+            try:
+                self.assertIn("journal", self.cli("resume-checkpoint", success=False))
+                self.assertTrue(outside.is_file())
+            finally:
+                journal.unlink(missing_ok=True)
+            shutil.copyfile(outside, journal)
+            self.assertEqual(self.cli("resume-checkpoint")["status"], "retry")
+            self.assertFalse(journal.exists())
+
+    def test_ruling_file_is_bounded_and_regular(self):
+        self.blocked_after_repairs("graph", "graph", "graph")
+        args = ["renew-repair", "--expected-head", self.base, "--ruling-file"]
+        with tempfile.TemporaryDirectory() as directory:
+            reply = Path(directory) / "reply"
+            link = Path(directory) / "linked"
+            reply.write_bytes(b"Try one more repair.")
+            self.file_link(link, reply)
+            self.assertIn("ruling-file", self.cli(*args, str(link), success=False))
+            link.unlink()
+            reply.write_bytes(b"x" * 65537)
+            self.assertIn("ruling-file", self.cli(*args, str(reply), success=False))
+            reply.write_bytes(b"x" * 65536)
+            self.assertEqual(self.cli(*args, str(reply))["status"], "transitioned")
+
     def test_draft_hook_can_format_and_stage(self):
         self.rewrite_state(phase="plan", status="active")
         draft = self.project / "plan/PLAN.md"
@@ -696,12 +818,12 @@ class BuildReentryTests(unittest.TestCase):
 import os, sys
 sys.path.insert(0, {str(SCRIPT.parent)!r})
 import pipeline_state, state_checkpoint
-checkpoint = state_checkpoint.isolation_checkpoint
+checkpoint = state_checkpoint._commit_draft
 def crash(*args):
     if {after}:
         checkpoint(*args)
     os._exit(73)
-state_checkpoint.isolation_checkpoint = crash
+state_checkpoint._commit_draft = crash
 sys.exit(pipeline_state.main())
 """
         result = subprocess.run([

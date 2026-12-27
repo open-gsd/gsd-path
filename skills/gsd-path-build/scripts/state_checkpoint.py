@@ -18,15 +18,18 @@ from pathlib import Path, PurePosixPath
 from typing import Mapping, Optional, Sequence
 
 if __package__:
+    from . import isolation
     from .isolation import (IsolationError, checkpoint as isolation_checkpoint, PROJECT_ENTRIES,
                             uncommitted_paths, _is_link_like)
 else:
     try:
+        import isolation
         from isolation import (IsolationError, checkpoint as isolation_checkpoint, PROJECT_ENTRIES,
                                uncommitted_paths, _is_link_like)
     except ModuleNotFoundError as error:  # pragma: no cover - package imports used by tests
         if error.name != "isolation":
             raise
+        from scripts import isolation
         from scripts.isolation import (IsolationError, checkpoint as isolation_checkpoint, PROJECT_ENTRIES,
                                        uncommitted_paths, _is_link_like)
 
@@ -244,6 +247,24 @@ def _draft_path(path: str) -> bool:
     return any(path == allowed or path.startswith(allowed + "/") for allowed in _DRAFT_PATHS)
 
 
+def _commit_draft(repo: Path, head: str, paths: set[str]) -> str:
+    """Check the staged Git modes, including replacements made during add."""
+    git = pipeline_state._run_git
+    isolation.require_bound(repo)
+    if isolation._committed_ship_active(repo):
+        raise PipelineStateError("cannot checkpoint a draft during ship")
+    git(repo, "read-tree", head)
+    isolation._stage_paths(repo, "-A", paths)
+    raw = git(repo, "diff", "--cached", "--raw", "--no-renames", "-z", head).stdout.split("\0")
+    if any(entry.split()[1] not in {"100644", "100755", "000000"} for entry in raw[:-1:2]):
+        raise PipelineStateError("draft index contains a link or submodule")
+    if set(raw[1::2]) != paths or isolation.current_sha(repo) != head:
+        raise PipelineStateError("draft paths or HEAD changed during staging")
+    pipeline_state._build_recovery().check_draft_log(repo, git(repo, "show", ":.project/STATE.md").stdout)
+    git(repo, "commit", "-q", "-m", _DRAFT_SUBJECT, "-m", _DRAFT_BODY)
+    return isolation.current_sha(repo)
+
+
 def checkpoint_draft(repo: Path, head: str) -> str:
     """Git commits the draft atomically. STATE remains at Plan until entry succeeds."""
     try:
@@ -276,15 +297,14 @@ def checkpoint_draft(repo: Path, head: str) -> str:
             raise PipelineStateError(f"planning draft cannot remove a tracked file: {path}")
     index = pipeline_state._run_git(repo, "write-tree").stdout.strip()
     try:
-        result = isolation_checkpoint(repo, head, _DRAFT_SUBJECT, _DRAFT_BODY, (*_DRAFT_PATHS, *moved))
-    except IsolationError as error:
+        commit = _commit_draft(repo, head, paths)
+    except (IsolationError, PipelineStateError) as error:
         if pipeline_state._run_git(repo, "rev-parse", "HEAD").stdout.strip() == head:
             pipeline_state._run_git(repo, "read-tree", index)
         raise PipelineStateError(f"draft checkpoint failed: {error}. Retry the transition") from error
-    if (pipeline_state._worktree_changes(repo)
-            or result["commit"] != pipeline_state._run_git(repo, "rev-parse", "HEAD").stdout.strip()):
+    if pipeline_state._worktree_changes(repo) or commit != pipeline_state._run_git(repo, "rev-parse", "HEAD").stdout.strip():
         raise PipelineStateError("draft changed during checkpoint. Retry the transition")
-    return str(result["commit"])
+    return commit
 
 
 def _approval_journal(repo: Path, journal: Mapping[str, object]) -> dict[str, object]:

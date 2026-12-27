@@ -141,6 +141,26 @@ def _events(text: str):
             yield "", parts[1]
 
 
+def check_draft_log(repo: Path, text: str) -> None:
+    """Only a helper-issued recovery may extend HEAD's protected log in a draft."""
+    state = runtime()
+    head = state._run_git(repo, "rev-parse", "HEAD").stdout.strip()
+    def protected(contents):
+        return [line for line in contents.splitlines()
+                if line.split(" — ", 2)[-1].strip().casefold().startswith(
+                    ("owner renewed plan repair:", "build recovery:", "build blocked:"))]
+    expected = protected(checkpoint_runtime()._git_text_at(repo, head, ".project/STATE.md") or "")
+    pending = state._git_path(repo, state.RECOVERY_LINES)
+    if pending.exists():
+        issued = state._read_json(pending)
+        if issued.get("base") == head:
+            expected.extend(issued["lines"])
+    if protected(text) != expected:
+        raise state.PipelineStateError(
+            "STATE.md recovery lines changed outside the helper. Undo only the manual log edits "
+            "and use pipeline_state.py transition or renew-repair for the owner's ruling.")
+
+
 def _record(event: str) -> dict:
     try:
         return _parse_recovery_record(json.loads(event[len(MARKER):]))

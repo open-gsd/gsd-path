@@ -17,6 +17,9 @@ intent. Run `pipeline_state.py transition` with all current fields expected,
 intent, research, PLAN.md, task briefs and plan panel records before entry.
 On a repeated correction it also verifies the active review backup against
 the recovery base and includes the files moved by `prepare-build-recovery`.
+Keep recovery, renewal and build blocker entries in STATE exactly as the
+helpers wrote them. Undo manual edits to those entries before retrying.
+The checkpoint checks staged file modes and rejects links and submodules.
 Product edits, archives, links and junctions block the checkpoint. Use
 `isolation.py checkpoint` for separate project bookkeeping. If a hook
 rejects the commit and HEAD has not moved, the helper restores the index.
@@ -67,7 +70,7 @@ The checkpoint leaves the plan unapproved. Follow Define preparation below.
 
    In Windows PowerShell 5.1, preserve double quotes by using
    `--ruling-file <path>` in place of `--ruling`. Supply a single line of
-   UTF-8 text in a file outside the worktree.
+   UTF-8 text in a plain file outside the worktree, at most 64 KiB.
 
    If HEAD changed, show the new evidence and ask again. Never reuse an
    earlier answer. The command records the ruling in the STATE log and
