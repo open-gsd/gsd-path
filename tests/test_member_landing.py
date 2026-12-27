@@ -791,6 +791,25 @@ class MemberUpstreamTests(unittest.TestCase):
         self.assertEqual(git(self.bound, "show", "HEAD:app.py"), "v2")
         self.assertEqual(self.verdicts(), {"T001": "recovered"})
 
+    def test_recorded_resolution_cannot_hide_a_conflict(self):
+        self.edit()
+        self.edit("helper.py", "local helper\n")
+        self.land()
+        git(self.bound, "config", "rerere.enabled", "true")
+        git(self.bound, "config", "rerere.autoupdate", "true")
+        upstream = self.advance("app.py")
+        git(self.bound, "merge", "--no-commit", upstream, check=False)
+        self.assertEqual(git(self.bound, "rerere", "status"), "app.py")
+        (self.bound / "app.py").write_bytes(b"recorded resolution\n")
+        git(self.bound, "rerere")
+        git(self.bound, "merge", "--abort")
+
+        self.advance("helper.py", b"upstream helper\n")
+        error = self.merge("conflict: .*app.py")
+        self.assertIn("helper.py", error)
+        self.assertIn("merge aborted", error)
+        self.assertEqual(git(self.bound, "config", "rerere.enabled"), "true")
+
     def test_unfinished_merge_is_left_for_its_owner(self):
         upstream = self.advance()
         git(self.bound, "merge", "--no-ff", "--no-commit", upstream)
