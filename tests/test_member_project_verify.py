@@ -88,6 +88,52 @@ class MemberProjectVerifyTests(unittest.TestCase):
         self.assertEqual(git(self.member, "worktree", "list", "--porcelain").count("worktree "), 1)
         self.assertEqual(git(self.member, "branch", "--list", "gsd-path-verify/*"), "")
 
+    @unittest.skipIf(os.name == "nt", "POSIX concurrent unlink")
+    def test_final_verification_survives_a_writer_during_member_removal(self):
+        self.use_member_verify_command()
+        exclude = self.member / ".git/info/exclude"
+        with exclude.open("a", encoding="utf-8") as stream:
+            stream.write("\n.cache-*\n")
+        original = isolation.run_git
+        errors = []
+        writer = """
+from pathlib import Path
+import itertools, sys
+root = Path(sys.argv[1])
+files = [root / f".cache-{i}" for i in range(256)]
+for path in files:
+    path.touch()
+print("ready", flush=True)
+for path in itertools.cycle(files):
+    try:
+        path.touch()
+    except FileNotFoundError:
+        break
+"""
+
+        def remove(repo, *args, **kwargs):
+            if repo != self.member or args[:2] != ("worktree", "remove") or not Path(args[-1]).is_dir():
+                return original(repo, *args, **kwargs)
+            with subprocess.Popen([sys.executable, "-B", "-c", writer, args[-1]],
+                                  stdout=subprocess.PIPE, text=True) as process:
+                try:
+                    self.assertEqual(process.stdout.readline().strip(), "ready")
+                    result = original(repo, *args, **kwargs)
+                    if result.returncode:
+                        errors.append(result.stderr)
+                    return result
+                finally:
+                    process.terminate()
+                    process.wait(timeout=10)
+
+        with mock.patch.object(isolation, "run_git", side_effect=remove):
+            for _ in range(3):
+                result = lean_verification.verify_project(self.root, self.head)
+                self.assertTrue(result["passed"], result)
+                self.assertEqual(git(self.member, "worktree", "list", "--porcelain").count("worktree "), 1)
+                self.assertEqual(git(self.member, "branch", "--list", "gsd-path-verify/*"), "")
+        self.assertTrue(any("failed to delete" in error for error in errors), errors)
+
     def test_existing_member_sidecar_survives_failed_setup(self) -> None:
         sidecar = self.root.parent / "verify" / "coordinator"
         created = isolation.isolate_member_verify(self.root, sidecar)

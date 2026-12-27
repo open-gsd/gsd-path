@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -31,7 +32,7 @@ def deny(repo, operation="add", partial=False, diagnostic=r"fatal: .git\worktree
             if args[1] == "add" and destinations is not None:
                 destinations.append(Path(args[-2]))
             if args[1] == operation:
-                if partial:
+                if partial and Path(args[-1]).exists():
                     shutil.rmtree(args[-1])  # Git deleted the folder before the registry write failed.
                 return subprocess.CompletedProcess(args, 1, "", diagnostic)
         return real_git(checkout, *args, **kwargs)
@@ -198,9 +199,10 @@ print(json.dumps([receipt["steps"][0]["result"], driver.workflow_run.run_workflo
         git(root, "branch", branch)
         before = snapshot(root)
         probe, result = prepare()
-        self.assertEqual(probe["stage"], "cleanup")
-        self.assertEqual(result.get("code"), "worktree-refused")
-        self.assertIn(branch, result["reason"])
+        self.assertEqual(probe["status"], "ok", probe)
+        self.assertEqual(result["status"], "complete", result)
+        self.assertEqual([step["result"]["pinned"] for step in result["steps"]],
+                         ["isolate-task", "isolate-verify"])
         self.assertEqual(snapshot(root), before)
 
     def test_parallel_activation_and_reauthorization_use_primary_placement(self):
@@ -309,12 +311,12 @@ print(json.dumps([receipt["steps"][0]["result"], driver.workflow_run.run_workflo
         self.assertEqual(calls, ["remove"])
         self.assertEqual(snapshot(self.root), before)
 
-    def test_remove_denial_does_not_prune_or_retry_even_after_partial_deletion(self):
+    def test_refused_removal_does_not_block_a_fresh_check(self):
         self.fixture(self.root)
         for partial in (False, True):
             with self.subTest(partial=partial), deny(self.root, "remove", partial) as calls:
                 result = isolation.probe_worktree(self.root)
-                self.assertEqual(result["status"], "refused")
+                self.assertEqual(result["stage"], "removal")
                 self.assertEqual(calls, ["add", "remove"])
                 entry = next((self.root / ".git/worktrees").iterdir())
                 folder = Path((entry / "gitdir").read_text(encoding="utf-8").strip()).parent
@@ -322,31 +324,218 @@ print(json.dumps([receipt["steps"][0]["result"], driver.workflow_run.run_workflo
                 self.assertIn(str(entry), result["message"])
                 self.assertIn(str(folder), result["message"])
                 self.assertIn("missing" if partial else "present", result["message"])
-                before = snapshot(self.root)
                 again = isolation.probe_worktree(self.root)
-                self.assertEqual(again["status"], "refused")
+                self.assertEqual(again["stage"], "removal")
                 self.assertIn(str(entry), again["message"])
-                self.assertEqual(calls, ["add", "remove"])
-                self.assertEqual(snapshot(self.root), before)
-                git(self.root, "worktree", "remove", "--force", str(folder))
-                git(self.root, "branch", "-D", f"gsd-path-verify/{folder.name}")
+                self.assertEqual(calls.count("add"), 2)
+                self.assertNotIn("prune", calls)
+            self.assertEqual(isolation.probe_worktree(self.root)["status"], "ok")
+            self.assert_no_probes()
 
-    def test_missing_registry_head_preserves_probe_location_with_or_without_ref(self):
+    def assert_no_probes(self):
+        self.assertEqual(git(self.root, "worktree", "list", "--porcelain").count("worktree "), 1)
+        self.assertEqual(git(self.root, "branch", "--list", "gsd-path-verify/probe-*"), "")
+        self.assertFalse(any(self.managed.rglob("*probe-*")))
+
+    def round_command(self):
+        return ["round", "--repo", str(self.root), "--wave", "1", "--wait", "60",
+                "--child-command", f"{sys.executable} {self.root / 'fake_coder.py'}"]
+
+    @unittest.skipIf(os.name == "nt", "POSIX signal delivery")
+    def test_sigterm_during_round_with_another_probe(self):
+        self.interrupt_round(signal.SIGTERM)
+
+    @unittest.skipIf(os.name == "nt", "POSIX signal delivery")
+    def test_sigint_during_round_with_another_probe(self):
+        self.interrupt_round(signal.SIGINT)
+
+    def interrupt_round(self, sig):
+        self.fixture(self.root, state=("plan", "done"))
+        # Pause after Git actually registers the checkout. Another invocation
+        # must clean up a dead probe without touching the live one.
+        script = """
+from scripts import dispatch_driver, isolation
+import sys
+real = isolation.run_git
+def pause(repo, *args, **kwargs):
+    result = real(repo, *args, **kwargs)
+    if args[:2] == ("worktree", "add") and not result.returncode:
+        print(args[-2], flush=True)
+        sys.stdin.readline()
+    return result
+isolation.run_git = pause
+sys.exit(dispatch_driver.main())
+"""
+        command = [sys.executable, "-B", "-c", script, *self.round_command()]
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as process:
+            try:
+                path = Path(process.stdout.readline().strip())
+                self.assertTrue((path / ".git").is_file())
+                stale = path.with_name("probe-0-7e7e7e7e")
+                isolation.create_named_worktree(self.root, "gsd-path-verify/" + stale.name, stale,
+                                                self.head(self.root), checkout=False)
+                self.assertEqual(isolation.probe_worktree(self.root)["status"], "ok")
+                self.assertFalse(stale.exists())
+                self.assertTrue((path / ".git").is_file())
+            finally:
+                process.send_signal(sig)
+                process.communicate(timeout=20)
+        self.assertNotEqual(process.returncode, 0)
+        result = self.round(self.root, "--wait", "60")
+        self.assertEqual(len(result["landed"]), 2, result)
+        self.assert_no_probes()
+
+    def test_interrupted_between_reservation_and_add(self):
         self.fixture(self.root)
-        with deny(self.root, "remove", partial=True) as calls:
+        original = isolation.run_git
+
+        def interrupt(repo, *args, **kwargs):
+            if args[:2] == ("worktree", "add"):
+                raise KeyboardInterrupt
+            return original(repo, *args, **kwargs)
+
+        with mock.patch.object(isolation, "run_git", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            isolation.probe_worktree(self.root)
+        self.assertTrue(git(self.root, "branch", "--list", "gsd-path-verify/probe-*"))
+        self.assertEqual(isolation.probe_worktree(self.root)["status"], "ok")
+        self.assert_no_probes()
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS Seatbelt")
+    def test_round_retries_after_real_registry_removal_denial(self):
+        self.fixture(self.root, state=("plan", "done"))
+        profile = (f'(version 1)(allow default)(deny file-write-unlink (regex #"^{self.root}'
+                   '/.git/worktrees/[^/]+/(gitdir|HEAD|commondir)$"))')
+        command = [sys.executable, "-B", str(test_dispatch_driver.SCRIPT), *self.round_command()]
+        environment = dict(os.environ, FAKE_MODE="ready")
+        denied = subprocess.run(["/usr/bin/sandbox-exec", "-p", profile, *command], capture_output=True,
+                                text=True, env=environment)
+        failure = json.loads(denied.stdout)
+        self.assertEqual(failure["blocked"][0]["code"], "worktree-refused", failure)
+        self.assertIn("failed to delete", failure["blocked"][0]["reason"])
+        self.assertEqual(failure["dispatched"], [])
+        retried = subprocess.run(command, capture_output=True, text=True, env=environment)
+        result = json.loads(retried.stdout)
+        self.assertEqual(len(result["landed"]), 2, result)
+        self.assert_no_probes()
+
+    def test_cleanup_preserves_other_checkouts_and_added_files(self):
+        self.fixture(self.root)
+        for name, parent in (("probe-0-aabbccdd", self.root.parent / "other"),
+                             ("probe-0-11223344", isolation.sidecar_root(self.root, "verify", "unused").parent),
+                             (f"probe-{os.getpid()}-99887766", self.root.parent / "reused")):
+            folder = parent / name
+            git(self.root, "worktree", "add", "--no-checkout", "-b", "gsd-path-verify/" + name, str(folder))
+            if name.endswith("11223344"):
+                (folder / "notes").write_text("unfinished", encoding="utf-8")
+        before = snapshot(self.root)
+        self.assertEqual(isolation.probe_worktree(self.root)["status"], "ok")
+        self.assertEqual(snapshot(self.root), before)
+        self.assertEqual(next(self.managed.rglob("notes")).read_text(encoding="utf-8"), "unfinished")
+
+    def test_probe_keeps_files_added_while_it_runs(self):
+        self.fixture(self.root)
+        original = isolation.create_named_worktree
+        notes = []
+
+        def add(*args, **kwargs):
+            original(*args, **kwargs)
+            note = args[2] / "notes"
+            note.write_bytes(b"unfinished work")
+            notes.append(note)
+
+        with mock.patch.object(isolation, "create_named_worktree", side_effect=add):
             first = isolation.probe_worktree(self.root)
-            self.assertEqual(first["stage"], "removal")
-            entry = next((self.root / ".git/worktrees").iterdir())
-            folder = Path((entry / "gitdir").read_text(encoding="utf-8").strip()).parent
-            (entry / "HEAD").unlink()
-            for keep_ref in (True, False):
-                if not keep_ref:
-                    git(self.root, "update-ref", "-d", f"refs/heads/gsd-path-verify/{folder.name}")
-                again = isolation.probe_worktree(self.root)
-                self.assertEqual(again["stage"], "cleanup")
-                self.assertIn(str(entry), again["message"])
-                self.assertIn(str(folder), again["message"])
-                self.assertEqual(calls, ["add", "remove"])
+        self.assertEqual(first["stage"], "removal")
+        self.assertIn(str(notes[0].parent), first["message"])
+        self.assertEqual(isolation.probe_worktree(self.root)["status"], "ok")
+        self.assertEqual(notes[0].read_bytes(), b"unfinished work")
+
+    def test_missing_registry_head_does_not_block_or_hide_the_old_location(self):
+        self.fixture(self.root)
+        with deny(self.root, "remove", partial=True):
+            first = isolation.probe_worktree(self.root)
+        self.assertEqual(first["stage"], "removal")
+        entry = next((self.root / ".git/worktrees").iterdir())
+        folder = Path((entry / "gitdir").read_text(encoding="utf-8").strip()).parent
+        (entry / "HEAD").unlink()
+        with deny(self.root, "remove"):
+            again = isolation.probe_worktree(self.root)
+        self.assertEqual(again["stage"], "removal")
+        self.assertIn(str(entry), again["message"])
+        self.assertIn(str(folder), again["message"])
+        self.assertEqual(isolation.probe_worktree(self.root)["status"], "ok")
+        self.assert_no_probes()
+
+    def test_only_the_dead_empty_registration_is_reclaimed(self):
+        head = self.fixture(self.root)
+        parent = isolation.sidecar_root(self.root, "verify", "unused").parent
+        worker = subprocess.Popen([sys.executable, "-B", "-c", "import sys; sys.stdin.read()"],
+                                  stdin=subprocess.PIPE)
+        try:
+            # A reused PID cannot establish abandonment. An ordinary checkout can
+            # have exactly the same branch format, but has an index.
+            for name, empty in (("probe-0-00000111", True), (f"probe-{worker.pid}-00000222", True),
+                                ("probe-0-00000333", False)):
+                isolation.create_named_worktree(self.root, "gsd-path-verify/" + name, parent / name,
+                                                head, checkout=not empty)
+            result = isolation.probe_worktree(self.root)
+            self.assertEqual(result["status"], "ok", result)
+            self.assertFalse((parent / "probe-0-00000111").exists())
+            self.assertTrue((parent / f"probe-{worker.pid}-00000222/.git").is_file())
+            self.assertTrue((parent / "probe-0-00000333/fake_coder.py").is_file())
+        finally:
+            worker.communicate(timeout=15)
+
+    @unittest.skipUnless(sys.platform == "darwin" or os.name == "nt", "requires Seatbelt or Windows locking")
+    def test_temporary_access_denial_during_folder_deletion(self):
+        head = self.fixture(self.root)
+        folder = Path(isolation.isolate_verify(self.root, head, "busy")["worktree"])
+        file = folder / "fake_coder.py"
+        run = isolation.run_git
+        removals = []
+
+        def busy(repo, *args, **kwargs):
+            if args[:2] != ("worktree", "remove"):
+                return run(repo, *args, **kwargs)
+            if not removals:
+                if os.name == "nt":
+                    with file.open("rb"):
+                        result = run(repo, *args, **kwargs)
+                else:
+                    profile = f'(version 1)(allow default)(deny file-write-unlink (literal "{file}"))'
+                    result = subprocess.run(["/usr/bin/sandbox-exec", "-p", profile, "git", *args], cwd=repo,
+                                            capture_output=True, text=True, env=dict(os.environ, LC_ALL="C"))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("failed to delete", result.stderr)
+            else:
+                result = run(repo, *args, **kwargs)
+            removals.append(result)
+            return result
+
+        with mock.patch.object(isolation, "run_git", side_effect=busy):
+            isolation._remove_worktree(self.root, folder, True)
+        self.assertEqual(len(removals), 2)
+        self.assertFalse(folder.exists())
+        self.assertNotIn(str(folder), git(self.root, "worktree", "list", "--porcelain"))
+
+    def test_unavailable_checkout_directory_explains_recovery(self):
+        self.fixture(self.root)
+        parent = isolation.sidecar_root(self.root, "verify", "unused").parent
+        parent.parent.mkdir(parents=True)
+        parent.write_bytes(b"occupied")
+        result = isolation.probe_worktree(self.root)
+        self.assertIn("GSD_PATH_WORKTREE_ROOT", result["message"])
+        self.assertIn("build is unchanged", result["message"])
+        self.assertEqual(parent.read_bytes(), b"occupied")
+
+    def test_full_disk_requires_free_space_not_permissions(self):
+        self.fixture(self.root)
+        with mock.patch.object(Path, "mkdir", side_effect=OSError(28, os.strerror(28))):
+            result = isolation.probe_worktree(self.root)
+        self.assertIn("disk is full", result["message"])
+        self.assertIn("Free space", result["message"])
+        self.assertNotIn("Allow Git", result["message"])
 
     def test_older_half_retired_checkout_is_reported_and_preserved(self):
         head = self.fixture(self.root)
@@ -364,7 +553,7 @@ print(json.dumps([receipt["steps"][0]["result"], driver.workflow_run.run_workflo
         self.assertIn("same command", result["message"])
         self.assertEqual(snapshot(self.root), before)
 
-    def test_interrupted_add_without_a_branch_is_reported_before_a_new_probe(self):
+    def test_detached_lookalike_does_not_block_a_new_probe(self):
         self.fixture(self.root)
         for kind in ("verify", "bound", "task"):
             path = self.managed / kind / "probe-0-aaaaaaaa"
@@ -374,21 +563,17 @@ print(json.dumps([receipt["steps"][0]["result"], driver.workflow_run.run_workflo
             with deny(self.root) as calls:
                 result = isolation.probe_worktree(self.root)
             self.assertEqual(result["status"], "refused")
-            self.assertEqual(calls, [])
-            self.assertIn(str(path), result["message"])
+            self.assertEqual(calls, ["add"])
             self.assertEqual(snapshot(self.root), before)
             git(self.root, "worktree", "remove", "--force", str(path))
 
-    def test_old_probe_branch_alone_is_not_deleted_or_retried(self):
+    def test_unowned_branch_alone_is_preserved_without_blocking(self):
         self.fixture(self.root)
         branch = "gsd-path-verify/probe-0-abcdef12"
         git(self.root, "branch", branch)
         before = snapshot(self.root)
-        with deny(self.root) as calls:
-            result = isolation.probe_worktree(self.root)
-        self.assertEqual(result["status"], "refused")
-        self.assertIn(branch, result["message"])
-        self.assertEqual(calls, [])
+        result = isolation.probe_worktree(self.root)
+        self.assertEqual(result["status"], "ok", result)
         self.assertEqual(snapshot(self.root), before)
 
 

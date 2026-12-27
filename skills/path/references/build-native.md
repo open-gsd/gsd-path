@@ -54,12 +54,14 @@ out files. Run `python3 <absolute isolation.py> probe-worktree --repo
 placement is `verify`. Use `--placement task` or `--placement bound` to check
 the other directories.
 
-On `worktree-refused`, show the reason once and stop. The probe spends no
-task attempt. Never run an isolated check in the user's checkout. Git needs
-write access to both the reported shared Git registry and the managed worktree
-root. For a blocked workspace, choose an allowed external directory with
-`GSD_PATH_WORKTREE_ROOT` before placement is pinned. Moving the workspace
-does not move the registry.
+On `worktree-refused`, show the reason once and stop. The check leaves the
+build unchanged and spends no task attempt. Never run an isolated check in
+the user's checkout. If the disk is full, free space and retry. Otherwise
+check both places Git needs to write. Git records each checkout under
+`.git/worktrees` in the shared repository. Path puts the checkout files in a
+separate folder. If that folder is blocked, set `GSD_PATH_WORKTREE_ROOT` to
+a writable directory outside the repository before Path chooses the workspace.
+Moving the checkout folder does not move Git's records.
 
 The [Claude Code sandbox](https://code.claude.com/docs/en/sandbox-reference)
 was reported to protect `.git/worktrees` from version 2.1.325 even with
@@ -72,15 +74,12 @@ terminal with access to both locations. Version 2.1.322 worked for the
 reporter. If policy allows pinning a known working version, keep it fixed
 during the milestone. Use the probe to confirm access on any version.
 
-If removal failed, Git may have deleted the folder while retaining the
-registration and branch. Inspect `git worktree list --porcelain` and
-`git branch --list` in the reported repository. Preserve task and Verify
-work for normal recovery. After restoring access and confirming that the
-reported probe is abandoned and has no user files or commits, remove only
-that probe with `git worktree remove --force <reported-probe-path>` if
-registered, then `git branch -d <reported-probe-branch>` if present. Stop
-if ownership is uncertain. Avoid repository-wide pruning. Retry the original
-command once access is restored and probe leftovers are resolved.
+After restoring access, repeat the same command. Git may have removed a
+temporary check folder but left its record or branch. Path cleans up its
+own abandoned empty checks when possible. It leaves live checks, folders
+with files and uncertain cases alone and tests access under a fresh name.
+If the new check fails, the message lists what remains. Keep task and Verify
+checkouts for normal recovery.
 
 ### Round results
 
