@@ -625,11 +625,12 @@ def _merge_again(git: Callable[..., List[str]], base: str, theirs: str, landing:
         now, before, after = (dict(
             row.split("\t", 1)[::-1] for row in (git("ls-tree", "-r", "-t", "-z", ref) if named else ()))
             for ref in (target, "base", "theirs"))
-        ours = {**before, **after}
+        known = {**now, **before, **after}
         # Git names a file that meets a folder "<path>~<side>".
-        real = {path if path in now or path in ours else path.rpartition("~")[0] or path for path in named}
-        # A name that the milestone never had is a later rename: it may hold the milestone's work.
-        return {path: now.get(path, "absent") for path in sorted(real) if path in touched or path not in ours}
+        real = {path if path in known else path.rpartition("~")[0] or path for path in named}
+        # A file of the milestone that is gone without a name was renamed: any name may hold its work.
+        renamed = touched & set(after) - set(now) - real
+        return {path: now.get(path, "absent") for path in sorted(real) if path in touched or renamed}
     return [lacking("landing"), lacking("tip")]
 
 
@@ -645,8 +646,8 @@ def _touched(git: Callable[..., List[str]], rows: Sequence[Sequence[str]], line:
         input="".join(" ".join(row[:1] if row[0] in syncs else row[:2]) + "\n" for row in rows)))
     for commit, before in reversed(list(syncs.items())):
         # A file of the milestone that the sync renames stays the milestone's. When
-        # Git finds no new name for it, each file that the sync adds may be the one.
-        fields = iter(git("diff-tree", "-r", "-M", "-z", "--name-status", "--diff-filter=ADR", before, commit))
+        # Git finds no new name for it, each file that the sync changes may be the one.
+        fields = iter(git("diff-tree", "-r", "-M", "-z", "--name-status", before, commit))
         moves = [(status, path, next(fields) if status.startswith("R") else None)
                  for status, path in zip(fields, fields)]
         lost = any(status == "D" and path in touched for status, path, _ in moves)

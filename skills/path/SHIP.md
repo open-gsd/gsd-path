@@ -451,7 +451,8 @@ The persisted `STATE.archive` field is the transaction identity.
    touched, no mode of one, and have no conflict in one. The current `main` must
    pass the same test. Files that only a merge of `main` brought into the
    milestone do not count; a file that such a merge changed by hand, or renamed
-   from a file of the milestone, does. The proof runs at `integrate`,
+   from a file of the milestone, does. When Git cannot tell where a file of the
+   milestone went, every file of that merge counts. The proof runs at `integrate`,
    `validate-integrated`, `bind-next`, and handoff recovery; the tag is only the
    record. A refusal has two lists. `Not in the landing`: the named commit lacks
    the work. `Changed later`: `main` took it back, or rewrote it on or next to

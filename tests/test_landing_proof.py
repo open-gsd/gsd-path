@@ -232,16 +232,32 @@ class WorkInCommitTests(unittest.TestCase):
             small.commit({})
             small.commit({"edited.py": None, "renamed.py": "nothing like it\n" * 5})
 
+        def absorbed(small):
+            small.git("checkout", "-q", small.worked, "--", "impl.py")
+            small.commit({})
+            small.commit({"impl.py": None, "upstream.py": "one\n# header\nimplementation\n"})
+
         for label, options, lost in (
             ("a change made inside the sync", {"before": by_hand, "resolve": {"upstream.py": "both\n"}}, "upstream.py"),
             ("a branch other than main", {"before": by_hand, "after": branch}, "task.py"),
             ("a file that the sync renamed", {"before": renamed}, "renamed.py"),
             ("a file whose new name is unsure", {"before": rewritten, "resolve": {"edited.py": None}}, "renamed.py"),
+            ("a part that upstream moved into its own file", {"before": absorbed, "resolve": {"impl.py": None}},
+             "upstream.py"),
         ):
             with self.subTest(label):
                 small = self.synced(**options)
                 small.commit({lost: "one\n" if lost == "upstream.py" else None})
                 self.assertEqual(self.names(small.problem()), {lost})
+
+    def test_a_later_rename_does_not_hide_lost_work(self) -> None:
+        small = self.synced(lambda small: small.commit({"theirs.py": "theirs\n", "upstream.py": "two\n"}))
+        small.commit({"theirs.py": None})
+        small.commit({"upstream.py": None, "own.py": "one\n"})
+        self.assertIsNone(small.problem())  # upstream's own files, also under a new name
+        # The new name is one that upstream had before.
+        small.commit({"edited.py": None, "theirs.py": text(l3=SHIPPED["l3"])})
+        self.assertIn("theirs.py", self.names(small.problem()))
 
     def test_names_are_real_paths_and_each_can_be_accepted(self) -> None:
         small = self.small()
