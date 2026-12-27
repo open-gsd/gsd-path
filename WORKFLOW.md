@@ -493,8 +493,9 @@ Plan can also return a draft to Define for an explicit intent correction.
 The helper commits only pending planning files. After an interruption,
 retry the transition. Git preserves the commit and any later edits.
 Stop before another repair after two repairs for the same fault in a
-milestone, even across waves, or four through Plan or Define since the last
-owner ruling. Define cannot bypass this stop. Show the cause and prior changes, then ask
+milestone, even across waves, or four returns from a blocked build to Plan
+or Define since the last owner ruling. Corrections during planning do not
+count. Show the cause and prior changes, then ask
 the owner in this conversation. Only after a clear yes, run `renew-repair`
 with the reviewed commit and the owner's exact words. This records one
 additional repair in the log and handoff. It counts as the first of four

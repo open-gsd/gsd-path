@@ -15,6 +15,8 @@ intent. Run `pipeline_state.py transition` with all current fields expected,
 `--set-phase define --set-status active` and the exact event
 `plan intent corrections requested`. The helper checkpoints pending STATE,
 intent, research, PLAN.md, task briefs and plan panel records before entry.
+On a repeated correction it also verifies the active review backup against
+the recovery base and includes the files moved by `prepare-build-recovery`.
 Product edits, archives, links and junctions block the checkpoint. Use
 `isolation.py checkpoint` for separate project bookkeeping. If a hook
 rejects the commit and HEAD has not moved, the helper restores the index.
@@ -44,8 +46,9 @@ The checkpoint leaves the plan unapproved. Follow Define preparation below.
    stopped. Checkpoint the blocked state and artifacts using the Build
    bookkeeping contract; the primary must be clean.
 2. Check `route` again. Stop after two plan repairs of the same fault in
-   this milestone, regardless of wave, or four repairs through Plan or Define
-   since the last owner ruling or milestone start. The handoff identifies
+   this milestone, regardless of wave, or four returns from a blocked build
+   to Plan or Define since the last owner ruling or milestone start.
+   Corrections during planning do not count. The handoff identifies
    the limit. Do not retry Build or enter Define to get around the stop.
    Read `status` and save its full
    `git.head` before asking. Show the person the cause and what was tried,

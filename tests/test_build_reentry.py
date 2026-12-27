@@ -529,6 +529,24 @@ class BuildReentryTests(unittest.TestCase):
                     output.write(f"- 2026-01-01 — {line}\n")
             self.base = self.commit()
 
+    def test_planning_corrections_do_not_spend_build_repairs(self):
+        self.rewrite_state(phase="plan", status="active")
+        log = self.project / "STATE.md"
+        for _ in range(4):
+            base = self.commit()
+            marker = json.dumps(dict(branch="gsd-path/M001", base=base, kind="define", source="plan"))
+            with log.open("a", encoding="utf-8", newline="\n") as output:
+                output.write(f"- 2026-01-01 — define — build recovery: {marker}\n")
+                output.write("- 2026-01-01 — plan — planning started\n")
+        with log.open("a", encoding="utf-8", newline="\n") as output:
+            output.write("- 2026-01-01 — plan — plan approved\n")
+        self.rewrite_state(phase="plan", status="done")
+        self.move("build", "active", "build started")
+        self.move("build", "blocked", "build blocked: wave 1: first blocker")
+        self.commit()
+        self.assertEqual(self.cli("route")["route"]["action"], "run-phase")
+        self.reopen("plan")
+
     def test_define_laps_count_toward_four_repairs(self):
         self.blocked_after_repairs("a", "b", "c", "d", "e", kind="define")
         self.assertIn("four", self.cli("status")["handoff"]["router_next"])
@@ -638,6 +656,24 @@ class BuildReentryTests(unittest.TestCase):
         for other in ("wave 2: dependency deadlock", "wave 1: blocked recovery"):
             self.move("build", "blocked", f"build blocked: {other}")
             self.assertEqual(self.cli("route")["route"]["action"], "block")
+
+    def test_second_planning_correction_checkpoints_only_prepared_reviews(self):
+        self.rewrite_state(phase="plan", status="active")
+        self.move("define", "active", "plan intent corrections requested")
+        backup = Path(self.cli("prepare-build-recovery")["path"])
+        intent = self.project / "intent/INTENT.md"
+        intent.write_bytes(intent.read_bytes() + b"\n## Corrections\n\nUser: change the demo output.\n")
+        self.move("define", "done", "milestone intent approved")
+        self.move("plan", "active", "planning started")
+        for extra in (backup / "extra.md", backup.parent / "unexpected.md"):
+            extra.write_bytes(b"foreign")
+            self.move("define", "active", "plan intent corrections requested", success=False)
+            extra.unlink()
+        self.move("define", "active", "plan intent corrections requested")
+        saved = (backup / "PLAN-PANEL.md").relative_to(self.repo.resolve()).as_posix()
+        self.assertIn("Old plan approval", git(self.repo, "show", f"HEAD:{saved}"))
+        self.assertEqual(self.cli("route")["recovery"]["source"], "plan")
+        self.cli("prepare-build-recovery")
 
     def test_draft_hook_can_format_and_stage(self):
         self.rewrite_state(phase="plan", status="active")

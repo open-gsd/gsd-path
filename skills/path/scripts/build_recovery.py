@@ -193,7 +193,7 @@ def repair_stop(repo: Path, current, text: str) -> str | None:
             since_answer = 0
         if event.startswith(MARKER):
             record = _record(event)
-            if record["branch"] == current.branch:
+            if record["branch"] == current.branch and record["source"] == "build":
                 # The ruling is committed immediately before the matching
                 # marker. This repair is the first in the new window of four.
                 if previous.startswith(f"{RENEWAL}{record['base']}: "):
@@ -435,7 +435,7 @@ def review_backup(repo: Path, recovery: dict) -> Path:
     return repo / ".project/plan" / f"build-recovery-{recovery['base']}" / "review"
 
 
-def validate_review_backup(repo: Path, recovery: dict, directory: Path) -> None:
+def validate_review_backup(repo: Path, recovery: dict, directory: Path) -> set[str]:
     state = runtime()
     if directory.exists():
         checkpoint_runtime()._tree_digest(directory)  # Reject symlinks and special files before reading.
@@ -466,6 +466,7 @@ def validate_review_backup(repo: Path, recovery: dict, directory: Path) -> None:
             " artifact; remove the extra files and restore the missing or changed ones"
             " to the recovery base's content, then rerun prepare"
         )
+    return set(expected)
 
 
 def prepare(repo: Path) -> dict:

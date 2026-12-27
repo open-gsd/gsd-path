@@ -250,7 +250,20 @@ def checkpoint_draft(repo: Path, head: str) -> str:
         paths = uncommitted_paths(repo)
     except IsolationError as error:
         raise PipelineStateError(str(error)) from error
+    # A second correction may still have the exact reviews moved by prepare.
+    moved = set()
+    helper = pipeline_state._build_recovery()
+    recovery = helper.context(repo)
+    if recovery and recovery["active"]:
+        backup = helper.review_backup(repo, recovery)
+        for name in helper.validate_review_backup(repo, recovery, backup):
+            moved.add((backup / name).relative_to(repo).as_posix())
+            original = Path(".project/review") / name
+            if not (repo / original).exists():
+                moved.add(original.as_posix())
     for path in sorted(paths):
+        if path in moved:
+            continue
         if not _draft_path(path):
             if path.startswith(".project/discuss/") or path in {
                 ".project/REPOSITORY.md", ".project/MEMBERS.md", ".project/config.json", ".project/LESSONS.md"
@@ -263,7 +276,7 @@ def checkpoint_draft(repo: Path, head: str) -> str:
             raise PipelineStateError(f"planning draft cannot remove a tracked file: {path}")
     index = pipeline_state._run_git(repo, "write-tree").stdout.strip()
     try:
-        result = isolation_checkpoint(repo, head, _DRAFT_SUBJECT, _DRAFT_BODY, _DRAFT_PATHS)
+        result = isolation_checkpoint(repo, head, _DRAFT_SUBJECT, _DRAFT_BODY, (*_DRAFT_PATHS, *moved))
     except IsolationError as error:
         if pipeline_state._run_git(repo, "rev-parse", "HEAD").stdout.strip() == head:
             pipeline_state._run_git(repo, "read-tree", index)

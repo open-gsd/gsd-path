@@ -25,9 +25,9 @@ test-only changes are not listed; the Git history has them.
 - Tell the planner, before it names `files`, to search for the kinds of files that pin or consume a changed behaviour: tests of the old value, mocks and factories, non-code readers, closed vocabularies and build manifests, and shared test seeding helpers.
 
 ### Fixed
-- Stop after two repairs of the same fault across waves, or four repairs through Plan or Define since the last owner ruling. Show what was tried and record the owner's reply for one more repair of the reviewed commit.
+- Stop after two repairs of the same build fault across waves, or four returns from a blocked build to Plan or Define since the last owner ruling. Corrections during planning do not count.
 - Accept a closed recovery during a verified next-milestone handoff after a pull request rebase merge.
-- Preserve an unapproved draft when returning to Define. Accept formatting hooks, restore staged changes after a rejected commit and allow retries after interruption. Refuse links and junctions.
+- Preserve an unapproved draft and its verified review backup across repeated corrections. Accept formatting hooks, restore staged changes after a rejected commit and allow retries after interruption. Refuse links and junctions.
 - On a closed milestone, allow read-only commands the guard was treating as new work: a quoted `|` in a plain read command or `git log`, `date` with at most one `+FORMAT`, `ps`, `2>&1` after these commands, `git fetch --quiet`, a status helper whose output goes outside the repository, and a read-only `$(...)` in exactly `cd DIR && NAME="$(READ)"`, optionally followed by `env`, where DIR is an absolute path outside the repository. Other forms keep their earlier decision.
 - Open a lookahead track with `pipeline_state.py open-lookahead`. The router asked for a direct `.project/next` write, and the guard denies that write, so no helper could create the track. The command also works from a pinned runtime, and a retry adopts the real, empty `.project/next` that an interrupted open leaves.
 - Install OpenCode skills that the host loads with `@gsd-path` and `@path`. The installer no longer writes `opencode/slash`, which OpenCode does not use to register commands.
