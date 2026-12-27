@@ -6,6 +6,7 @@
 """
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -341,17 +342,25 @@ def git_output(repository: Path, *arguments: str) -> str:
     return require_success(run("git", "-C", str(repository), *arguments), "run Git")
 
 
-def verify_repository_address(address: str, repository: str, label: str) -> None:
-    """GitHub itself must say that an address is the approved repository."""
-    resolved = require_success(
-        run("gh", "repo", "view", address, "--json", "nameWithOwner", "--jq", ".nameWithOwner"), f"verify {label}")
-    if resolved.casefold() != repository.casefold():
-        raise BootstrapError(f"{label} belongs to {resolved!r}, not {repository!r}")
-
-
 def verify_origin(request: BootstrapRequest) -> None:
     origin = git_output(request.checkout_path, "remote", "get-url", "origin")
-    verify_repository_address(origin, request.repository, "default checkout origin")
+    resolved = require_success(
+        run(
+            "gh",
+            "repo",
+            "view",
+            origin,
+            "--json",
+            "nameWithOwner",
+            "--jq",
+            ".nameWithOwner",
+        ),
+        "verify cloned repository origin",
+    )
+    if resolved.casefold() != request.repository.casefold():
+        raise BootstrapError(
+            f"default checkout origin belongs to {resolved!r}, not {request.repository!r}"
+        )
 
 
 def verify_checkout_location(request: BootstrapRequest) -> Path:
@@ -702,6 +711,9 @@ def create(
     }
 
 
+GITHUB = "github.com"
+
+
 @dataclass(frozen=True)
 class AdoptRequest:
     folder: str
@@ -742,6 +754,8 @@ def validate_repository_name(owner: str, repo: str) -> None:
 
 def adopt_request(arguments: argparse.Namespace) -> AdoptRequest:
     validate_repository_name(arguments.owner, arguments.repo)
+    if arguments.repo in {".", ".."} or arguments.repo.startswith("-"):
+        raise BootstrapError("GitHub repository name is invalid")
     folder = arguments.folder.resolve()
     require_real_directory(folder, "project folder")
     module = _pipeline_state()
@@ -796,63 +810,119 @@ def adopt_journal(request: AdoptRequest) -> Optional[dict]:
     return journal
 
 
-def repository_place(address: str) -> str:
-    """One spelling for the https and ssh addresses of a GitHub repository; any other address stays as it is."""
+def adopt_success(result: subprocess.CompletedProcess[str], action: str) -> str:
+    """What Git or GitHub answered. In a refusal that text is quoted: it is data, not a word of Path."""
+    if result.returncode != 0:
+        raise BootstrapError(f"{action} failed: {json.dumps(result.stderr.strip() or result.stdout.strip())}")
+    return result.stdout.strip()
+
+
+def adopt_git(folder: Path, *arguments: str) -> str:
+    return adopt_success(_common.run_git(folder, *arguments), "run Git")
+
+
+@contextlib.contextmanager
+def adopt_environment():
+    """Git works in the named folder and gh on github.com, whatever GIT_DIR or GH_HOST the caller has."""
+    changed = {key: os.environ.get(key) for key in (*_common.GIT_DISCOVERY_VARS, "GH_HOST")}
+    try:
+        for key in changed:
+            os.environ.pop(key, None)
+        os.environ["GH_HOST"] = GITHUB
+        yield
+    finally:
+        os.environ.pop("GH_HOST", None)
+        os.environ.update({key: value for key, value in changed.items() if value is not None})
+
+
+def repository_place(address: str) -> Optional[str]:
+    """`owner/name` for the https or ssh address of a repository on github.com; None for every other address."""
     match = re.fullmatch(
-        r"(?:https://(?:[^/@]*@)?|ssh://(?:[^/@]*@)?|[^/@:]+@)github\.com(?::\d+/|[/:])/*([^/]+/[^/]+?)(?:\.git)?/*",
-        address, re.IGNORECASE)
-    return f"github.com/{match[1].casefold()}" if match else address
+        r"(?:https://github\.com(?::443)?/|ssh://(?:[^/@:]+@)?(?:ssh\.)?github\.com(?::\d+)?/|[^/@:]+@github\.com:/?)"
+        r"([A-Za-z0-9-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?", address, re.IGNORECASE)
+    return match[1].casefold() if match else None
 
 
-def require_direct_address(folder: Path, address: str) -> None:
-    """Git can rewrite an address or push to a second one; each of them must be the approved repository."""
-    def configured(*arguments: str) -> list[str]:
-        return [entry for entry in run("git", "-C", str(folder), "config", "-z", *arguments).stdout.split("\0") if entry]
+def git_addresses(folder: Path, address: Optional[str] = None) -> list[str]:
+    """Every address that Git uses for origin, and for `address`: as it is written, and as Git's own rules change it."""
+    written = "".join(_common.run_git(folder, "config", "-z", "--get-all", f"remote.origin.{key}").stdout
+                      for key in ("url", "pushurl"))
+    extra = () if address is None else ("-c", f"remote.gsd-path-adopt.url={address}")
+    listed = re.findall(r"(?m)^(?:origin|gsd-path-adopt)\t(.*) \((?:fetch|push)\)",
+                        adopt_git(folder, *extra, "remote", "-v"))
+    return [entry for entry in (*written.split("\0"), *listed) if entry]
 
-    rules: dict[str, list[tuple[str, str]]] = {"insteadof": [], "pushinsteadof": []}
-    for entry in configured("--get-regexp", r"^url\..*\.(push)?insteadof$"):
-        key, _, prefix = entry.partition("\n")
-        place, _, kind = key.removeprefix("url.").rpartition(".")
-        rules[kind.lower()].append((prefix, place))
 
-    def rewritten(url: str, kind: str) -> str:
-        prefix, place = max((rule for rule in rules[kind] if url.startswith(rule[0])),
-                            key=lambda rule: len(rule[0]), default=("", ""))
-        return place + url[len(prefix):]
+def require_github_addresses(request: AdoptRequest, addresses: Sequence[str]) -> None:
+    """Refuse an address with a login in it, or on another host. The refusal never repeats the address."""
+    correct = f"`git remote set-url origin https://github.com/{request.repository}.git`"
+    where = "The address can be in remote.origin.url, in remote.origin.pushurl or in a url.<address>.insteadOf rule"
+    if any(re.match(r"https?://[^/]*@|(?:[a-z][a-z0-9+.-]*://)?[^/@]*:[^/]*@", address, re.IGNORECASE)
+           for address in addresses):
+        raise BootstrapError(
+            "the Git address of origin has a user name, a password or a token in it, so nothing was published. "
+            f"Sign in with `gh auth login --hostname {GITHUB}` and set the address without it: {correct}. {where}")
+    if any(repository_place(address) is None for address in addresses):
+        raise BootstrapError(
+            "Path can create or use a repository on github.com only, and origin leads to another place, so nothing was "
+            f"published. For github.com, write that host in the address: {correct}. {where}. For another host, "
+            "push the default branch there yourself and run the router again")
 
-    used = [rewritten(url, kind) for url in (address, *configured("--get-all", "remote.origin.url")) for kind in rules]
-    used += [rewritten(url, "insteadof") for url in configured("--get-all", "remote.origin.pushurl")]
-    other = next((url for url in used if repository_place(url) != repository_place(address)), None)
+
+def require_direct_address(request: AdoptRequest, folder: Path, address: str) -> None:
+    """Git can change an address or push to a second one; each of them must be the approved repository."""
+    require_github_addresses(request, [address])
+    used = git_addresses(folder, address)
+    require_github_addresses(request, used)
+    place = repository_place(address)
+    other = next((found for found in map(repository_place, used) if found != place), None)
     if other is not None:
         raise BootstrapError(
-            f"the Git settings lead from {address} to {other}. Nothing was pushed. Correct remote.origin.url, "
+            f"the Git settings lead from {place} to {other}. Nothing was pushed. Correct remote.origin.url, "
             "remote.origin.pushurl or the url.*.insteadOf rule, then show a new preview")
 
 
 def remote_refs(folder: Path, address: str) -> dict:
-    rows = git_output(folder, "ls-remote", address).splitlines()
+    rows = adopt_git(folder, "ls-remote", address).splitlines()
     return {name: sha for sha, name in (row.split("\t") for row in rows)}
 
 
-def repository_address(request: AdoptRequest) -> str:
-    field = "sshUrl" if run("gh", "config", "get", "git_protocol").stdout.strip() == "ssh" else "url"
-    return require_success(run("gh", "repo", "view", request.repository, "--json", field, "--jq", f".{field}"),
-                           "read the repository address")
+def github_repository(name: str) -> Optional[dict]:
+    """What github.com says about a repository; None when it does not exist."""
+    result = run("gh", "api", "--hostname", GITHUB, f"repos/{name}",
+                 "--jq", "{full_name, visibility, clone_url, ssh_url}")
+    if result.returncode != 0 and re.search(r"\b404\b", f"{result.stdout}\n{result.stderr}"):
+        return None
+    return json.loads(adopt_success(result, "read the GitHub repository"))
+
+
+def repository_address(found: dict) -> str:
+    protocol = run("gh", "config", "get", "git_protocol", "--host", GITHUB).stdout.strip()
+    return found["ssh_url" if protocol == "ssh" else "clone_url"]
 
 
 def verify_adopted_address(request: AdoptRequest, address: str) -> None:
-    require_direct_address(request.path, address)
-    verify_repository_address(address, request.repository, "origin")
-    verify_remote_visibility(request)
+    require_direct_address(request, request.path, address)
+    found = github_repository(repository_place(address))
+    if found is None:
+        raise BootstrapError(f"origin is {repository_place(address)}, which {GITHUB} does not show to your account")
+    if found["full_name"].casefold() != request.repository.casefold():
+        raise BootstrapError(f"origin belongs to {json.dumps(found['full_name'])}, not {request.repository}")
+    if found["visibility"].casefold() != request.visibility:
+        raise BootstrapError(
+            f"GitHub repository visibility is {json.dumps(found['visibility'])}, not {request.visibility}")
 
 
-def adopt_target(request: AdoptRequest, origin: Optional[str]) -> dict:
+def adopt_target(request: AdoptRequest, origin: Optional[str], store: Path) -> dict:
     """Where the commit goes: an address that exists and is empty, or a repository that is to be created."""
-    if origin is None and not remote_exists(request):
-        require_direct_address(request.path, f"https://github.com/{request.repository}")
-        require_direct_address(request.path, f"git@github.com:{request.repository}.git")
+    found = None if origin else github_repository(request.repository)
+    if origin is None and found is None:
+        # Without a Git directory, Git's general settings still count; the folder of the first commit shows them.
+        settings = request.path if (request.path / ".git").exists() else store / "repository"
+        for address in (f"https://github.com/{request.repository}.git", f"git@github.com:{request.repository}.git"):
+            require_direct_address(request, settings, address)
         return {"create": True, "address": None}
-    address = origin or repository_address(request)
+    address = origin or repository_address(found)
     verify_adopted_address(request, address)
     if remote_refs(request.path, address):
         raise BootstrapError(f"GitHub repository {request.repository} already exists and has content; choose another name")
@@ -888,8 +958,12 @@ def first_commit(request: AdoptRequest, files: Sequence[str], epoch: int, store:
     return git("commit-tree", git("write-tree"), "-m", "router: start the repository")
 
 
+HISTORY = ("Earlier versions of these files and files that were deleted later go online too; each size is that of the "
+           "largest version.")
+
+
 def commit_content(request: AdoptRequest, commit: str, store: Path, first: bool) -> dict:
-    """Everything that goes online with a commit: each commit, and each path in any of them with its size."""
+    """Everything that goes online with a commit: each commit, and each path in any of them with its largest size."""
     environment = {**_common.git_environment(), "GIT_NO_REPLACE_OBJECTS": "1"}
     if first:
         git_dir = request.path / ".git"
@@ -907,8 +981,13 @@ def commit_content(request: AdoptRequest, commit: str, store: Path, first: bool)
         commits.append({"commit": sha, "author": author, "message": message.strip()})
         for line in git("ls-tree", "-r", "-l", "-z", sha):
             fields, path = line.split("\t", 1)
-            files.setdefault(path, int(fields.split()[3]))
-    return {"commits": commits, "files": files}
+            files[path] = max(files.get(path, 0), int(fields.split()[3]))
+    return {"commits": commits, "files": files, "history": HISTORY}
+
+
+def adopt_origin(folder: Path) -> str:
+    """The address of the origin that Git finds from this folder, also when a folder above holds it."""
+    return _common.run_git(folder, "config", "--get", "remote.origin.url").stdout.strip()
 
 
 def local_evidence(request: AdoptRequest, epoch: int, store: Path) -> dict:
@@ -916,6 +995,10 @@ def local_evidence(request: AdoptRequest, epoch: int, store: Path) -> dict:
     folder, module = request.path, _pipeline_state()
     found = module.repository_takeover(folder)
     if found is None:
+        if not (folder / ".git").is_dir() and not adopt_origin(folder):
+            raise BootstrapError(
+                "nothing is created here: this folder is part of another Git repository, and that one has no origin. "
+                "Move the project to a folder of its own, or publish that repository first; then run the router again")
         raise BootstrapError(
             "nothing has to be created here: this folder is part of another repository, or its origin already has "
             "content or cannot be read. Run `git fetch origin`, then the router again; it connects the project to origin")
@@ -926,7 +1009,7 @@ def local_evidence(request: AdoptRequest, epoch: int, store: Path) -> dict:
     index = ""
     if git_dir.exists():
         module._build_recovery().checkpoint_runtime().require_plain_index(folder)
-        ref = run("git", "-C", str(folder), "symbolic-ref", "-q", "HEAD").stdout.strip()
+        ref = _common.run_git(folder, "symbolic-ref", "-q", "HEAD").stdout.strip()
         commit = module._optional_rev(folder, "HEAD")
         index = _common.run_git(folder, "ls-files", "-s", "-z").stdout
     if found["commits"] and commit is None:
@@ -944,7 +1027,9 @@ def local_evidence(request: AdoptRequest, epoch: int, store: Path) -> dict:
 
 def adopt_preview(request: AdoptRequest, epoch: int, store: Path) -> dict:
     """Build the commit and prove that the adoption is possible. It changes nothing."""
-    gh_authentication()
+    if (request.path / ".git").exists():
+        require_github_addresses(request, git_addresses(request.path))
+    adopt_success(run("gh", "auth", "status", "--hostname", GITHUB), f"sign in to {GITHUB}")
     payload = adopt_payload(request)
     base = adopted_base(request)
     if base is not None:
@@ -972,23 +1057,27 @@ def adopt_preview(request: AdoptRequest, epoch: int, store: Path) -> dict:
     if pending and state.status != "blocked":
         raise BootstrapError(pending)
     local = local_evidence(request, epoch, store / "preview")
-    evidence = {**payload, **adopt_target(request, module.origin_address(request.path)), **local, "epoch": epoch}
+    evidence = {**payload, **adopt_target(request, module.origin_address(request.path), store / "preview"),
+                **local, "epoch": epoch}
     digest = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode("utf-8")).hexdigest()
     return {**evidence, "approval": f"{epoch}.{digest}", "mode": "create"}
 
 
 def create_adopted_remote(request: AdoptRequest) -> str:
     """Create the approved repository. One that somebody else made in the same moment is not ours, even when empty."""
-    command = ["gh", "repo", "create", request.repository, f"--{request.visibility}"]
+    command = ["gh", "repo", "create", f"{GITHUB}/{request.repository}", f"--{request.visibility}"]
     if request.description:
         command.extend(("--description", request.description))
     created = run(*command, cwd=request.path)
     if created.returncode != 0:
-        detail = created.stderr.strip() or created.stdout.strip()
+        detail = json.dumps(created.stderr.strip() or created.stdout.strip())
         raise BootstrapError(
             f"create GitHub repository failed: {detail}. Nothing was changed or pushed. Show a new preview; "
             "when the repository exists by now and is empty, that preview names it and asks for a new approval")
-    return repository_address(request)
+    found = github_repository(request.repository)
+    if found is None:
+        raise BootstrapError(f"{GITHUB} does not show the new repository yet. Nothing was pushed; show a new preview")
+    return repository_address(found)
 
 
 def store_commit(folder: Path, objects: Path) -> None:
@@ -1015,14 +1104,14 @@ def publish_commit(request: AdoptRequest, journal: dict, store: Path) -> None:
         again = local_evidence(request, preview["epoch"], store / "push")
         if any(preview[key] != value for key, value in again.items()):
             raise BootstrapError("the folder changed after the approval, so nothing was pushed; show a new preview")
-        require_success(run("git", "-C", str(folder), "push", "--no-follow-tags", "--recurse-submodules=no",
-                            address, f"{commit}:refs/heads/{default}"), "push the default branch")
+        adopt_success(_common.run_git(folder, "push", "--no-follow-tags", "--recurse-submodules=no",
+                                      address, f"{commit}:refs/heads/{default}"), "push the default branch")
         present = remote_refs(folder, address)
     if present != wanted:
         raise BootstrapError(
             f"origin must hold only {default} at {commit}, with {default} as its default branch; nothing was overwritten")
-    git_output(folder, "fetch", "origin")
-    git_output(folder, "remote", "set-head", "origin", "--auto")
+    adopt_git(folder, "fetch", "origin")
+    adopt_git(folder, "remote", "set-head", "origin", "--auto")
 
 
 def bind_adopted(request: AdoptRequest, preview: dict) -> None:
@@ -1030,7 +1119,7 @@ def bind_adopted(request: AdoptRequest, preview: dict) -> None:
     folder, module = request.path, _pipeline_state()
     commit, start = preview["commit"], preview["head"]
     head = f"refs/heads/{request.branch}"
-    ref = run("git", "-C", str(folder), "symbolic-ref", "-q", "HEAD").stdout.strip()
+    ref = _common.run_git(folder, "symbolic-ref", "-q", "HEAD").stdout.strip()
     if ref not in {start["ref"], head} or module._optional_rev(folder, "HEAD") not in {None, commit}:
         raise BootstrapError(
             f"the first commit is on GitHub, but the current branch changed since the approval. Return to "
@@ -1038,10 +1127,10 @@ def bind_adopted(request: AdoptRequest, preview: dict) -> None:
             f"of origin/{request.default_branch} and run the router again")
     for name in (f"refs/heads/{request.default_branch}", head):
         if module._optional_rev(folder, name) is None:
-            git_output(folder, "update-ref", name, commit, "")
-    if git_output(folder, "rev-parse", head) != commit:
+            adopt_git(folder, "update-ref", name, commit, "")
+    if adopt_git(folder, "rev-parse", head) != commit:
         raise BootstrapError(f"existing branch {request.branch} is not at the approved commit")
-    git_output(folder, "symbolic-ref", "HEAD", head)
+    adopt_git(folder, "symbolic-ref", "HEAD", head)
     if start["commit"] is None:
         staged = set(_common.run_git(folder, "ls-files", "-z").stdout.split("\0"))
         listed = [entry for entry in _common.run_git(folder, "ls-tree", "-r", "-z", commit).stdout.split("\0")
@@ -1064,7 +1153,7 @@ def adopt(request: AdoptRequest, approval: str, repository_template: Path, store
     if found["mode"] == "create":
         address = create_adopted_remote(request) if found["create"] else found["address"]
         if not (folder / ".git").exists():
-            git_output(folder, "init", "-q", "-b", request.default_branch)
+            adopt_git(folder, "init", "-q", "-b", request.default_branch)
         preview = {key: value for key, value in found.items() if key not in {"approval", "mode"}}
         atomic_write(request.journal_path, json.dumps(
             {"approval": approval, "address": address, "preview": preview}, indent=2, sort_keys=True) + "\n")
@@ -1073,7 +1162,7 @@ def adopt(request: AdoptRequest, approval: str, repository_template: Path, store
     if journal is None:
         raise BootstrapError(f"transaction journal is unreadable: {request.journal_path}; show a new preview")
     if _pipeline_state().origin_address(folder) is None:
-        git_output(folder, "remote", "add", "origin", journal["address"])
+        adopt_git(folder, "remote", "add", "origin", journal["address"])
     publish_commit(request, journal, store)
     bind_adopted(request, journal["preview"])
     base = journal["preview"]["commit"]
@@ -1102,8 +1191,8 @@ def adopt_parser() -> argparse.ArgumentParser:
 def adopt_main(argv: Sequence[str]) -> dict:
     arguments = adopt_parser().parse_args(argv)
     try:
-        request = adopt_request(arguments)
-        with tempfile.TemporaryDirectory(prefix="gsd-path-adopt-") as temporary:
+        with adopt_environment(), tempfile.TemporaryDirectory(prefix="gsd-path-adopt-") as temporary:
+            request = adopt_request(arguments)
             store = Path(temporary)
             if arguments.command == "adopt-preview":
                 return adopt_preview(request, int(time.time()), store)

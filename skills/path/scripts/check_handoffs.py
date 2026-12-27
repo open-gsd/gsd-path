@@ -2636,7 +2636,7 @@ def names_intent(text: str, approved: Optional[str]) -> bool:
 
 def _check_wave_file(root: Path, project_dir: str, name: str, wave: int, cycle: int, lens: Optional[str],
                      depth: str, tasks: Dict[str, str], live: Sequence[str], withdrawn: Sequence[str],
-                     archived: bool, approved: Optional[str]) -> Tuple[str, List[str]]:
+                     archived: bool, approved: Optional[str], again: str) -> Tuple[str, List[str]]:
     """Every check of one review file; returns its verdict and the criteria the wave owns."""
     intent = _read(root, _intent_path(project_dir))
     criteria = _success_criteria(intent)
@@ -2661,8 +2661,8 @@ def _check_wave_file(root: Path, project_dir: str, name: str, wave: int, cycle: 
     if review_field(text, name, "Depth:") != depth:
         raise HandoffError(f"{name} Depth does not match PLAN.md")
     if not names_intent(text, approved):
-        raise HandoffError(f"{name} was not made for the corrected intent that the owner approved; a review of that "
-                           f"intent has the line `{APPROVED_INTENT_FIELD} {approved}`")
+        # Never say what is missing: a line that is pasted in would make an old review count.
+        raise HandoffError(f"{name} is a review of an earlier version of the intent, so it does not count; {again}")
     lens_fields = re.findall(r"(?m)^Lens:[ \t]*(\S.*?)[ \t]*$", text)
     if lens is None and lens_fields and not archived:
         raise HandoffError(f"{name} must not declare a review lens")
@@ -2923,10 +2923,11 @@ def wave_review(root: Path, project_dir: str, wave: int, *, cycle: Optional[int]
         name = f"wave-{wave}.cycle{last}{f'.{item}' if item else ''}.md"
         try:
             verdict, owned = _check_wave_file(
-                root, project_dir, name, wave, last, item, depth, tasks, live, list(withdrawn), archived, approved)
+                root, project_dir, name, wave, last, item, depth, tasks, live, list(withdrawn), archived, approved,
+                again)
         except HandoffError as error:
             # A review that is not recorded yet can be corrected; a recorded one is history.
-            if archived or not _recorded(root, f"{project_dir}/review/{name}"):
+            if archived or str(error).endswith(again) or not _recorded(root, f"{project_dir}/review/{name}"):
                 raise
             raise HandoffError(f"{error}; {again}") from error
         if verdict == "pass":

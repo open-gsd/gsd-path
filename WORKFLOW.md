@@ -226,10 +226,11 @@ itself wrote every file in the folder and in every commit. Path knows its files
 by exact name or by content; no whole folder counts as its own.
 
 - **What goes online.** `adopt-preview` shows it before anything happens: every
-  commit with its author and message, and every file with its size. Without a
-  commit, Path builds the first one from its installed files, such as the skills
-  and AGENTS.md. With commits, all of them go online as they are, also files
-  that a later commit removed. Uncommitted `.project/` files stay on your computer.
+  commit with its author and message, and every file with the size of its largest
+  version. Without a commit, Path builds the first one from its installed files,
+  such as the skills and AGENTS.md. With commits, all of them go online as they
+  are, also earlier versions and files that were deleted later. Uncommitted
+  `.project/` files stay on your computer.
 - **What is created.** Either a new GitHub repository with the name, owner and
   visibility you gave, or nothing: an empty repository that already exists is
   used, and the preview says so. On your computer, Path adds the milestone
@@ -239,11 +240,15 @@ by exact name or by content; no whole folder counts as its own.
   file, the state, the branch or the staged files change before the push, or
   when somebody else creates the repository first, Path stops and shows a new
   preview. Git settings that send the push to another place are refused.
+- **Where it works.** On github.com only. An origin on another host, and an
+  address with a user name or token in it, are refused before anything is asked
+  or made. Sign in with `gh auth login` instead of a token in the address.
 
 When the folder or a commit holds anything else, Path does not publish it.
-Commit your work, create an empty GitHub repository, add it as origin, push the
-default branch, and run the router again. When origin already has content, run
-`git fetch origin` and then the router.
+Look through the history first: private files deleted later are still in it.
+Then commit your work, create an empty GitHub repository, add it as origin, push
+the default branch, and run the router again. When origin already has content,
+run `git fetch origin` and then the router.
 
 ## Phase 0 — Inspect (`gsd-path-inspect`)
 

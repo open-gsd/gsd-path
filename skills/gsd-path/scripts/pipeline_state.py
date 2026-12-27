@@ -896,7 +896,8 @@ TAKEOVER_OFFER = (
     "it shows you every file that goes online and you approve; your state and your files stay as they are."
 )
 PUBLISH_OFFER = (
-    "This project is not on GitHub yet and holds work that is not Path's own ({}), so Path does not publish it: commit "
+    "This project is not on GitHub yet and holds work that is not Path's own ({}), so Path does not publish it. "
+    "Before you publish it yourself, look through the history: private files deleted later are still in it. Then commit "
     "your work, create an empty GitHub repository as origin, push the default branch with all its commits, and run the "
     "router again."
 )
@@ -1055,7 +1056,7 @@ def repository_takeover(repo: Path) -> Optional[dict[str, object]]:
                 foreign.append(path)
     if foreign:
         return {"mode": "publish-first", "foreign": foreign,
-                "offer": PUBLISH_OFFER.format(foreign[0] + (", …" if len(foreign) > 1 else ""))}
+                "offer": PUBLISH_OFFER.format(json.dumps(foreign[0]) + (", …" if len(foreign) > 1 else ""))}
     return {
         "mode": "adopt-repository", "offer": TAKEOVER_OFFER, "commits": commits, "paths": paths,
         "files": [path for path in paths if not path.startswith(".project/") and (repo / path).is_file()],

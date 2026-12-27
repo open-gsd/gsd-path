@@ -4,6 +4,7 @@ Each test lands real tasks, blocks the final review, and then uses only the
 commands that the router names.
 """
 
+import json
 import re
 import shutil
 import subprocess
@@ -19,7 +20,7 @@ INTENT = ".project/intent/INTENT.md"
 OFFER = "The owner can correct the intent instead"
 REQUESTED = "ship intent corrections requested"
 DECLINED = "ship intent corrections declined"
-OTHER_INTENT = "was not made for the corrected intent that the owner approved"
+OTHER_INTENT = "is a review of an earlier version of the intent"
 OTHER_WORDS = "INTENT.md differs from the text that the owner approved"
 NOT_STAGED = "the staged version differs from the file on disk"
 PUT_OFF = "Put off by C1: the demo test suite is green on the target machine."
@@ -254,22 +255,52 @@ class ShipCorrectionTests(CompletionCase):
     def test_review_of_the_old_intent_never_counts(self) -> None:
         self.block_ship()
         backup = Path(self.enter()["path"])
-        self.correct(f"I accept this finding, it is cosmetic: {FINDING}")
+        self.correct("One word is better.", ("# Intent — demo", "# Intent — sample"))
         self.start_build()
         name = "wave-1.cycle1.md"
         (self.root / ".project/review").mkdir(exist_ok=True)
         shutil.copyfile(backup / name, self.root / ".project/review" / name)
-        gate = self.gate(f".project/review/{name}")
-        self.assertNotEqual(gate.returncode, 0)
-        self.assertIn(OTHER_INTENT, gate.stderr)
+        self.old_review_is_refused(self.gate(f".project/review/{name}").stderr)
         self.commit("build: put the old review back")
-        self.assertNotEqual(self.driver(self.root, "complete")["status"], "done")
+        self.old_review_is_refused(self.gate(f".project/review/{name}").stderr)
+        # The id of other words is as wrong as none.
+        self.edit(f".project/review/{name}", ("Depth: full\n", f"Depth: full\nApproved intent: {'0' * 40}\n"))
+        self.old_review_is_refused(self.gate(f".project/review/{name}").stderr)
+        run_git(self.root, "checkout", "--", f".project/review/{name}")
+        receipt = self.driver(self.root, "complete")
+        self.assertNotEqual(receipt["status"], "done")
+        self.assertNotIn(build_recovery.require_approved_intent(self.root), json.dumps(receipt))
+        self.assertNotIn("Approved intent:", json.dumps(receipt))
         self.assertEqual(self.state(), "build/active")
         # The archive asks again, also when STATE.md came to ship in another way.
         self.edit(".project/STATE.md", ("phase: build", "phase: ship"))
         self.commit("ship: skip the gate")
         self.final_reviews()
-        self.assertIn(OTHER_INTENT, self.archive_refusal())
+        self.old_review_is_refused(self.archive_refusal())
+        run_git(self.root, "reset", "-q", "--hard", "HEAD~1")
+        for left in (".project/review/FINAL.md", ".project/review/final-gap-1.md"):
+            (self.root / left).unlink()
+        # The command that the refusal names makes a real review, and that one counts.
+        receipt = self.review(self.root, "--wait", "60", cycle=2)
+        self.assertEqual(receipt["status"], "pass", receipt)
+        self.assertEqual(self.driver(self.root, "complete")["status"], "done")
+
+    def old_review_is_refused(self, text: str) -> None:
+        self.assertIn(OTHER_INTENT, text)
+        self.assertEqual(text.count("dispatch_driver.py review"), 1, text)
+        self.assertIn("--wave 1 --cycle 2", text)
+        self.assertNotIn("Approved intent:", text)
+        self.assertNotIn(build_recovery.require_approved_intent(self.root), text)
+
+    def test_milestone_without_a_corrected_intent_needs_no_line(self) -> None:
+        self.fixture(self.root)
+        self.land()
+        self.complete_build()
+        self.assertEqual(self.state(), "ship/active")
+        review = (self.root / ".project/review/wave-1.cycle1.md").read_text(encoding="utf-8")
+        self.assertNotIn("Approved intent:", review)
+        self.final_reviews()
+        self.assertEqual(self.archive_refusal(), "")
 
     def test_driver_reviews_the_corrected_intent(self) -> None:
         self.block_ship()

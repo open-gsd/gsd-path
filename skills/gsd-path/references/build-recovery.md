@@ -137,8 +137,9 @@ changed INTENT.md, plan approval returns `recovery_reviews.approved_intent`, and
 every new wave review has the line `Approved intent: <that value>` under
 `Depth:`. `dispatch_driver.py review` gives the line to the reviewer; write it
 yourself in a `verify-only` review. The wave gate, build completion and the
-archive refuse a review without it. Never add the line to an older review or
-copy a review back from the recovery backup: judge the wave again.
+archive refuse a review without it as a review of an earlier version, and name
+the command that reviews the wave again. Never add the line to an older review
+or copy a review back from the recovery backup: judge the wave again.
 
 ## Define and Plan: prepare before editing
 
