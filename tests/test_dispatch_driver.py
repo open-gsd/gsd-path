@@ -322,30 +322,14 @@ class DispatchDriverCase(unittest.TestCase):
         return run_git(root, "for-each-ref", "--format=%(refname:short)", "refs/heads/").stdout.split()
 
     def bare_round(self, wave: int) -> dispatch_driver.Round:
-        current = dispatch_driver.Round.__new__(dispatch_driver.Round)
-        current.primary = self.root
-        current.options = argparse.Namespace(
+        return dispatch_driver.Round(self.root, argparse.Namespace(
             project_dir=".project",
             wave=wave,
             capacity=None,
             max_attempts=3,
             child_command="fixture",
-        )
-        current.project_dir = ".project"
-        current.root = self.root
-        current.proven = {}
-        current.budgeted = False
-        current.receipt = {
-            "status": None,
-            "wave": wave,
-            "landed": [],
-            "dispatched": [],
-            "in_flight": [],
-            "questions": [],
-            "blocked": [],
-            "steps": [],
-        }
-        return current
+            wait=None,
+        ))
 
     def hand_dispatch_serial(self, root: Path, source: str) -> str:
         """prepare-task and activate-task T001 by hand, then write its product file and Log line."""
@@ -463,6 +447,7 @@ class DispatchDriverRoundTests(DispatchDriverCase):
             dispatch_driver.require_files(parser, arguments, "role_brief")
 
     def test_dispatch_blocks_requested_original_wave_while_repair_is_pending(self) -> None:
+        self.fixture(self.root)
         current = self.bare_round(2)
         ready = {
             "current_wave": 4,
@@ -484,6 +469,7 @@ class DispatchDriverRoundTests(DispatchDriverCase):
         checkpoint.assert_not_called()
 
     def test_dispatch_accepts_and_launches_selected_repair_wave(self) -> None:
+        self.fixture(self.root)
         current = self.bare_round(4)
         ready = {
             "current_wave": 4,
@@ -521,9 +507,6 @@ class DispatchDriverRoundTests(DispatchDriverCase):
             patches.enter_context(
                 mock.patch.object(dispatch_driver, "selected_command", return_value=({}, {"model": "fixture"}))
             )
-            patches.enter_context(
-                mock.patch.object(dispatch_driver.isolation, "current_sha", return_value="a" * 40)
-            )
             patches.enter_context(mock.patch.object(current, "runner", side_effect=run_step))
             patches.enter_context(mock.patch.object(dispatch_driver.isolation, "activate_task"))
             launch = patches.enter_context(mock.patch.object(current, "launch"))
@@ -533,6 +516,7 @@ class DispatchDriverRoundTests(DispatchDriverCase):
         self.assertEqual(launch.call_args.args[0]["wave"], 4)
 
     def test_completed_repair_round_stops_cleanly_while_original_wave_waits(self) -> None:
+        self.fixture(self.root)
         current = self.bare_round(4)
         ready = {
             "current_wave": 1,
@@ -684,7 +668,7 @@ class DispatchDriverRoundTests(DispatchDriverCase):
         head = self.fixture(root, deps_t002="[T001]")
         self.assertEqual(self.round(root, "--wait", "60", mode="question")["status"], "question")
         self.driver(root, "answer", "--task-id", "T001", "--answer", "hello")
-        current = dispatch_driver.Round(root, argparse.Namespace(project_dir=".project", wave=1, wait=None))
+        current = self.bare_round(1)
         with mock.patch.object(dispatch_driver, "spawn", side_effect=dispatch_driver.DriverStop("interrupted")):
             receipt = current.run()
         self.assertEqual(receipt["status"], "blocked", receipt)

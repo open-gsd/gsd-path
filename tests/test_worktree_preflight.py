@@ -104,7 +104,7 @@ class WorktreePreflightTests(test_dispatch_driver.DispatchDriverCase):
         before = snapshot(self.root)
         result = driver(self.root, "round", "--wave", "1", "--child-command", "unused")
         self.assertEqual(result["blocked"][0]["code"], "worktree-refused", result)
-        self.assertIn(str(parent), result["blocked"][0]["reason"])
+        self.assertIn(repr(str(parent)), result["blocked"][0]["reason"])
         self.assertEqual(result["dispatched"], [])
         self.assertEqual(self.head(self.root), head)
         self.assertEqual(snapshot(self.root), before)
@@ -217,7 +217,7 @@ print(json.dumps([receipt["steps"][0]["result"], driver.workflow_run.run_workflo
                          ["--reauthorize", "--reason", "service unavailable"]):
                 result = self.isolation_cli("activate-task", "--repo", str(checkout), "--task-id", "T001", *args)
                 self.assertEqual(result.returncode, 1, result.stdout)
-                self.assertIn(str(verify), result.stderr)
+                self.assertIn(repr(str(verify)), result.stderr)
                 self.assertIn("worktree creation was refused", result.stderr)
                 self.assertEqual((snapshot(self.root), snapshot(checkout)), before)
                 self.assertFalse(alternate.exists())
@@ -406,7 +406,7 @@ class MemberPreflightTests(unittest.TestCase):
                 before = snapshot(self.root), snapshot(self.member)
                 result = driver(self.root, "round", "--wave", "1", "--child-command", "unused")
                 self.assertEqual(result["blocked"][0]["code"], "worktree-refused", result)
-                self.assertIn(str(parent), result["blocked"][0]["reason"])
+                self.assertIn(repr(str(parent)), result["blocked"][0]["reason"])
                 self.assertEqual((snapshot(self.root), snapshot(self.member)), before)
                 parent.unlink()
 
