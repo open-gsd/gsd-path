@@ -335,7 +335,8 @@ advance past an unresolved required follow-up.
 
 **Build, under the hood:**
 
-- For intent corrections or structural plan repair during a blocked build,
+- For intent corrections or structural plan repair during a blocked build, and
+  for a criterion put off or a finding accepted at a blocked ship,
   follow the [build recovery contract](skills/gsd-path/references/build-recovery.md).
 - Task briefs are linted against the real base tree (`check_task_briefs.py`)
   before any agent is dispatched, and every coder runs a preflight — paths

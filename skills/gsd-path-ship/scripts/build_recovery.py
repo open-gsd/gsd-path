@@ -18,6 +18,12 @@ EVENTS = {
     "plan": "build plan repair requested",
 }
 PLAN_INTENT_EVENT = "plan intent corrections requested"
+SHIP_INTENT_EVENT = "ship intent corrections requested"
+SHIP_DECLINED_EVENT = "ship intent corrections declined"
+SHIP_OFFER = (
+    "The owner can correct the intent instead: put a criterion off or accept a finding with a reason; "
+    "finished tasks stay finished and a fresh final review follows."
+)
 MARKER = "build recovery: "
 RENEWAL = "owner renewed plan repair: "
 RECOVERY_KEYS = frozenset({"base", "branch", "kind", "source"})
@@ -53,9 +59,9 @@ def _parse_recovery_record(value: object) -> dict:
     ):
         raise runtime().PipelineStateError("invalid build recovery record")
     source = value.get("source", "build")
-    if source not in {"build", "plan"}:
+    if source not in {"build", "plan", "ship"}:
         raise runtime().PipelineStateError("invalid build recovery record")
-    if source == "plan":
+    if source in {"plan", "ship"}:
         if value["kind"] != "define":
             raise runtime().PipelineStateError("invalid build recovery record")
     elif value["kind"] not in EVENTS:
@@ -72,12 +78,12 @@ def _recovery_base_proves_milestone(before, current, source: str, active: bool =
         # only a closed build recovery accepts an unset base milestone; the
         # bound branch already encodes M00N. A milestone named by the base
         # must still equal the current one.
-        active or source != "build" or before.milestone is not None
+        active or source == "plan" or before.milestone is not None
     ):
         return False
     if source == "plan":
         return (before.phase, before.status) in {("plan", "active"), ("plan", "blocked")}
-    return (before.phase, before.status) == ("build", "blocked")
+    return (before.phase, before.status) == (source, "blocked")
 
 
 def _closed_recovery_belongs_to_abandoned_milestone(recovery, before, current, text: str) -> bool:
@@ -280,10 +286,12 @@ def context(repo: Path, text: str | None = None, *, next_branch: str | None = No
         ]:
             raise state.PipelineStateError("build recovery records differ from the committed handoff")
     recovery = None
+    earlier = None
     previous = ""
-    for _, event in _events(text):
+    for phase, event in _events(text):
         if event.startswith(MARKER):
             value = _record(event)
+            earlier = recovery
             recovery = {**value, "active": True} if value["branch"] == current.branch else None
             prefix = f"{RENEWAL}{value['base']}: "
             if recovery and value["kind"] == "plan" and previous.startswith(prefix):
@@ -294,6 +302,11 @@ def context(repo: Path, text: str | None = None, *, next_branch: str | None = No
                 recovery["active"] = False
             elif source == "plan" and event == "plan approved":
                 recovery["active"] = False
+            elif source == "ship" and (phase, event) == ("build", "build started"):
+                recovery["active"] = False
+            elif source == "ship" and (phase, event) == ("ship", SHIP_DECLINED_EVENT):
+                # Nothing was corrected, so the records of the reviewed build stay the current ones.
+                recovery = earlier
         previous = event
     if recovery:
         if not state._is_ancestor(repo, recovery["base"], "HEAD") and (
@@ -368,6 +381,8 @@ def _begin_common(repo: Path, before, event: str) -> str:
     if state._worktree_changes(repo):
         if before.phase == "plan" and event == PLAN_INTENT_EVENT:
             return checkpoint_runtime().checkpoint_draft(repo, head)
+        if before.phase == "ship" and event == SHIP_INTENT_EVENT:
+            return checkpoint_runtime().checkpoint_blocked_ship(repo, head)
         raise state.PipelineStateError("checkpoint the blocked build before recovery")
     return head
 
@@ -434,7 +449,97 @@ def begin(repo: Path, before, after, event: str, *, renewal: tuple[str, str] | N
             _verify_done_tasks(repo, tasks, state._run_git(repo, "rev-parse", "HEAD").stdout.strip())
         base = _begin_common(repo, before, event)
         return {"kind": "define", "base": base, "branch": before.branch, "source": "plan"}
+    if ((before.phase, before.status) == ("ship", "blocked")
+            and (after.phase, after.status) == ("define", "active")):
+        if event != SHIP_INTENT_EVENT:
+            raise state.PipelineStateError(f"state transition requires event: {SHIP_INTENT_EVENT}")
+        if not ship_correction_open(repo, before):
+            raise state.PipelineStateError(
+                "only a single milestone with a blocked final review can correct its intent from ship; "
+                "a program keeps its patch plan, and an abandoned integration its patch findings")
+        _settle_build_dispatch(repo)
+        tasks = settled_tasks(repo)
+        state._read_real_file(repo / ".project/plan/PLAN.md", "PLAN.md")
+        # Reject invalid landing evidence before the blocked review can become history.
+        _verify_done_tasks(repo, tasks, state._run_git(repo, "rev-parse", "HEAD").stdout.strip())
+        base = _begin_common(repo, before, event)
+        return {"kind": "define", "base": base, "branch": before.branch, "source": "ship"}
     raise state.PipelineStateError("build recovery requires build/blocked")
+
+
+def ship_correction_open(repo: Path, current) -> bool:
+    """Whether the owner can correct the intent of this blocked ship. The router offers it only then."""
+    if (current.phase, current.status, current.archive) != ("ship", "blocked", None):
+        return False
+    project = repo / ".project"
+    if any((project / name).exists() or (project / name).is_symlink() for name in ("CHARTER.md", "ROADMAP.md")):
+        return False
+    # An abandoned integration leaves its ship commit at HEAD; only a patch plan repairs that one.
+    committed = checkpoint_runtime()._git_text_at(repo, "HEAD", ".project/STATE.md")
+    return (committed is not None and runtime()._state_from_text(committed).phase == "ship"
+            and (project / "intent/INTENT.md").is_file())
+
+
+def require_correction(repo: Path, recovery: dict) -> None:
+    """A blocked ship moves on only with a new recorded decision of the owner."""
+    if recovery["source"] != "ship":
+        return
+    if __package__:
+        from scripts import _common, check_handoffs
+    else:
+        import _common
+        import check_handoffs
+    state = runtime()
+    before = checkpoint_runtime()._git_text_at(repo, recovery["base"], ".project/intent/INTENT.md") or ""
+    now = state._read_real_file(repo / ".project/intent/INTENT.md", "INTENT.md")
+    try:
+        old = list(check_handoffs._corrections(_common.migrate_corrections(before)).items())
+        new = list(check_handoffs._corrections(now).items())
+    except check_handoffs.HandoffError as error:
+        raise state.PipelineStateError(str(error)) from error
+    if new[:len(old)] != old:
+        raise state.PipelineStateError("INTENT.md Corrections are append-only; restore the earlier entries")
+    if len(new) == len(old):
+        raise state.PipelineStateError(
+            f"nothing is corrected: append the owner's words to INTENT.md Corrections as "
+            f"`- C{len(old) + 1} <YYYY-MM-DD>: <words>`, or return to the blocked ship with event: "
+            f"{SHIP_DECLINED_EVENT}")
+
+
+def decline(repo: Path, recovery: dict | None) -> None:
+    """Return to the blocked ship as it was. Each step can run again after an interruption."""
+    state = runtime()
+    if not recovery or not recovery["active"] or recovery["source"] != "ship":
+        raise state.PipelineStateError("only an open intent correction of a blocked ship can be declined")
+    base = recovery["base"]
+    intent = ".project/intent/INTENT.md"
+    backup = review_backup(repo, recovery)
+    reviews = repo / ".project/review"
+    if any(path.is_symlink() for path in (repo / ".project/plan", backup.parent, backup, reviews)):
+        raise state.PipelineStateError("unsafe recovery review backup")
+    kept = backup.parent.relative_to(repo).as_posix() + "/"
+    unexpected = [path for path in state._worktree_changes(repo)
+                  if path not in {".project/STATE.md", intent}
+                  and not path.startswith((".project/review/", ".project/discuss/", kept))]
+    if unexpected:
+        raise state.PipelineStateError(
+            "undo or move these changes before declining the correction: " + ", ".join(unexpected))
+    if backup.exists():
+        validate_review_backup(repo, recovery, backup)
+        if reviews.exists():
+            # Only prepare made this directory, so a file in it belongs to someone.
+            if any(reviews.iterdir()):
+                raise state.PipelineStateError("move the new files out of .project/review before declining")
+            reviews.rmdir()
+        backup.rename(reviews)
+    validate_review_backup(repo, recovery, reviews)
+    draft = state._read_real_file(repo / intent, "INTENT.md")
+    if state._run_git(repo, "diff", "--name-only", base, "--", intent).stdout:
+        copies = (backup.parent / f"declined-intent-{number}.md" for number in range(1, 1000))
+        copy = next(path for path in copies if not path.exists() or path.read_text(encoding="utf-8") == draft)
+        backup.parent.mkdir(exist_ok=True)
+        state._atomic_write(copy, draft)
+        state._run_git(repo, "restore", f"--source={base}", "--worktree", "--", intent)
 
 
 def records_root(repo: Path) -> Path:
@@ -548,6 +653,7 @@ def validate_plan(repo: Path) -> None:
         return
     if not review_backup(repo, recovery).is_dir():
         raise state.PipelineStateError("run prepare-build-recovery before planning")
+    require_correction(repo, recovery)
     validate_review_backup(repo, recovery, review_backup(repo, recovery))
     source = checkpoint_runtime()._task_contracts_at(repo, recovery["base"], ".project/tasks")
     current = settled_tasks(repo)

@@ -247,11 +247,12 @@ def _draft_path(path: str) -> bool:
     return any(path == allowed or path.startswith(allowed + "/") for allowed in _DRAFT_PATHS)
 
 
-def _commit_draft(repo: Path, head: str, paths: set[str]) -> str:
+def _commit_draft(repo: Path, head: str, paths: set[str], subject: str = _DRAFT_SUBJECT,
+                  body: str = _DRAFT_BODY) -> str:
     """Check the staged Git modes, including replacements made during add."""
     git = pipeline_state._run_git
     isolation.require_bound(repo)
-    if isolation._committed_ship_active(repo):
+    if subject == _DRAFT_SUBJECT and isolation._committed_ship_active(repo):
         raise PipelineStateError("cannot checkpoint a draft during ship")
     git(repo, "read-tree", head)
     isolation._stage_paths(repo, "-A", paths)
@@ -261,7 +262,7 @@ def _commit_draft(repo: Path, head: str, paths: set[str]) -> str:
     if set(raw[1::2]) != paths or isolation.current_sha(repo) != head:
         raise PipelineStateError("draft paths or HEAD changed during staging")
     pipeline_state._build_recovery().check_draft_log(repo, git(repo, "show", ":.project/STATE.md").stdout)
-    git(repo, "commit", "-q", "-m", _DRAFT_SUBJECT, "-m", _DRAFT_BODY)
+    git(repo, "commit", "-q", "-m", subject, "-m", body)
     return isolation.current_sha(repo)
 
 
@@ -295,9 +296,33 @@ def checkpoint_draft(repo: Path, head: str) -> str:
             raise PipelineStateError(f"unexpected path in planning draft: {path}")
         if not (repo / path).is_file():
             raise PipelineStateError(f"planning draft cannot remove a tracked file: {path}")
+    return _checkpoint_paths(repo, head, paths, _DRAFT_SUBJECT, _DRAFT_BODY)
+
+
+# What a blocked final review leaves uncommitted, and the drafts of corrections that the owner declined.
+_BLOCKED_SHIP_PATH = re.compile(
+    r"\.project/(?:STATE\.md|review/(?:FINAL|PATCH-FINDINGS|final-gap-[1-9]\d*)\.md"
+    r"|build/(?:verify-ledger\.jsonl|rebase-adoption\.json)|discuss/.+"
+    r"|plan/build-recovery-[0-9a-f]{40}/declined-intent-\d+\.md)")
+
+
+def checkpoint_blocked_ship(repo: Path, head: str) -> str:
+    """Commit the blocked final review before its intent is corrected, so that no evidence is lost."""
+    try:
+        paths = uncommitted_paths(repo)
+    except IsolationError as error:
+        raise PipelineStateError(str(error)) from error
+    unexpected = sorted(path for path in paths if not _BLOCKED_SHIP_PATH.fullmatch(path))
+    if unexpected:
+        raise PipelineStateError("unexpected path beside the blocked final review: " + ", ".join(unexpected))
+    return _checkpoint_paths(repo, head, paths, "build: checkpoint blocked final review",
+                             "Why: preserve the blocked review before intent correction")
+
+
+def _checkpoint_paths(repo: Path, head: str, paths: set[str], subject: str, body: str) -> str:
     index = pipeline_state._run_git(repo, "write-tree").stdout.strip()
     try:
-        commit = _commit_draft(repo, head, paths)
+        commit = _commit_draft(repo, head, paths, subject, body)
     except (IsolationError, PipelineStateError) as error:
         if pipeline_state._run_git(repo, "rev-parse", "HEAD").stdout.strip() == head:
             pipeline_state._run_git(repo, "read-tree", index)

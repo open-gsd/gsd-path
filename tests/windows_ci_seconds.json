@@ -132,6 +132,7 @@
   "test_reviewed_head_covers.py": 3.5,
   "test_router_contract.py": 3.7,
   "test_runtime_lifecycle.py": 87.8,
+  "test_ship_correction.py": 250.0,
   "test_skill_commands.py": 13.5,
   "test_superseded_wave_cycles.py": 0.1,
   "test_sync_skill_resources.py": 13.7,

@@ -488,7 +488,12 @@ A blocked build returns through the guarded
 [build recovery contract](https://github.com/open-gsd/gsd-path/blob/main/skills/gsd-path/references/build-recovery.md) when
 approved intent must change or the remaining task inventory needs repair.
 It preserves landed work, re-gates changed contracts, and returns through a new
-plan approval checkpoint. Ship and archived milestones cannot use this path.
+plan approval checkpoint. An active ship and archived milestones cannot use
+this path. A single milestone at `ship/blocked` can: the owner puts a criterion
+off or accepts a finding with a reason, as a numbered correction in INTENT.md.
+Finished tasks stay finished, and all wave reviews and the final review are
+made again. The owner can also refuse the correction, which restores the
+blocked ship. A program at `ship/blocked` keeps its patch plan.
 Plan can also return a draft to Define for an explicit intent correction.
 The helper commits only pending planning files. After an interruption,
 retry the transition. Git preserves the commit and any later edits.

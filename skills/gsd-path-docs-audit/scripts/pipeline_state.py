@@ -154,6 +154,8 @@ CROSS_PHASE_TRANSITIONS = {
     ("build", "active", "roadmap", "active"),
     ("build", "blocked", "roadmap", "active"),
     ("ship", "blocked", "plan", "active"),
+    ("ship", "blocked", "define", "active"),
+    ("define", "active", "ship", "blocked"),
     ("shipped", "done", "ship", "blocked"),
     ("shipped", "done", "define", "active"),
     ("shipped", "done", "inspect", "active"),
@@ -802,6 +804,9 @@ def phase_handoff(state: Mapping[str, object], route: Mapping[str, object], path
         router_next = f"Continue with {route['phase']}; honor its input and approval gates."
     else:
         next_action = router_next = f"{action}: {route['reason']}"
+    if route.get("offer"):
+        next_action, router_next = (
+            f"{text.rstrip('.')}. {route['offer']}" for text in (next_action, router_next))
     outcome = f"{state['phase']}/{state['status']}"
     if route.get("repair_ruling"):
         outcome += f". Owner authorized one more plan repair: {route['repair_ruling']}"
@@ -1214,6 +1219,12 @@ def route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]:
         reason = _pending_discussion_block(_repo_root(repo), route.get("phase"))
         if reason:
             result["route"] = {"action": "block", "reason": reason}
+            return result
+    if project_dir == ".project" and (result["state"]["phase"], result["state"]["status"]) == ("ship", "blocked"):
+        resolved = _repo_root(repo)
+        if (route["action"] in {"run-phase", "block"} and _current_branch(resolved) == result["state"]["branch"]
+                and _build_recovery().ship_correction_open(resolved, load_state(resolved)[0])):
+            route["offer"] = _build_recovery().SHIP_OFFER
     return result
 
 
@@ -1822,6 +1833,8 @@ def _validate_transition(
         ("plan", "active", "define", "active"): {"plan intent corrections requested"},
         ("plan", "blocked", "define", "active"): {"plan intent corrections requested"},
         ("ship", "blocked", "plan", "active"): {"patch plan reopened"},
+        ("ship", "blocked", "define", "active"): {_build_recovery().SHIP_INTENT_EVENT},
+        ("define", "active", "ship", "blocked"): {_build_recovery().SHIP_DECLINED_EVENT},
         ("ship", "active", "shipped", "done"): {
             "archive preflight passed; shipment recorded",
             "archive preflight passed; shipment recorded; program complete",
@@ -1890,6 +1903,8 @@ def transition_state(
             if reason:
                 raise PipelineStateError(reason)
         leaving_define = (state.phase, after.phase, after.status) == ("define", "define", "done")
+        if leaving_define and recovery_context and recovery_context["active"]:
+            _build_recovery().require_correction(resolved, recovery_context)
         if leaving_define or (state.phase in {"research", "decide"} and (
             after.phase != state.phase or after.status == "done"
         )):
@@ -1930,6 +1945,12 @@ def transition_state(
             if project_dir != ".project":
                 raise PipelineStateError("intent correction requires the active track")
             recovery = _build_recovery().begin(resolved, state, after, event)
+        elif state.phase == "ship" and after.phase == "define":
+            if project_dir != ".project":
+                raise PipelineStateError("intent correction requires the active track")
+            recovery = _build_recovery().begin(resolved, state, after, event)
+        elif (state.phase, after.phase) == ("define", "ship"):
+            _build_recovery().decline(resolved, recovery_context)
         if recovery:
             if renewal is not None:
                 _, ruling = renewal

@@ -182,7 +182,11 @@ On retries preserve evidence when HEAD and the default base are unchanged.
    field values to match exactly; do not shorten or paraphrase them. Run
    `python3 <absolute check_handoffs.py> patch --repo <absolute repo
    root>`. Present the blocked outcome, link the resolved absolute
-   PATCH-FINDINGS.md path, and state that patch planning is next. The manifest
+   PATCH-FINDINGS.md path, and state that patch planning is next. When the
+   route carries `offer`, add its sentence: the owner of a single milestone can
+   put a criterion off or accept a finding instead, through the
+   [build recovery contract](references/build-recovery.md). Never choose this
+   for the owner. The manifest
    contains exactly those FINAL.md and gap rows. When routed by an active
    `$gsd-path`, return control so its bundled plan contract opens patch mode.
    When invoked directly, stop and tell the user to explicitly invoke
