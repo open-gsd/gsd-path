@@ -171,6 +171,7 @@ class MemberCloseTests(unittest.TestCase):
         self.assertEqual(self.remote_ref(f"refs/tags/{TAG}"), "")
 
     def test_adoption_cli_rejects_a_malformed_member_sha_pair(self) -> None:
+        from scripts import archive_milestone
         for malformed in (f"={'a' * 40}", "web=abc", "web"):
             with self.subTest(item=malformed):
                 code = archive_milestone.main(
@@ -228,7 +229,7 @@ class MemberCloseTests(unittest.TestCase):
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 code = archive_milestone.main([
-                    "close-members", "--repo", str(self.root), "--accept-auto-merge-member", f"web={landing}",
+                    "close-members", "--repo", str(self.root), "--accept-auto-merge", f"web={landing}",
                 ])
             self.assertEqual(code, 0)
             result = json.loads(output.getvalue())

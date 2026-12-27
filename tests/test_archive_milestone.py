@@ -6728,6 +6728,34 @@ Waves checked: 1
                 self.assertEqual(status, 1)
                 self.assertIn("applies only to pull-request integration", errors)
 
+    def test_accept_auto_merge_refuses_duplicate_and_conflicting_targets_before_dispatch(self) -> None:
+        sha = "a" * 40
+        for command, target, other, conflicts in (
+            (["integrate", "--slug", "demo"], sha, "b" * 40,
+             [["--adopt-landed", sha], ["--adopt-published-bound", sha]]),
+            (["close-members"], "web=" + sha, "web=" + "b" * 40,
+             [["--adopt-landed-member", "web=" + sha]]),
+        ):
+            for extra in [*conflicts, ["--accept-auto-merge", target], ["--accept-auto-merge=" + other]]:
+                with self.subTest(extra=extra), mock.patch.object(integration, "integrate") as integrate, \
+                        mock.patch.object(integration, "close_members") as close, \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(archive_milestone.main(
+                        [*command, "--repo", ".", "--accept-auto-merge", target, *extra]), 2)
+                    integrate.assert_not_called()
+                    close.assert_not_called()
+
+    def test_accept_auto_merge_preserves_existing_abbreviations_and_repeated_adoption(self) -> None:
+        args = archive_milestone.parser().parse_args(["integrate", "--repo", ".", "--slug", "demo",
+                                                     "--ac", "file"])
+        self.assertEqual(args.accept_later, ["file"])
+        with mock.patch.object(integration, "close_members", return_value={}) as close, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(archive_milestone.main([
+                "close-members", "--repo", ".", "--a", "web=" + "a" * 40,
+                "--adopt-landed-member", "web=" + "b" * 40]), 0)
+            self.assertEqual(close.call_args.kwargs["adopt"], {"web": "b" * 40})
+
     def test_accept_auto_merge_rejects_a_malformed_sha(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             status, errors = self.accept_auto_merge(Path(temporary_directory), "abc")
