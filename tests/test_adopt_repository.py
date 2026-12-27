@@ -72,7 +72,7 @@ FAKE_GH = textwrap.dedent(
     if args[:2] == ["auth", "status"]:
         raise SystemExit(0)
     if args[:2] == ["config", "get"]:
-        print("ssh")
+        print(os.environ.get("FAKE_GH_PROTOCOL", "ssh"))
         raise SystemExit(0)
     if args[:1] == ["api"]:
         name = next(arg for arg in args if arg.startswith("repos/"))[len("repos/"):]
@@ -284,6 +284,70 @@ class AdoptRepositoryTests(unittest.TestCase):
         before = self.files()
         self.assertEqual(self.route()["mode"], "adopt-repository")
         self.assert_adopted(before, self.adopt()["base"])
+
+    @contextlib.contextmanager
+    def general_settings(self, protocol: str, *rules: tuple):
+        """The owner's own Git settings and the protocol that gh is set to, for a folder without a Git directory."""
+        settings = self.forge / "gitconfig"
+        settings.write_text("".join(f'[url "{place}"]\n\t{kind} = {prefix}\n' for place, kind, prefix in rules),
+                            encoding="utf-8")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(settings), "FAKE_GH_PROTOCOL": protocol}):
+            yield
+
+    def test_empty_repository_is_used_from_a_folder_without_git(self) -> None:
+        same = ("git@github.com:", "insteadOf", "https://github.com/")
+        for protocol, rules, used in (("ssh", (), address()), ("ssh", (same,), address()),
+                                      ("https", (same,), "https://github.com/acme/demo.git")):
+            with self.subTest(protocol=protocol, rules=rules), self.general_settings(protocol, *rules):
+                self.folder = self.folder.with_name(f"plain-{protocol}-{len(rules)}")
+                self.write(".project/STATE.md", STATE)
+                self.write("AGENTS.md", AGENTS)
+                before = self.files()
+                remote = self.remote()
+                preview = self.preview()
+                self.assertEqual((preview["create"], preview["address"]), (False, used))
+                self.assertFalse((self.folder / ".git").exists())
+                self.assert_adopted(before, self.adopt(preview["approval"])["base"])
+                remote.rename(self.forge / f"used-{protocol}-{len(rules)}")
+        self.assertNotIn("repo create", (self.forge / "calls.txt").read_text(encoding="utf-8"))
+
+    def test_general_settings_that_lead_elsewhere_are_refused_without_git(self) -> None:
+        self.remote(), self.remote("other/demo")
+        self.folder = self.folder.with_name("plain")
+        self.write(".project/STATE.md", STATE)
+        for protocol, prefix in (("ssh", "git@github.com:"), ("https", "https://github.com/")):
+            for kind in ("insteadOf", "pushInsteadOf"):
+                for place, reason in ((f"{prefix}other/", "the Git settings lead from acme/demo to other/demo"),
+                                      ("git@git.example:acme/", "on github.com only")):
+                    with self.subTest(protocol=protocol, kind=kind, place=place):
+                        with self.general_settings(protocol, (place, kind, f"{prefix}acme/")):
+                            self.refused(reason)
+                            self.assertIn(kind, self.call("adopt-preview")[2])
+        self.assertFalse((self.folder / ".git").exists())
+        self.assertEqual((self.published(), self.published("other/demo")), ("", ""))
+
+    def test_interruption_between_the_creation_and_the_git_directory(self) -> None:
+        self.folder = self.folder.with_name("plain")
+        self.write(".project/STATE.md", STATE)
+        self.write("AGENTS.md", AGENTS)
+        before = self.files()
+        approval = self.preview()["approval"]
+        real = bootstrap_repository.create_adopted_remote
+
+        def stop(request) -> None:
+            real(request)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(bootstrap_repository, "create_adopted_remote", side_effect=stop):
+            with self.assertRaises(KeyboardInterrupt):
+                self.call("adopt", "--approval", approval)
+        self.assertEqual((self.files(), (self.folder / ".git").exists()), (before, False))
+        # Nothing on this computer proves who made the repository, so the owner approves its use.
+        self.refused("differs from the approved preview", "--approval", approval)
+        preview = self.preview()
+        self.assertEqual((preview["mode"], preview["create"], preview["address"]), ("create", False, address()))
+        self.assert_adopted(before, self.adopt(preview["approval"])["base"])
+        self.assertEqual((self.forge / "calls.txt").read_text(encoding="utf-8").count("repo create"), 1)
 
     def test_one_commit_of_path_is_kept(self) -> None:
         run_git(self.folder, "add", ".")

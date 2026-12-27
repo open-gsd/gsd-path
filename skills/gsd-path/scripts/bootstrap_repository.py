@@ -856,7 +856,8 @@ def git_addresses(folder: Path, address: Optional[str] = None) -> list[str]:
 def require_github_addresses(request: AdoptRequest, addresses: Sequence[str]) -> None:
     """Refuse an address with a login in it, or on another host. The refusal never repeats the address."""
     correct = f"`git remote set-url origin https://github.com/{request.repository}.git`"
-    where = "The address can be in remote.origin.url, in remote.origin.pushurl or in a url.<address>.insteadOf rule"
+    where = ("The address can be in remote.origin.url, in remote.origin.pushurl or in a url.<address>.insteadOf "
+             "or pushInsteadOf rule")
     if any(re.match(r"https?://[^/]*@|(?:[a-z][a-z0-9+.-]*://)?[^/@]*:[^/]*@", address, re.IGNORECASE)
            for address in addresses):
         raise BootstrapError(
@@ -879,7 +880,7 @@ def require_direct_address(request: AdoptRequest, folder: Path, address: str) ->
     if other is not None:
         raise BootstrapError(
             f"the Git settings lead from {place} to {other}. Nothing was pushed. Correct remote.origin.url, "
-            "remote.origin.pushurl or the url.*.insteadOf rule, then show a new preview")
+            "remote.origin.pushurl or the url.*.insteadOf or url.*.pushInsteadOf rule, then show a new preview")
 
 
 def remote_refs(folder: Path, address: str) -> dict:
@@ -901,8 +902,8 @@ def repository_address(found: dict) -> str:
     return found["ssh_url" if protocol == "ssh" else "clone_url"]
 
 
-def verify_adopted_address(request: AdoptRequest, address: str) -> None:
-    require_direct_address(request, request.path, address)
+def verify_adopted_address(request: AdoptRequest, settings: Path, address: str) -> None:
+    require_direct_address(request, settings, address)
     found = github_repository(repository_place(address))
     if found is None:
         raise BootstrapError(f"origin is {repository_place(address)}, which {GITHUB} does not show to your account")
@@ -915,15 +916,15 @@ def verify_adopted_address(request: AdoptRequest, address: str) -> None:
 
 def adopt_target(request: AdoptRequest, origin: Optional[str], store: Path) -> dict:
     """Where the commit goes: an address that exists and is empty, or a repository that is to be created."""
+    # Without a Git directory, Git's general settings still count; the folder of the first commit shows them.
+    settings = request.path if (request.path / ".git").exists() else store / "repository"
     found = None if origin else github_repository(request.repository)
     if origin is None and found is None:
-        # Without a Git directory, Git's general settings still count; the folder of the first commit shows them.
-        settings = request.path if (request.path / ".git").exists() else store / "repository"
         for address in (f"https://github.com/{request.repository}.git", f"git@github.com:{request.repository}.git"):
             require_direct_address(request, settings, address)
         return {"create": True, "address": None}
     address = origin or repository_address(found)
-    verify_adopted_address(request, address)
+    verify_adopted_address(request, settings, address)
     if remote_refs(request.path, address):
         raise BootstrapError(f"GitHub repository {request.repository} already exists and has content; choose another name")
     return {"create": False, "address": address}
@@ -1048,7 +1049,7 @@ def adopt_preview(request: AdoptRequest, epoch: int, store: Path) -> dict:
             # A stopped run goes on only while everything is as it was approved.
             again = local_evidence(request, journal["preview"]["epoch"], store / "resume")
             if all(journal["preview"].get(key) == value for key, value in again.items()):
-                verify_adopted_address(request, journal["address"])
+                verify_adopted_address(request, request.path, journal["address"])
                 return {**journal["preview"], "approval": journal["approval"], "mode": "resume"}
     if (request.path / ".project" / "REPOSITORY.md").exists():
         raise BootstrapError("REPOSITORY.md already names a repository for this unbound state")
@@ -1097,7 +1098,7 @@ def publish_commit(request: AdoptRequest, journal: dict, store: Path) -> None:
     address, preview = journal["address"], journal["preview"]
     commit = preview["commit"]
     wanted = {"HEAD": commit, f"refs/heads/{default}": commit}
-    verify_adopted_address(request, address)
+    verify_adopted_address(request, folder, address)
     present = remote_refs(folder, address)
     if not present:
         # The last look before anything goes online.
