@@ -946,6 +946,8 @@ def require_pull_request_merge_provenance(
     merge_commit: Optional[str] = None,
     accept_auto_merge: bool = False,
 ) -> None:
+    if accept_auto_merge and merge_commit is None:
+        raise ArchiveError("the auto-merge override applies only to a merged pull request")
     owner, name = repository.split("/", 1)
     query = """query($owner:String!,$name:String!,$number:Int!){
   repository(owner:$owner,name:$name){
@@ -1009,7 +1011,8 @@ def require_pull_request_merge_provenance(
                 raise ArchiveError(rejection_message)
         elif field == "autoMerge" and accept_auto_merge:
             raise ArchiveError(
-                "pull request never enabled auto-merge; rerun without --accept-auto-merge"
+                "pull request never enabled auto-merge, "
+                "so the auto-merge override does not apply"
             )
     merge_timeline = (
         pull_request.get("mergeAction")

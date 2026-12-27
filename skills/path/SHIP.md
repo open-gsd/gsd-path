@@ -376,9 +376,12 @@ The persisted `STATE.archive` field is the transaction identity.
      enable auto-merge: GitHub records it permanently and integration rejects
      the PR. Stop this ship invocation; Path never enables auto-merge or
      merges the PR, and no agent may do either for it.
-     If auto-merge was enabled anyway and the PR has already merged, only the
-     user may approve recovery, by naming the landing: rerun with
-     `integrate --accept-auto-merge <40-hex landing SHA>`. The helper requires
+     If auto-merge was enabled anyway and the PR has already merged, the
+     recovery is operator-only: never run it yourself. Ask the user to run
+     `python3 <absolute archive_milestone.py> integrate --repo <root> --slug <STATE.milestone> --accept-auto-merge <40-hex landing SHA>`
+     in their own terminal, with every placeholder filled in. A crash-recovery
+     rerun keeps the option; after it succeeds, check with
+     `validate-integrated`, not plain `integrate`. The helper requires
      that SHA to be the merged PR's landing, a two-parent merge with the ship
      commit as second parent on `origin/main` first-parent history (never a
      rebase merge). Every other check still applies, and the milestone tag

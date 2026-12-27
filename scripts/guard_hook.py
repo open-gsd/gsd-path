@@ -5273,11 +5273,22 @@ def closed_shell_execution_reason(
     return None
 
 
-def runtime_hotfix_invocation(tokens):
-    """True when any simple command, prefixed or wrapped, names isolation.py then runtime-hotfix."""
+def auto_merge_override_flag(argument):
+    """True for --accept-auto-merge, including the abbreviations argparse accepts."""
+    name = argument.split("=", 1)[0]
+    return len(name) >= len("--ac") and "--accept-auto-merge".startswith(name)
+
+
+def runtime_hotfix_invocation(tokens, script="isolation", subcommand="runtime-hotfix", flag=None):
+    """True when any simple command, prefixed or wrapped, names script.py then subcommand.
+
+    With ``flag``, a later argument of that command must also satisfy it.
+    """
     for segment in command_segments(tokens):
         for index, (token, following) in enumerate(zip(segment, [*segment[1:], ""])):
-            if following != "runtime-hotfix":
+            if following != subcommand or (
+                flag is not None and not any(map(flag, segment[index + 2:]))
+            ):
                 continue
             clustered = re.fullmatch(r"-[A-Za-ln-z]*m(.+)", token)
             if clustered:
@@ -5289,15 +5300,15 @@ def runtime_hotfix_invocation(tokens):
                 module = token
             else:
                 module = None
-            if token == "-" or token.replace("\\", "/").rsplit("/", 1)[-1] == "isolation.py" or (
-                module is not None and module.rsplit(".", 1)[-1] == "isolation"
+            if token == "-" or token.replace("\\", "/").rsplit("/", 1)[-1] == f"{script}.py" or (
+                module is not None and module.rsplit(".", 1)[-1] == script
             ):
                 return True
         try:
             wrapped = wrapped_command_tokens(segment, expand_parameters=False)
         except ValueError:  # the shape checks below refuse what cannot be unwrapped
             continue
-        if wrapped is not None and runtime_hotfix_invocation(wrapped):
+        if wrapped is not None and runtime_hotfix_invocation(wrapped, script, subcommand, flag):
             return True
     return False
 
@@ -5324,6 +5335,16 @@ def command_denial(command, working_directories, allow_destructive=True):
                 "isolation.py runtime-hotfix records the owner authorization a "
                 "landing trusts; it is operator-only — request the hotfix from "
                 "the orchestrator instead of running it"
+            )
+        # The auto-merge override records the owner's approval in the milestone
+        # tag (#629), so an agent running it self-authorizes.
+        if runtime_hotfix_invocation(
+            tokens, "archive_milestone", "integrate", auto_merge_override_flag
+        ):
+            return (
+                "integrate --accept-auto-merge records the owner's approval in the "
+                "milestone tag; it is operator-only — ask the user to run it in "
+                "their own terminal"
             )
         destructive = list(destructive_shell_invocations(tokens))
         if destructive and (

@@ -14,7 +14,7 @@ test-only changes are not listed; the Git history has them.
 ## [Unreleased]
 
 ### Added
-- Recover a pull-request milestone whose PR merged with auto-merge enabled, with the user-approved `archive_milestone.py integrate --accept-auto-merge <landing SHA>`: it accepts only a two-parent merge of the ship commit and records the override in the milestone tag. The ship phase now tells you not to enable auto-merge. ([#629](https://github.com/open-gsd/gsd-path/issues/629))
+- Recover a pull-request milestone whose PR merged with auto-merge enabled, with `archive_milestone.py integrate --accept-auto-merge <landing SHA>`, which you run yourself because the guard hook denies it to agents: it accepts only a two-parent merge of the ship commit and records the override in the milestone tag. The ship phase now tells you not to enable auto-merge. ([#629](https://github.com/open-gsd/gsd-path/issues/629))
 - Ship a filled-in passing wave review, final review, and gap review under `templates/examples/`, and check them with `check_handoffs`.
 - Remove a member repository with `members.py remove`, and change a member's integration mode with `members.py set-integration`.
 - Stop a build round before entry, and a task before isolation, when the host refuses to create a Git worktree, such as the Claude Code sandbox from 2.1.325, with a message that names the likely cause, the installed Claude Code version, and the workaround. `isolation.py probe-worktree` runs the same check on its own.

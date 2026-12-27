@@ -2042,7 +2042,8 @@ def accept_rebased_ship(
         fields = tag_metadata_fields(project, tag_ref)
     except ArchiveError:
         return None
-    if fields.get("Mode") != "pull-request":
+    # The auto-merge override never covers a rebase landing.
+    if fields.get("Mode") != "pull-request" or "Auto-Merge" in fields:
         return None
     original = fields.get("Ship")
     if not original or fields.get("Landing") != ship_commit:

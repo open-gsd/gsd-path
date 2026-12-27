@@ -5196,6 +5196,22 @@ class RuntimeHotfixRefGuardTests(unittest.TestCase):
                 self.assertEqual(status, 2, error + output)
                 self.assertIn("refs/gsd-path/", output)
 
+    def test_agent_cannot_accept_auto_merge(self) -> None:
+        base = "scripts/archive_milestone.py integrate --repo . --slug demo"
+        for command in (
+            f"python3 {base} --accept-auto-merge {'a' * 40}",
+            f"python3 {base} --accept-auto-merge={'a' * 40}",
+            f"python3 {base} --ac {'a' * 40}",
+            f"sh -c 'python3 {base} --accept-auto-merge {'a' * 40}'",
+            f"python3 -m scripts.archive_milestone integrate --accept-auto-merge {'a' * 40}",
+        ):
+            with self.subTest(command=command):
+                status, output, error = run_guard(self.event(command))
+                self.assertEqual(status, 2, error + output)
+                self.assertIn("operator-only", output)
+        status, output, error = run_guard(self.event(f"python3 {base}"))
+        self.assertNotIn("operator-only", output + error)
+
     def test_agent_cannot_push_or_fetch_into_path_owned_refs(self) -> None:
         ref = f"refs/gsd-path/runtime-hotfix/T001-{'a' * 40}"
         for command in (
