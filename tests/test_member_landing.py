@@ -134,17 +134,17 @@ class MemberLandingTests(unittest.TestCase):
     def edit(self, name: str = "app.py", text: str = "v2\n") -> None:
         (self.sidecar / name).write_bytes(text.encode("utf-8"))
 
-    def prepare_second_task(self) -> str:
+    def prepare_second_task(self, path="config.py", content=b"added\n") -> str:
         second_file = ".project/tasks/T002-add.md"
         second_task = TASK.replace("T001", "T002").replace("Change app", "Add config").replace(
-            "app.py", "config.py")
+            "app.py", path)
         (self.coordinator / second_file).write_bytes(second_task.encode("utf-8"))
         git(self.coordinator, "add", second_file)
         git(self.coordinator, "commit", "-q", "-m", "add second task")
         self.second_base = git(self.coordinator, "rev-parse", "HEAD")
         second = isolation.isolate_member_task(self.coordinator, "web", "T002")
         isolation.activate_member_task(self.coordinator, "web", "T002", "coder", second_file, self.second_base)
-        (Path(second["worktree"]) / "config.py").write_bytes("added\n".encode("utf-8"))
+        (Path(second["worktree"]) / path).write_bytes(content)
         return second_file
 
     def journal(self) -> Path:
@@ -682,6 +682,33 @@ class MemberUpstreamTests(unittest.TestCase):
         git(self.member, "commit", "-qm", "rename")
         git(self.member, "update-ref", "refs/remotes/origin/main", "HEAD")
         self.merge("T001.*app.py.*src/nested/new.py")
+
+    def test_upstream_edit_follows_landed_rename(self):
+        (self.sidecar / "src").mkdir()
+        (self.sidecar / "app.py").rename(self.sidecar / "src/service.py")
+        first = self.land()
+        task = self.prepare_second_task("src/service.py", self.initial_app.replace(b"line 100\n", b"task\n"))
+        self.advance("app.py", self.initial_app.replace(b"line 1\n", b"upstream\n"))
+        self.merge("T002.*src/service.py")
+        isolation.land_member(self.coordinator, "web", "T002", "Add config", task, self.second_base, first["landing"])
+        self.assertEqual(self.merge()["state"], "merged")
+        self.assertEqual(git(self.bound, "show", "HEAD:src/service.py").splitlines()[::99], ["upstream", "task"])
+
+    def test_failed_verify_retains_overlap_until_retry(self):
+        self.edit(text=self.initial_app.decode().replace("line 100\n", "task\n"))
+        isolation.deactivate_member_task(self.coordinator, "web", "T001")
+        self.advance("app.py", self.initial_app.replace(b"line 1\n", b"upstream\n"))
+        self.merge("T001.*app.py")
+        isolation.reauthorize_member_task(self.coordinator, "web", "T001")
+        self.land()
+        self.assertEqual(self.merge()["state"], "merged")
+        self.assertEqual(self.verdicts(), {"T001": "recovered"})
+
+    def test_retired_activation_does_not_block_merge(self):
+        isolation.deactivate_member_task(self.coordinator, "web", "T001")
+        isolation.retire_member_task(self.coordinator, "web", "T001")
+        self.advance("app.py")
+        self.assertEqual(self.merge()["state"], "merged")
 
     def test_unstarted_task_does_not_block_merge(self):
         pending = TASK.replace("T001", "T002").replace("app.py", "lib.py")

@@ -1920,9 +1920,10 @@ def _finish_member_landing(
 def merge_member_upstream(coordinator: Path, member: str) -> Dict[str, object]:
     """Bring a member's recorded default into its bound checkout without moving any landing."""
     if __package__:
-        from . import members
+        from . import dispatch_driver, members
         from .pipeline_state import load_state, PipelineStateError
     else:
+        import dispatch_driver
         import members
         from pipeline_state import load_state, PipelineStateError
     coordinator = require_directory(coordinator, "coordinator")
@@ -1967,9 +1968,18 @@ def merge_member_upstream(coordinator: Path, member: str) -> Dict[str, object]:
             paths = git_output(checkout, "diff", "--name-only", previous, upstream).splitlines()
             raise IsolationError(f"member {member} default branch {default} was rewritten since {previous}: "
                                  + ", ".join(paths))
-        changed = list(_tree_delta(checkout, previous, upstream))
+        upstream_paths = _tree_delta(checkout, previous, upstream)
+        changed = list(upstream_paths)
+        renames = git_text(checkout, "diff", "--find-renames", "--diff-filter=R", "--name-status",
+                           "-z", previous, before, "--").split("\0")
+        changed.extend(new for old, new in zip(renames[1::3], renames[2::3]) if old in upstream_paths)
         authorizations = set(git_output(checkout, "for-each-ref", "--format=%(refname)",
                                         TASK_AUTHORIZATION_PREFIX).splitlines())
+        retained = {
+            record["task_id"] for record in dispatch_driver.latest_states(dispatch_driver.records_root(coordinator))
+            if record.get("mode") == "member" and record.get("member") == member
+            and (Path(record["worktree"]) / record["task_file"]).is_file()
+        }
         for task in sorted((coordinator / ".project/tasks").glob("*.md")):
             fields, error = task_frontmatter(_read_task_text(task)[0])
             if error or fields is None:
@@ -1977,7 +1987,7 @@ def merge_member_upstream(coordinator: Path, member: str) -> Dict[str, object]:
             if fields.get("repo") != member or fields.get("status") not in {"pending", "in-progress"}:
                 continue
             task_id = validate_task_id(str(fields.get("id", "")))
-            if (fields.get("status") != "in-progress"
+            if (fields.get("status") != "in-progress" and task_id not in retained
                     and member_task_authorization_ref(project, task_id) not in authorizations):
                 continue
             declared, error = _declared_task_paths(fields)
