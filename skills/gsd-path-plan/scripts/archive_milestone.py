@@ -2037,7 +2037,7 @@ def tag_metadata_fields(project: Path, tag_ref: str) -> dict[str, str]:
     )
     fields: dict[str, str] = {}
     for line in message.splitlines():
-        match = re.fullmatch(r"(Mode|Pull-Request|Ship|Landing): (.+)", line)
+        match = re.fullmatch(r"(Mode|Pull-Request|Ship|Landing|Auto-Merge): (.+)", line)
         if match:
             if match.group(1) in fields:
                 raise ArchiveError("milestone tag repeats metadata")
@@ -2068,7 +2068,8 @@ def accept_rebased_ship(
         fields = tag_metadata_fields(project, tag_ref)
     except ArchiveError:
         return None
-    if fields.get("Mode") != "pull-request":
+    # The auto-merge override never covers a rebase landing.
+    if fields.get("Mode") != "pull-request" or "Auto-Merge" in fields:
         return None
     original = fields.get("Ship")
     if not original or fields.get("Landing") != ship_commit:
@@ -2345,6 +2346,16 @@ def parser() -> argparse.ArgumentParser:
             "the content: another change of the file asks again"
         ),
     )
+    integrate_parser.add_argument(
+        "--accept-auto-merge",
+        metavar="SHA",
+        help=(
+            "user-approved recovery when the merged milestone pull request had "
+            "auto-merge enabled; SHA is the 40-hex landing, which must be a "
+            "two-parent merge of the ship commit. The milestone tag records the "
+            "override. Pull-request integration only"
+        ),
+    )
 
     abandon_parser = subparsers.add_parser(
         "abandon",
@@ -2430,8 +2441,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 adopt_landed = adopt_landed.lower()
                 if not re.fullmatch(r"[0-9a-f]{40}", adopt_landed):
                     raise ArchiveError(f"--adopt-landed expects a 40-hex SHA, got {adopt_landed!r}")
+            accept_landing = arguments.accept_auto_merge
+            if accept_landing is not None:
+                accept_landing = accept_landing.lower()
+                if not re.fullmatch(r"[0-9a-f]{40}", accept_landing):
+                    print(
+                        f"--accept-auto-merge expects a 40-hex SHA, got {accept_landing!r}",
+                        file=sys.stderr,
+                    )
+                    return 2
             result = integration.integrate(
-                arguments.repo, arguments.slug, adopt_bound, adopt_landed, arguments.accept_later)
+                arguments.repo, arguments.slug, adopt_bound, adopt_landed, arguments.accept_later, accept_landing
+            )
         else:
             result = validate(arguments.repo)
     except (ArchiveError, OSError) as error:
