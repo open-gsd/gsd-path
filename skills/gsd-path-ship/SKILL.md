@@ -372,8 +372,17 @@ The persisted `STATE.archive` field is the transaction identity.
      PR is open, the helper returns `status: awaiting-merge`. Present
      **Outcome**, link
      the returned PR as **Review**, and state in **Next** that the user must
-     merge it with GitHub's merge-commit or rebase method. Stop this ship
-     invocation; Path never enables auto-merge or merges the PR.
+     merge it with GitHub's merge-commit or rebase method, and must not
+     enable auto-merge: GitHub records it permanently and integration rejects
+     the PR. Stop this ship invocation; Path never enables auto-merge or
+     merges the PR, and no agent may do either for it.
+     If auto-merge was enabled anyway and the PR has already merged, only the
+     user may approve recovery, by naming the landing: rerun with
+     `integrate --accept-auto-merge <40-hex landing SHA>`. The helper requires
+     that SHA to be the merged PR's landing, a two-parent merge with the ship
+     commit as second parent on `origin/main` first-parent history (never a
+     rebase merge). Every other check still applies, and the milestone tag
+     records `Auto-Merge: accepted`, which later validation honors.
      While awaiting-merge, a red required forge check may instead be rolled
      back before anything is merged or tagged (#457): when the user rules the
      failing check must be fixed rather than merged, run

@@ -373,7 +373,7 @@ def _milestone_tag_fields(repo: Path, ref: str) -> dict[str, str]:
     contents = _run_git(repo, "for-each-ref", "--format=%(contents)", ref).stdout
     fields: dict[str, str] = {}
     for line in contents.splitlines():
-        match = re.fullmatch(r"(Mode|Pull-Request|Ship|Landing): (.+)", line)
+        match = re.fullmatch(r"(Mode|Pull-Request|Ship|Landing|Auto-Merge): (.+)", line)
         if match:
             if match.group(1) in fields:
                 raise PipelineGitError("milestone tag repeats metadata")
@@ -442,8 +442,11 @@ def _require_tag_integration_proof(
         raise PipelineGitError("shipped archive does not match the previous branch")
     ref = f"refs/tags/milestone/{match.group(1)}"
     fields = _milestone_tag_fields(repo, ref)
-    if set(fields) != TAG_PROOF_FIELDS[mode]:
+    accepted = mode == "pull-request" and "Auto-Merge" in fields
+    if set(fields) - ({"Auto-Merge"} if accepted else set()) != TAG_PROOF_FIELDS[mode]:
         raise PipelineGitError(f"{mode} integration proof is incomplete")
+    if accepted and fields["Auto-Merge"] != "accepted":
+        raise PipelineGitError("pull-request integration proof has invalid auto-merge metadata")
     if fields["Mode"] != mode or fields["Ship"] != ship:
         raise PipelineGitError(f"{mode} integration proof does not match shipped state")
     if mode == "pull-request" and re.fullmatch(
@@ -487,6 +490,7 @@ def _require_tag_integration_proof(
     ).stdout.split()
     rebased = (
         mode == "pull-request"
+        and not accepted
         and len(parents) == 2
         and _common.rebase_landing_problem(repo, ship, landing) is None
     )

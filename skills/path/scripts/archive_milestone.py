@@ -2011,7 +2011,7 @@ def tag_metadata_fields(project: Path, tag_ref: str) -> dict[str, str]:
     )
     fields: dict[str, str] = {}
     for line in message.splitlines():
-        match = re.fullmatch(r"(Mode|Pull-Request|Ship|Landing): (.+)", line)
+        match = re.fullmatch(r"(Mode|Pull-Request|Ship|Landing|Auto-Merge): (.+)", line)
         if match:
             if match.group(1) in fields:
                 raise ArchiveError("milestone tag repeats metadata")
@@ -2297,6 +2297,17 @@ def parser() -> argparse.ArgumentParser:
         ),
     )
 
+    integrate_parser.add_argument(
+        "--accept-auto-merge",
+        metavar="SHA",
+        help=(
+            "user-approved recovery when the merged milestone pull request had "
+            "auto-merge enabled; SHA is the 40-hex landing, which must be a "
+            "two-parent merge of the ship commit. The milestone tag records the "
+            "override. Pull-request integration only"
+        ),
+    )
+
     abandon_parser = subparsers.add_parser(
         "abandon",
         help="abandon the active build milestone and archive its partial artifacts",
@@ -2376,7 +2387,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     file=sys.stderr,
                 )
                 return 2
-            result = integration.integrate(arguments.repo, arguments.slug, adopt_bound)
+            accept_landing = arguments.accept_auto_merge
+            if accept_landing is not None:
+                accept_landing = accept_landing.lower()
+                if not re.fullmatch(r"[0-9a-f]{40}", accept_landing):
+                    print(
+                        f"--accept-auto-merge expects a 40-hex SHA, got {accept_landing!r}",
+                        file=sys.stderr,
+                    )
+                    return 2
+            result = integration.integrate(
+                arguments.repo, arguments.slug, adopt_bound, accept_landing
+            )
         else:
             result = validate(arguments.repo)
     except (ArchiveError, OSError) as error:

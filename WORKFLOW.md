@@ -700,7 +700,10 @@ and requires the remote default to be the recorded
   origin. Path publishes the exact ship commit and creates or reuses the one
   eligible PR to `main` with a GSD Path credit footer. It returns
   `awaiting-merge` until a human GitHub user merges it with a merge commit or a
-  rebase merge; Path never enables auto-merge or merges the PR. After
+  rebase merge; Path never enables auto-merge or merges the PR, and you must
+  not enable auto-merge on it. If it merged with auto-merge enabled, you can
+  approve `integrate --accept-auto-merge <landing SHA>` for a two-parent merge
+  of the ship commit; the milestone tag records the override. After
   validation, Path creates the annotated milestone tag. If a required check
   fails before the merge, `archive_milestone.py abandon-integration` closes
   the PR unmerged and routes the failure to patch planning for a re-ship. The [ship contract](https://github.com/open-gsd/gsd-path/blob/main/skills/gsd-path-ship/SKILL.md)

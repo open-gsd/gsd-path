@@ -852,6 +852,7 @@ def pull_request_tag_message(
     pull_request: str,
     ship_commit: str,
     landing: str,
+    accepted_auto_merge: bool = False,
 ) -> str:
     return (
         f"milestone {archive_name}\n\n"
@@ -859,15 +860,17 @@ def pull_request_tag_message(
         f"Pull-Request: {pull_request}\n"
         f"Ship: {ship_commit}\n"
         f"Landing: {landing}"
-    )
+    ) + ("\nAuto-Merge: accepted" if accepted_auto_merge else "")
 
 
 def pull_request_tag_metadata(project: Path, tag_ref: str) -> dict[str, str]:
     fields = archive_milestone.tag_metadata_fields(project, tag_ref)
-    if set(fields) != {"Mode", "Pull-Request", "Ship", "Landing"}:
+    if set(fields) - {"Auto-Merge"} != {"Mode", "Pull-Request", "Ship", "Landing"}:
         raise ArchiveError("pull-request milestone tag is missing metadata")
     if fields["Mode"] != "pull-request":
         raise ArchiveError("pull-request milestone tag has the wrong mode")
+    if fields.get("Auto-Merge", "accepted") != "accepted":
+        raise ArchiveError("pull-request milestone tag has invalid auto-merge metadata")
     return fields
 
 
@@ -941,6 +944,7 @@ def require_pull_request_merge_provenance(
     repository: str,
     number: int,
     merge_commit: Optional[str] = None,
+    accept_auto_merge: bool = False,
 ) -> None:
     owner, name = repository.split("/", 1)
     query = """query($owner:String!,$name:String!,$number:Int!){
@@ -1001,7 +1005,12 @@ def require_pull_request_merge_provenance(
                 for node in nodes
             ):
                 raise ArchiveError(invalid_message)
-            raise ArchiveError(rejection_message)
+            if not (field == "autoMerge" and accept_auto_merge):
+                raise ArchiveError(rejection_message)
+        elif field == "autoMerge" and accept_auto_merge:
+            raise ArchiveError(
+                "pull request never enabled auto-merge; rerun without --accept-auto-merge"
+            )
     merge_timeline = (
         pull_request.get("mergeAction")
         if isinstance(pull_request, dict)
@@ -1045,6 +1054,7 @@ def integrate_pull_request(
     archive_path: str,
     archive_name: str,
     ship_commit: str,
+    accept_auto_merge: Optional[str] = None,
 ) -> dict:
     branch = state.branch
     if branch is None:
@@ -1053,6 +1063,15 @@ def integrate_pull_request(
     repository = github_repository(project)
     base = state.default_branch
     pull = find_pull_request(repository, branch, ship_commit, base)
+    accepted = accept_auto_merge is not None
+    if accepted and (
+        pull is None
+        or pull["merged_at"] is None
+        or pull["merge_commit_sha"] != accept_auto_merge
+    ):
+        raise ArchiveError(
+            "--accept-auto-merge must name the landing of the merged milestone pull request"
+        )
     if pull is None:
         publish_bound_branch(project, branch, ship_commit)
         pull = create_pull_request(
@@ -1094,10 +1113,12 @@ def integrate_pull_request(
         repository,
         pull["number"],
         merge_commit,
+        accept_auto_merge=accepted,
     )
     remote_default = refresh_origin(project)["remote_default"]
+    # The auto-merge override accepts only a two-parent merge of the ship commit.
     require_pull_request_merge(
-        project, merge_commit, ship_commit, remote_default, allow_rebase=True
+        project, merge_commit, ship_commit, remote_default, allow_rebase=not accepted
     )
     pull = update_pull_request_body(
         repository,
@@ -1113,6 +1134,7 @@ def integrate_pull_request(
         pull["html_url"],
         ship_commit,
         merge_commit,
+        accepted,
     )
     tag_object, tag_published = ensure_integration_tag(
         project,
@@ -1219,7 +1241,12 @@ def integrate_external_landing(
     return validate_integrated(project, archive_milestone.milestone_slug(state))
 
 
-def integrate(repo: Path, slug: str, adopt_published: Optional[str] = None) -> dict:
+def integrate(
+    repo: Path,
+    slug: str,
+    adopt_published: Optional[str] = None,
+    accept_auto_merge: Optional[str] = None,
+) -> dict:
     project = repo.resolve()
     active_root = archive_milestone.require_project_layout(project)
     state, _, loaded_state_path = archive_milestone.strict_state(project)
@@ -1266,6 +1293,10 @@ def integrate(repo: Path, slug: str, adopt_published: Optional[str] = None) -> d
         raise ArchiveError(
             "--adopt-published-bound applies only to direct integration, "
             f"not {state.integration}")
+    if accept_auto_merge is not None and state.integration != "pull-request":
+        raise ArchiveError(
+            "--accept-auto-merge applies only to pull-request integration, "
+            f"not {state.integration}")
     if state.integration == "pull-request":
         return integrate_pull_request(
             project,
@@ -1273,6 +1304,7 @@ def integrate(repo: Path, slug: str, adopt_published: Optional[str] = None) -> d
             archive_path,
             archive_name,
             ship_commit,
+            accept_auto_merge,
         )
     if state.integration == "external-landing":
         return integrate_external_landing(
@@ -2252,10 +2284,12 @@ def validate_integrated(
             or pull["merge_commit_sha"] != merge_commit
         ):
             raise ArchiveError("GitHub pull request is not merged at the tagged landing")
+        accepted = "Auto-Merge" in metadata
         require_pull_request_merge_provenance(
             repository,
             pull["number"],
             merge_commit,
+            accept_auto_merge=accepted,
         )
         # Prove the pair the tag names: the original ship commit, whose objects
         # archive validation already required to resolve (#450).
@@ -2264,7 +2298,7 @@ def validate_integrated(
             merge_commit,
             metadata["Ship"],
             remote_default,
-            allow_rebase=True,
+            allow_rebase=not accepted,
         )
         require_annotated_tag(
             project,
@@ -2276,6 +2310,7 @@ def validate_integrated(
                 pull_request,
                 metadata["Ship"],
                 merge_commit,
+                accepted,
             ),
         )
     elif state.integration == "external-landing":
