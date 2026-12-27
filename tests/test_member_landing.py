@@ -586,6 +586,167 @@ class MemberLandingTests(unittest.TestCase):
         self.assertEqual(side.returncode, 0, side.stderr)
 
 
+class MemberUpstreamTests(unittest.TestCase):
+    setUp = MemberLandingTests.setUp
+    tearDown = MemberLandingTests.tearDown
+    edit = MemberLandingTests.edit
+    land = MemberLandingTests.land
+    bound_tip = MemberLandingTests.bound_tip
+    prepare_second_task = MemberLandingTests.prepare_second_task
+
+    def advance(self, path="lib.py"):
+        (self.member / path).write_bytes(b"upstream\n")
+        git(self.member, "add", path)
+        git(self.member, "commit", "-q", "-m", "upstream")
+        git(self.member, "update-ref", "refs/remotes/origin/main", "HEAD")
+        return git(self.member, "rev-parse", "HEAD")
+
+    def merge(self, refusal=None):
+        before = self.bound_tip(), git(self.bound, "status", "--porcelain")
+        result = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts/isolation.py"), "merge-member-upstream",
+             "--repo", str(self.coordinator), "--member", "web"],
+            encoding="utf-8", errors="replace", capture_output=True)
+        if refusal:
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertRegex(result.stderr, refusal)
+            self.assertEqual((self.bound_tip(), git(self.bound, "status", "--porcelain")), before)
+            return result.stderr
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def verdicts(self):
+        return {row["task_id"]: row["verdict"] for row in
+                isolation.recover(self.coordinator, Path(".project/tasks"))["tasks"]}
+
+    def test_landed_and_later_task_recover_across_one_merge(self):
+        from scripts import build_state
+        plan = self.coordinator / ".project/plan/PLAN.md"
+        plan.parent.mkdir()
+        plan.write_bytes(b"## Wave 1\n")
+        git(self.coordinator, "add", str(plan))
+        git(self.coordinator, "commit", "-qm", "plan wave")
+        self.edit()
+        first = self.land()
+        upstream = self.advance()
+        merged = self.merge()
+        self.assertEqual((merged["state"], merged["member"], merged["bound"], merged["was"], merged["upstream"]),
+                         ("merged", "web", self.bound_tip(), first["landing"], upstream))
+        self.assertIn("before this merge", merged["note"])
+        self.assertIn("at ship", merged["note"])
+        self.assertEqual(git(self.bound, "show", "-s", "--format=%P"), f"{first['landing']} {upstream}")
+        self.assertEqual(git(self.bound, "show", "-s", "--format=%B"),
+                         f"merge: member default branch main into gsd-path/acme-M001\n\nUpstream: {upstream}")
+        self.assertEqual(git(self.coordinator, "rev-parse", "HEAD"), first["commit"])
+        self.assertEqual(git(self.coordinator, "status", "--porcelain"), "")
+        self.assertEqual(self.verdicts(), {"T001": "recovered"})
+        self.assertEqual(self.merge()["state"], "current")
+        self.assertEqual(self.bound_tip(), merged["bound"])
+        task = self.prepare_second_task()
+        sidecar = isolation.sidecar_root(self.member, "task", "acme-T002")
+        self.assertTrue((sidecar / "lib.py").is_file())
+        isolation.land_member(self.coordinator, "web", "T002", "Add config", task, self.second_base, merged["bound"])
+        self.assertEqual(self.verdicts(), {"T001": "recovered", "T002": "recovered"})
+        self.assertIsNone(build_state.ready(str(self.coordinator))["current_wave"])
+
+    def test_running_task_stays_isolated_and_lands_on_merge(self):
+        self.advance()
+        git(self.member, "remote", "remove", "origin")
+        self.merge()
+        self.assertFalse((self.sidecar / "lib.py").exists())
+        self.assertEqual(git(self.bound, "rev-parse", "HEAD^1"), self.member_base)
+        self.edit()
+        self.land()
+        self.assertEqual(self.verdicts(), {"T001": "recovered"})
+
+    def test_running_task_conflicts_at_landing(self):
+        self.advance("app.py")
+        tip = self.merge()["bound"]
+        self.edit()
+        with self.assertRaisesRegex(isolation.IsolationError, "conflict"):
+            self.land()
+        self.assertEqual(self.bound_tip(), tip)
+        self.assertEqual(git(self.bound, "show", "HEAD:app.py"), "upstream")
+
+    def test_pending_landing_must_be_recovered_first(self):
+        self.edit()
+        with mock.patch.object(isolation, "_finish_member_landing", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.land()
+        self.advance()
+        self.merge("pending landing T001.*recover")
+        isolation.recover_member_landing(self.coordinator, "T001")
+        self.assertEqual(self.merge()["state"], "merged")
+        self.assertEqual(self.verdicts(), {"T001": "recovered"})
+
+    def test_dirty_and_conflicting_paths_are_preserved(self):
+        self.edit()
+        self.land()
+        self.advance("app.py")
+        scratch = self.bound / "my notes.txt"
+        scratch.write_bytes(b"mine")
+        self.merge("dirty.*my notes.txt")
+        self.assertEqual(scratch.read_bytes(), b"mine")
+        scratch.unlink()
+        self.merge("conflict.*app.py")
+        self.assertEqual(git(self.bound, "show", "HEAD:app.py"), "v2")
+        self.assertEqual(self.verdicts(), {"T001": "recovered"})
+
+    def test_unfinished_merge_is_left_for_its_owner(self):
+        upstream = self.advance()
+        git(self.bound, "merge", "--no-ff", "--no-commit", upstream)
+        self.merge("MERGE_HEAD")
+        self.assertEqual(git(self.bound, "rev-parse", "MERGE_HEAD"), upstream)
+        self.assertEqual(git(self.bound, "show", ":lib.py"), "upstream")
+
+    def test_rewrite_before_first_merge_and_rewind_after_merge(self):
+        upstream = self.advance()
+        ref = "refs/remotes/origin/main"
+        unrelated = git(self.member, "commit-tree", "HEAD^{tree}", "-m", "replacement root")
+        git(self.member, "update-ref", ref, unrelated)
+        self.merge("rewritten.*lib.py")
+        git(self.member, "update-ref", ref, upstream)
+        self.merge()
+        self.edit()
+        self.land()
+        git(self.member, "update-ref", ref, self.member_base)
+        self.merge("rewritten.*lib.py")
+
+    def test_missing_remote_ref_does_not_merge_local_work(self):
+        self.advance()
+        git(self.member, "update-ref", "-d", "refs/remotes/origin/main")
+        self.merge("origin/main")
+
+    def test_member_cannot_move_after_build(self):
+        self.advance()
+        state = self.coordinator / ".project/STATE.md"
+        state.write_bytes(state.read_bytes().replace(b"phase: build", b"phase: ship"))
+        self.merge("build")
+
+    def test_installed_guards_and_signing_rule(self):
+        from scripts import guard_hook, install
+        from tests.test_member_install import GUARD_LAUNCHER
+        script = (ROOT / "scripts/isolation.py").as_posix()
+        command = f'python3 -B "{script}" merge-member-upstream --repo "{self.coordinator.as_posix()}" --member web'
+        self.assertIsNone(guard_hook.command_denial(command, [str(self.coordinator)]))
+        self.assertIsNotNone(guard_hook.command_denial(command + " && git push --force", [str(self.coordinator)]))
+        self.advance()
+        launcher = self.coordinator / ".gsd-path/git_guard.py"
+        launcher.parent.mkdir()
+        launcher.write_bytes(GUARD_LAUNCHER.encode("utf-8"))
+        install.install_member_hooks(self.coordinator, self.member)
+        for args in (["commit", "--allow-empty", "-m", "hand"], ["merge", "--no-ff", "--no-edit", "main"]):
+            refused = isolation.run_git(self.bound, *args)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("direct commits on the member bound branch", refused.stderr)
+        git(self.bound, "merge", "--abort")
+        git(self.member, "config", "commit.gpgsign", "true")
+        git(self.member, "config", "gpg.program", "missing-signing-program-599")
+        self.merge("missing-signing-program-599")
+        git(self.member, "config", "commit.gpgsign", "false")
+        self.assertEqual(self.merge()["state"], "merged")
+
+
 class MasterMemberLandingTests(unittest.TestCase):
     """A member whose recorded default branch is master builds and lands as a main member does."""
     member_default = "master"

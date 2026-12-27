@@ -1917,6 +1917,68 @@ def _finish_member_landing(
             "mode": "member", "source_commit": journal["source"], "state": "landed"}
 
 
+def merge_member_upstream(coordinator: Path, member: str) -> Dict[str, object]:
+    """Bring a member's recorded default into its bound checkout without moving any landing."""
+    if __package__:
+        from .pipeline_state import load_state, PipelineStateError
+    else:
+        from pipeline_state import load_state, PipelineStateError
+    coordinator = require_directory(coordinator, "coordinator")
+    with _member_landing_lock(coordinator):
+        try:
+            state, _, _ = load_state(coordinator)
+        except PipelineStateError as error:
+            raise IsolationError(str(error)) from error
+        if (state.phase != "build" or state.status not in {"active", "blocked"}
+                or state.archive or require_bound(coordinator) != state.branch):
+            raise IsolationError("merge member upstream only during build on the coordinator bound branch")
+        for pending in sorted(common_git_dir(coordinator).joinpath(*MEMBER_LANDING_DIR).glob("*.json")):
+            journal = json.loads(pending.read_text(encoding="utf-8"))
+            if journal["member"] == member:
+                raise IsolationError(f"member {member} has pending landing {pending.stem} "
+                                     f"({pending.name}); run recover first")
+        checkout, project, entry = _member_context(coordinator, member)
+        branch = entry["branch"]
+        if branch != f"gsd-path/{project}-{state.branch.split('/')[-1]}":
+            raise IsolationError(f"member {member} is locked to the wrong branch: {branch}")
+        default = member_default_branch(coordinator, member)
+        ref = f"refs/remotes/origin/{default}" if git_output(checkout, "remote") else f"refs/heads/{default}"
+        upstream = require_commit(checkout, ref)
+        bound = Path(member_bound_checkout(coordinator, member)["checkout"])
+        merge_head = Path(git_output(bound, "rev-parse", "--absolute-git-dir")) / "MERGE_HEAD"
+        dirty = ", ".join(sorted(uncommitted_paths(bound)))
+        if merge_head.exists():
+            raise IsolationError(f"unfinished merge (MERGE_HEAD) in {bound}: {dirty}")
+        if dirty:
+            raise IsolationError(f"member {member} bound checkout is dirty: {dirty}")
+
+        before = current_sha(bound)
+        # The second parent records the last upstream even if a hook edited the message.
+        last = git_output(bound, "rev-list", "--first-parent", "--merges", "-1", "--parents",
+                          f"{entry['base']}..{before}").split()
+        previous = last[2] if last else entry["base"]
+        if run_git(bound, "merge-base", "--is-ancestor", previous, upstream).returncode != 0:
+            paths = git_output(bound, "diff", "--name-only", previous, upstream).splitlines()
+            raise IsolationError(f"member {member} default branch {default} was rewritten since {previous}: "
+                                 + ", ".join(paths))
+        result = {"member": member, "was": before, "upstream": upstream}
+        if run_git(bound, "merge-base", "--is-ancestor", upstream, before).returncode == 0:
+            return dict(result, state="current", bound=before)
+        message = f"merge: member default branch {default} into {branch}\n\nUpstream: {upstream}"
+        merged = run_git(bound, "merge", "--no-ff", "--no-verify", "--no-edit", "--no-overwrite-ignore",
+                         "--no-autostash", "--commit", "-m", message, upstream)
+        if merged.returncode != 0:
+            files = git_output(bound, "diff", "--name-only", "--diff-filter=U").splitlines()
+            reason = "conflict: " + ", ".join(files) if files else (merged.stderr or merged.stdout).strip()
+            if merge_head.exists():
+                aborted = run_git(bound, "merge", "--abort")
+                if aborted.returncode != 0:
+                    raise IsolationError(f"{reason}; could not abort merge in {bound}: {aborted.stderr.strip()}")
+            raise IsolationError(reason)
+        return dict(result, state="merged", bound=current_sha(bound),
+                    note="Earlier tasks were checked before this merge. Project Verify at ship checks the whole project.")
+
+
 def land_member(
     coordinator: Path, member: str, task_id: str, title: str, task_file: str, base: str, member_base: str
 ) -> Dict[str, object]:
@@ -6290,6 +6352,12 @@ def parser() -> argparse.ArgumentParser:
              "attempt record and proves nothing; the operator is responsible for the decision"
     )
 
+    merge_member_parser = subparsers.add_parser(
+        "merge-member-upstream", help="merge the member default branch into its bound checkout"
+    )
+    merge_member_parser.add_argument("--repo", type=Path, required=True, help="coordinator root")
+    merge_member_parser.add_argument("--member", required=True)
+
     isolate_member_parser = subparsers.add_parser(
         "isolate-member-task", help="create a member task sidecar at the member bound tip"
     )
@@ -6501,6 +6569,8 @@ def main(argv: Optional[Sequence[str]] = None, *, probed: Sequence[Tuple[Path, s
                     arguments.task_file,
                     arguments.task_branch,
                 )
+        elif arguments.command == "merge-member-upstream":
+            result = merge_member_upstream(arguments.repo, arguments.member)
         elif arguments.command == "isolate-member-task":
             result = isolate_member_task(arguments.repo, arguments.member, arguments.task_id)
         elif arguments.command == "activate-member-task":

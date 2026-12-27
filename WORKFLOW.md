@@ -721,6 +721,18 @@ a member pull request targets `<recorded>`. When the remote default of the
 member no longer agrees with the record, `members.py validate` and member
 close stop with `remote default must be <recorded>`.
 
+During build, only when a later task needs an upstream change, the router
+or build orchestrator asks for the user's approval before isolating that task.
+With approval, run `python3 -B <absolute isolation.py> merge-member-upstream
+--repo <coordinator> --member <name>`. It merges the locally available
+`origin/<recorded>` (the local default if there are no remotes) into Path's
+member checkout without fetching. The previous tip stays first parent, so
+landing records stay valid. Running tasks keep their original bases. Earlier
+checks predate the merge. Project Verify at ship checks the whole project.
+The command refuses pending landings, dirty checkouts, unfinished merges and
+rewritten upstream history. It aborts its own conflicting merge and names
+the files. Rerunning after success reports `current`.
+
 Not supported: a new repository that Path creates uses `main`. This includes
 `members.py add --create`, which stops when the new repository has another
 default branch.
@@ -728,7 +740,7 @@ default branch.
 ### Integration
 
 After the postcommit validator passes, ship performs integration — the only
-path from the bound branch to the default branch. The bound branch never
+path from the bound branch to the default branch. The coordinator bound branch never
 receives merges or back-merges, and the default checkout is never entered;
 the local default branch ref may lag origin, which is harmless because
 binding resolves remote SHAs. `STATE.integration_default` stores the project
