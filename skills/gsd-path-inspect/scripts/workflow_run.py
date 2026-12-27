@@ -24,12 +24,13 @@ class StepFailed(RuntimeError):
     pass
 
 
-def host_probe(checkout: Path) -> dict:
+def host_probe(checkout: Path, kind="verify", coordinator=None) -> dict:
     helper = Path(__file__).resolve().with_name("isolation.py")
     if Path(isolation.__file__).resolve() == helper:
-        return isolation.probe_worktree(checkout)
+        return isolation.probe_worktree(checkout, kind, coordinator)
     completed = subprocess.run(
-        [sys.executable, "-B", str(helper), "probe-worktree", "--repo", str(checkout)],
+        [sys.executable, "-B", str(helper), "probe-worktree", "--repo", str(checkout), "--placement", kind,
+         *(["--coordinator", str(coordinator)] if coordinator else [])],
         capture_output=True, encoding="utf-8", errors="replace")
     if not completed.stdout.strip():
         raise isolation.IsolationError(completed.stderr.strip() or "worktree probe failed")
@@ -58,21 +59,21 @@ def _task_member(repo: Path, project_dir: str, task_id: str):
 def run_workflow(repo: Path, action: str, project_dir: str, expected_head: str = None,
                  task_id: str = None, round_size: int = None, inspection: Path = None,
                  mapper_reviewed: bool = False, kind: str = None,
-                 rerun: bool = False) -> dict:
+                 rerun: bool = False, probed=()) -> dict:
     steps = []
     outputs = {}
     scripts = Path(__file__).resolve().parent
     helpers = scripts
-    probed_checkout = None
+    checked = set(probed)
 
     def step(script, *arguments, raw=False):
         command = [sys.executable, "-B", str(helpers / script), *arguments]
         # Only the same helper in this invocation can reuse a successful probe. Never
         # pass a skip flag to another process or substitute a different pinned runtime.
-        if (script == "isolation.py" and probed_checkout is not None
+        if (script == "isolation.py" and checked
                 and helpers == scripts and Path(isolation.__file__).resolve() == scripts / script):
             with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
-                code = isolation.main(arguments, probed_checkout=probed_checkout)
+                code = isolation.main(arguments, probed=checked)
             completed = subprocess.CompletedProcess(command, code, out.getvalue(), err.getvalue())
         else:
             completed = subprocess.run(command, cwd=repo, capture_output=True, encoding="utf-8", errors="replace")
@@ -123,20 +124,23 @@ def run_workflow(repo: Path, action: str, project_dir: str, expected_head: str =
         # final review evidence. Keep successful probes out of the task step sequence.
         member = _task_member(repo, project_dir, task_id) if action == "prepare-task" else None
         if action == "prepare-final":
-            repositories = isolation.build_worktree_repos(repo)
-        elif member:
-            repositories = [isolation.member_checkout(repo, member)[0]]
-        elif action in ("prepare-task", "prepare-inspect", "finish-inspect"):
-            repositories = [repo]
+            placements = [(checkout, "verify") for checkout in isolation.final_worktree_repos(repo)]
+        elif action == "prepare-task":
+            placements = isolation.task_placements(repo, member, round_size)
+        elif action in ("prepare-inspect", "finish-inspect"):
+            placements = [(repo, "verify")]
         else:
-            repositories = []
-        for checkout in repositories:
-            probe = host_probe(checkout)
+            placements = []
+        for checkout, placement in placements:
+            key = (checkout.resolve(), placement)
+            if key in checked:
+                continue
+            probe = host_probe(checkout, placement, repo if action == "prepare-final" else None)
             if probe["status"] != "ok":
                 steps.append({"script": "isolation.py probe-worktree", "result": probe})
                 return {"status": "blocked", "code": "worktree-refused", "reason": probe["message"],
                         "steps": steps, "next": "Resolve the worktree refusal and retry the same command."}
-            probed_checkout = checkout.resolve()
+            checked.add(key)
         if action == "route":
             step("pipeline_state.py", "route", *common)
         elif action == "prepare-inspect":

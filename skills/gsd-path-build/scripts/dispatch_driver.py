@@ -1030,9 +1030,9 @@ def transition(primary: Path, project_dir: str, receipt: Dict[str, object], stat
 
 
 def run_step(primary: Path, project_dir: str, receipt: Dict[str, object], action: str, head: str,
-             task_id: Optional[str] = None, round_size: Optional[int] = None) -> List[Dict[str, object]]:
+             task_id: Optional[str] = None, round_size: Optional[int] = None, probed=()) -> List[Dict[str, object]]:
     """One workflow_run action; its steps join the receipt and a blocked result is a stop."""
-    result = workflow_run.run_workflow(primary, action, project_dir, head, task_id, round_size)
+    result = workflow_run.run_workflow(primary, action, project_dir, head, task_id, round_size, probed=probed)
     receipt["steps"].extend(result["steps"])
     if result["status"] != "complete":
         if result.get("code") == "worktree-refused":
@@ -1072,8 +1072,8 @@ def stop(receipt: Dict[str, object], error: BaseException) -> Dict[str, object]:
     return receipt
 
 
-def check_worktree(checkout: Path, receipt: Optional[dict] = None) -> None:
-    result = workflow_run.host_probe(checkout)
+def check_worktree(checkout: Path, receipt: Optional[dict] = None, kind: str = "verify") -> None:
+    result = workflow_run.host_probe(checkout, kind)
     if receipt is not None:
         receipt["steps"].append({"script": "isolation.probe_worktree", "result": result})
     if result["status"] != "ok":
@@ -1089,6 +1089,7 @@ class Round:
         self.options = options
         self.project_dir = options.project_dir
         self.root = records_root(primary)
+        self.probed = set()
         self.proven: Dict[str, str] = {}  # task id -> landing commit proven by recover
         self.budgeted = (getattr(options, "task_limit", None) is not None
                          or budget_ledger(primary).is_file())
@@ -1482,6 +1483,8 @@ class Round:
         self.runner("lint-round", head)
         round_size = len(selected) + len(in_flight)
         for task in selected:
+            self.check_placements(task.get("repo"), round_size)
+        for task in selected:
             if task.get("repo"):
                 member = str(task["repo"])
                 retained = isolation.retained_member_task(self.primary, member, task["id"],
@@ -1520,12 +1523,34 @@ class Round:
 
     def runner(self, action: str, head: str, task_id: Optional[str] = None,
                round_size: Optional[int] = None) -> List[Dict[str, object]]:
-        return run_step(self.primary, self.project_dir, self.receipt, action, head, task_id, round_size)
+        return run_step(self.primary, self.project_dir, self.receipt, action, head, task_id, round_size, self.probed)
+
+    def check_placements(self, member: Optional[str], size: int) -> None:
+        for checkout, kind in isolation.task_placements(self.primary, member, size):
+            if (checkout, kind) not in self.probed:
+                check_worktree(checkout, self.receipt, kind)
+                self.probed.add((checkout, kind))
 
     def run(self) -> Dict[str, object]:
         try:
-            for checkout in isolation.build_worktree_repos(self.primary, include_tasks=True):
-                check_worktree(checkout, self.receipt)
+            tasks = build_state._load_tasks(self.primary, self.project_dir, self.primary / self.project_dir)
+            done = {task.task_id for task in tasks if task.status == "done"}
+            selected = []
+            heavy = False
+            for task in tasks:
+                if task.wave != self.options.wave or task.status not in ("pending", "in-progress"):
+                    continue
+                if not done.issuperset(task.deps) or (heavy and task.verify_heavy):
+                    continue
+                selected.append(task)
+                heavy = heavy or task.verify_heavy
+                if len(selected) == self.options.capacity:
+                    break
+            active = [task for task in selected if task.status == "in-progress"]
+            if active:
+                selected = active
+            for task in selected:
+                self.check_placements(task.repo, len(selected))
         except STOP_ERRORS as error:
             return stop(self.receipt, error)
         with acquire_lock(self.primary):
@@ -2848,8 +2873,13 @@ def main(argv=None) -> int:
     lock = None
     try:
         if arguments.action == "finish":
-            for checkout in isolation.build_worktree_repos(primary):
-                check_worktree(checkout)
+            member = task_frontmatter(primary, arguments.task_id)[1].get("repo")
+            if member:
+                checkout, _ = isolation.member_checkout(primary, member)
+                check_worktree(checkout, kind="task" if isolation.member_bound_exists(
+                    primary, member, checkout) else "bound")
+            else:
+                check_worktree(primary)
         if arguments.action not in ("status", "verify", "round"):
             lock = acquire_lock(primary)
         if arguments.action == "panel":

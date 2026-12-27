@@ -18,7 +18,7 @@ from tests.test_member_round import git
 
 
 @contextlib.contextmanager
-def deny(repo, operation="add", partial=False):
+def deny(repo, operation="add", partial=False, diagnostic=r"fatal: .git\worktrees: Permission denied", destinations=None):
     """Refuse only this Git operation, including on Windows and as root."""
     real_git = isolation.run_git
     calls = []
@@ -27,10 +27,12 @@ def deny(repo, operation="add", partial=False):
         if checkout.resolve() == repo.resolve() and args[0] == "worktree":
             if args[1] in ("add", "remove", "prune"):
                 calls.append(args[1])
+            if args[1] == "add" and destinations is not None:
+                destinations.append(Path(args[-2]))
             if args[1] == operation:
                 if partial:
                     shutil.rmtree(args[-1])  # Git deleted the folder before the registry write failed.
-                return subprocess.CompletedProcess(args, 1, "", r"fatal: .git\worktrees: Permission denied")
+                return subprocess.CompletedProcess(args, 1, "", diagnostic)
         return real_git(checkout, *args, **kwargs)
 
     with mock.patch.object(isolation, "run_git", side_effect=run), \
@@ -76,6 +78,43 @@ class WorktreePreflightTests(test_dispatch_driver.DispatchDriverCase):
         self.assertIn("--no-checkout", adds[0])
         self.assertNotIn("--no-checkout", adds[1])
         self.assertTrue(Path(result["steps"][1]["result"]["worktree"]).is_dir())
+
+    def test_parallel_round_checks_task_parent_before_build_entry(self):
+        head = self.fixture(self.root, state=("plan", "done"))
+        parent = isolation.sidecar_root(self.root, "task", "T001").parent
+        parent.parent.mkdir(parents=True)
+        parent.write_text("unavailable", encoding="utf-8")
+        before = snapshot(self.root)
+        result = driver(self.root, "round", "--wave", "1", "--child-command", "unused")
+        self.assertEqual(result["blocked"][0]["code"], "worktree-refused", result)
+        self.assertIn(str(parent), result["blocked"][0]["reason"])
+        self.assertEqual(result["dispatched"], [])
+        self.assertEqual(self.head(self.root), head)
+        self.assertEqual(snapshot(self.root), before)
+        result = workflow_run.run_workflow(self.root, "prepare-task", ".project", head, "T001", 2)
+        self.assertEqual(result.get("code"), "worktree-refused", result)
+        self.assertEqual(snapshot(self.root), before)
+        serial = workflow_run.run_workflow(self.root, "prepare-task", ".project", head, "T001", 1)
+        self.assertEqual(serial["status"], "complete", serial)
+
+    def test_localized_remove_failure_never_retries_or_prunes_other_registrations(self):
+        head = self.fixture(self.root)
+        stale = isolation.isolate_verify(self.root, head, "unrelated")
+        shutil.rmtree(stale["worktree"])
+        task = isolation.isolate_verify(self.root, head, "owned")
+        folder = Path(task["worktree"])
+        for missing in (False, True):
+            if missing:
+                shutil.rmtree(folder)
+            before = snapshot(self.root)
+            with deny(self.root, "remove", diagnostic="fatal: Zugriff verweigert") as calls:
+                with self.assertRaisesRegex(isolation.IsolationError, "Zugriff verweigert"):
+                    if missing:
+                        isolation.ensure_verify_sidecar(self.root, head, task["branch"])
+                    else:
+                        isolation.retire(self.root, folder, task["branch"], False)
+                self.assertEqual(calls, ["remove"])
+                self.assertEqual(snapshot(self.root), before)
 
     def test_pinned_cli_keeps_product_steps_and_host_cleanup_check(self):
         root = self.root
@@ -288,16 +327,18 @@ print(json.dumps([receipt["steps"][0]["result"], driver.workflow_run.run_workflo
 
     def test_interrupted_add_without_a_branch_is_reported_before_a_new_probe(self):
         self.fixture(self.root)
-        path = self.managed / "verify/probe-0-aaaaaaaa"
-        git(self.root, "worktree", "add", "--detach", "--no-checkout", str(path), "HEAD")
-        shutil.rmtree(path)
-        before = snapshot(self.root)
-        with deny(self.root) as calls:
-            result = isolation.probe_worktree(self.root)
-        self.assertEqual(result["status"], "refused")
-        self.assertEqual(calls, [])
-        self.assertIn(str(path), result["message"])
-        self.assertEqual(snapshot(self.root), before)
+        for kind in ("verify", "bound", "task"):
+            path = self.managed / kind / "probe-0-aaaaaaaa"
+            git(self.root, "worktree", "add", "--detach", "--no-checkout", str(path), "HEAD")
+            shutil.rmtree(path)
+            before = snapshot(self.root)
+            with deny(self.root) as calls:
+                result = isolation.probe_worktree(self.root)
+            self.assertEqual(result["status"], "refused")
+            self.assertEqual(calls, [])
+            self.assertIn(str(path), result["message"])
+            self.assertEqual(snapshot(self.root), before)
+            git(self.root, "worktree", "remove", "--force", str(path))
 
     def test_old_probe_branch_alone_is_not_deleted_or_retried(self):
         self.fixture(self.root)
@@ -316,6 +357,19 @@ class MemberPreflightTests(unittest.TestCase):
     fixture = test_member_round.MemberRoundTests.fixture
     head = test_member_round.MemberRoundTests.head
     setUp = test_member_round.MemberRoundTests.setUp
+
+    def test_member_round_checks_both_parents_before_locking(self):
+        with mock.patch.dict(os.environ, {"GSD_PATH_WORKTREE_ROOT": str(self.workspace)}):
+            for kind in ("task", "bound"):
+                parent = isolation.sidecar_root(self.member, kind, "example").parent
+                parent.parent.mkdir(parents=True, exist_ok=True)
+                parent.write_text("unavailable", encoding="utf-8")
+                before = snapshot(self.root), snapshot(self.member)
+                result = driver(self.root, "round", "--wave", "1", "--child-command", "unused")
+                self.assertEqual(result["blocked"][0]["code"], "worktree-refused", result)
+                self.assertIn(str(parent), result["blocked"][0]["reason"])
+                self.assertEqual((snapshot(self.root), snapshot(self.member)), before)
+                parent.unlink()
 
     def test_member_refusal_precedes_build_entry_and_dispatch(self):
         before = snapshot(self.root), snapshot(self.member)
@@ -348,6 +402,21 @@ class MemberPreflightTests(unittest.TestCase):
 class FinalPreflightTests(unittest.TestCase):
     fixture = test_member_project_verify.MemberProjectVerifyTests.fixture
     setUp = test_member_project_verify.MemberProjectVerifyTests.setUp
+
+    def test_final_member_probe_uses_coordinator_parent_and_member_registry(self):
+        unused = isolation.sidecar_root(self.member, "verify", "unused").parent
+        unused.parent.mkdir(parents=True)
+        unused.write_text("unavailable", encoding="utf-8")
+        parent = isolation.sidecar_root(self.root, "verify", "project-verify").parent
+        destinations = []
+        with deny(self.member, destinations=destinations) as calls:
+            result = workflow_run.run_workflow(self.root, "prepare-final", ".project", self.head)
+        self.assertEqual(result.get("code"), "worktree-refused", result)
+        self.assertEqual(calls, ["add"])
+        self.assertEqual(destinations[0].parent, parent)
+        self.assertIn(str(self.member), result["reason"])
+        self.assertEqual(unused.read_text(encoding="utf-8"), "unavailable")
+        self.assertFalse(parent.exists())
 
     def test_final_checks_all_registries_before_writing_review_or_ledger(self):
         before = snapshot(self.root), snapshot(self.member)

@@ -42,13 +42,17 @@ recovery. Every other stop stays with the parent.
 
 ### When the host refuses worktrees
 
-Before build entry, `round` tests the coordinator and every participating
-member, including members that have no bound checkout yet. Task preparation,
+Before build entry, `round` tests the placements needed by the ready tasks.
+Parallel tasks need both task and Verify directories. Member tasks need
+their task directory and a bound directory when creating a bound checkout.
+Project Verify places member copies beside the coordinator's Verify copy. Task preparation,
 `verify`, `finish`, inspection preparation and collection, and
 `prepare-final` check the repositories they need before changing state.
 Each probe adds and removes a temporary named Git worktree without checking
 out files. Run `python3 <absolute isolation.py> probe-worktree --repo
-<absolute checkout>` in the same host to check one repository.
+<absolute checkout>` in the same host to check one repository. The default
+placement is `verify`. Use `--placement task` or `--placement bound` to check
+the other directories.
 
 On `worktree-refused`, show the reason once and stop. The probe spends no
 task attempt. Never run an isolated check in the user's checkout. Git needs

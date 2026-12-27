@@ -117,7 +117,10 @@ class RemovalError(IsolationError):
     """Raised when the removal of a sidecar worktree fails."""
 
 
-run_git = _common.run_git
+def run_git(repo: Path, *arguments: str, **kwargs):
+    if arguments[:2] == ("worktree", "remove"):
+        kwargs["env"] = {**_common.git_environment(), "LC_ALL": "C"}
+    return _common.run_git(repo, *arguments, **kwargs)
 
 
 def git_output(repo: Path, *arguments: str) -> str:
@@ -660,7 +663,6 @@ def _remove_worktree(primary: Path, destination: Path, force: bool) -> None:
     only for git's tree-deletion failures, so any other git error leaves the
     sidecar intact for diagnosis.
     """
-    tree_delete_failure = ("failed to delete", "directory not empty")
 
     if destination.is_dir():
         # Defuse first: never let git traverse a junction or symlink (#462).
@@ -680,7 +682,7 @@ def _remove_worktree(primary: Path, destination: Path, force: bool) -> None:
     detail = failure("--force") if force else failure()
     if not detail:
         return
-    if not force and destination.is_dir():
+    if not force and destination.is_dir() and "containing submodules" in detail.lower():
         status = run_git(
             destination, "status", "--porcelain", "--untracked-files=all"
         )
@@ -690,15 +692,9 @@ def _remove_worktree(primary: Path, destination: Path, force: bool) -> None:
         detail = failure("--force")
         if not detail:
             return
-    if destination.is_dir() and any(
-        marker in detail.lower() for marker in tree_delete_failure
-    ):
+    if destination.is_dir() and "directory not empty" in detail.lower():
         _force_rmtree(destination)
         detail = failure("--force")
-    if detail and not destination.is_dir():
-        pruned = run_git(primary, "worktree", "prune")
-        if pruned.returncode == 0:
-            detail = ""
     if detail or destination.is_dir() or destination.resolve() in _registered_worktrees(primary):
         raise IsolationError(detail or "git worktree remove failed")
 
@@ -836,7 +832,7 @@ def _worktree_leftovers(primary: Path, destination: Optional[Path] = None) -> Li
     for path in entries:
         records.setdefault(path, None)
     for path, ref in records.items():
-        if path != destination and not (path.parent.name == "verify" and _abandoned_probe(path.name)):
+        if path != destination and not (path.parent.name in ("task", "bound", "verify") and _abandoned_probe(path.name)):
             if not (ref or "").startswith(("refs/heads/gsd-path-task/", "refs/heads/gsd-path-verify/")):
                 continue
             if path.exists() and not ref.startswith("refs/heads/gsd-path-verify/probe-"):
@@ -875,7 +871,7 @@ def _worktree_refusal(primary: Path, stage: str, detail: str, leftovers: Sequenc
     return "\n".join(lines)
 
 
-def probe_worktree(primary: Path) -> Dict[str, object]:
+def probe_worktree(primary: Path, kind: str = "verify", coordinator: Optional[Path] = None) -> Dict[str, object]:
     """Exercise Git's real registry and managed root without checking out product files or pinning placement."""
     primary = require_directory(primary, "primary worktree")
     if worktree_root(primary) != primary:
@@ -894,14 +890,15 @@ def probe_worktree(primary: Path) -> Dict[str, object]:
             return refused("cleanup", f"previous probe still owns {ref}")
     # A failed add can leave an initializing registration even after Git releases its ref.
     for path in _registry_entries(primary):
-        if path.parent.name == "verify" and _abandoned_probe(path.name):
+        if path.parent.name in ("task", "bound", "verify") and _abandoned_probe(path.name):
             return refused("cleanup", f"previous probe is still registered at {path}", path)
 
     base = current_sha(primary)
     name = f"{WORKTREE_PROBE_PREFIX}{os.getpid()}-{os.urandom(4).hex()}"
     branch = verify_branch_name(name)
     ref = f"refs/heads/{branch}"
-    destination = sidecar_root(primary, "verify", name)
+    destination = (sidecar_root(coordinator, "verify", "project-verify").parent / name
+                   if coordinator else sidecar_root(primary, kind, name))
     created_parents = []
     parent = destination.parent
     while not parent.exists():
@@ -927,8 +924,28 @@ def probe_worktree(primary: Path) -> Dict[str, object]:
     return {"status": "ok", "worktree": str(destination), "branch": branch}
 
 
-def build_worktree_repos(primary: Path, *, include_tasks: bool = False) -> Iterator[Path]:
-    """Probe the coordinator and verified member checkouts before any lock or bound branch is written."""
+def member_bound_exists(primary: Path, member: str, checkout: Path) -> bool:
+    if __package__:
+        from . import members
+    else:
+        import members
+    if not (primary / members.LOCK_PATH).is_file():
+        return False
+    _, _, entry = _member_context(primary, member)
+    return f"refs/heads/{entry['branch']}" in _registered_worktrees(checkout).values()
+
+
+def task_placements(primary: Path, member: Optional[str], round_size: int):
+    if member:
+        checkout, _ = member_checkout(primary, member)
+        placements = [(checkout, "task")]
+        if not member_bound_exists(primary, member, checkout):
+            placements.append((checkout, "bound"))
+        return placements
+    return [(primary, "verify"), (primary, "task")] if round_size > 1 else [(primary, "verify")]
+
+
+def final_worktree_repos(primary: Path) -> Iterator[Path]:
     yield primary
     try:
         import members
@@ -937,11 +954,8 @@ def build_worktree_repos(primary: Path, *, include_tasks: bool = False) -> Itera
     lock = primary / members.LOCK_PATH
     try:
         entries = json.loads(lock.read_text(encoding="utf-8"))["members"] if lock.is_file() else []
-        names = [item["name"] for item in entries]
-        if include_tasks and (primary / ".project/MEMBERS.md").is_file():
-            names.extend(sorted(members._task_members(primary) - set(names)))
-        for member in names:
-            yield member_checkout(primary, member)[0]
+        for item in entries:
+            yield member_checkout(primary, item["name"])[0]
     except (members.MembersError, OSError, ValueError, KeyError, TypeError) as error:
         raise IsolationError(f"cannot resolve members for worktree probe: {error}") from error
 
@@ -2189,12 +2203,7 @@ def ensure_verify_sidecar(primary: Path, base: str, branch: str) -> Dict[str, ob
             if _permission_refused(detail):
                 raise IsolationError(_worktree_refusal(primary, "removal", detail,
                                                         _worktree_leftovers(primary, destination)))
-            run_git(primary, "worktree", "prune")
-            if destination.resolve() in _registered_worktrees(primary):
-                raise IsolationError(
-                    (cleared.stderr or cleared.stdout).strip()
-                    or "could not clear stale worktree registration"
-                )
+            raise IsolationError(detail or "could not clear stale worktree registration")
     existing = run_git(primary, "show-ref", "--verify", "--quiet", ref)
     if existing.returncode == 0:
         deleted = run_git(primary, "update-ref", "-d", ref)
@@ -6350,6 +6359,8 @@ def parser() -> argparse.ArgumentParser:
         help="create and remove one throwaway worktree; exit 1 when the host refuses it",
     )
     probe_parser.add_argument("--repo", type=Path, required=True)
+    probe_parser.add_argument("--placement", choices=("task", "bound", "verify"), default="verify")
+    probe_parser.add_argument("--coordinator", type=Path)
 
     isolate_verify_parser = subparsers.add_parser(
         "isolate-verify", help="create a named verify sidecar"
@@ -6425,7 +6436,7 @@ def parser() -> argparse.ArgumentParser:
     return argument_parser
 
 
-def main(argv: Optional[Sequence[str]] = None, *, probed_checkout: Optional[Path] = None) -> int:
+def main(argv: Optional[Sequence[str]] = None, *, probed: Sequence[Tuple[Path, str]] = ()) -> int:
     argument_parser = parser()
     arguments = argument_parser.parse_args(argv)
     try:
@@ -6453,13 +6464,25 @@ def main(argv: Optional[Sequence[str]] = None, *, probed_checkout: Optional[Path
         # Hosts can invoke these directly, including after an update between prepare and activate.
         if arguments.command in ("isolate-task", "isolate-verify", "activate-task", "retire", "runtime-hotfix",
                                  "isolate-member-task", "activate-member-task", "retire-member-task"):
-            checkout = arguments.repo
-            if arguments.command == "activate-task":
-                checkout = dispatch_primary(checkout)
+            if arguments.command in ("isolate-task", "isolate-member-task"):
+                placements = task_placements(arguments.repo, getattr(arguments, "member", None),
+                                             getattr(arguments, "round_size", 1))
+            elif arguments.command == "activate-task":
+                placements = [(dispatch_primary(arguments.repo), "verify")]
             elif getattr(arguments, "member", None):
-                checkout, _ = member_checkout(checkout, arguments.member)
-            if checkout.resolve() != probed_checkout:
-                probe = probe_worktree(checkout)
+                placements = [(member_checkout(arguments.repo, arguments.member)[0], "task")]
+            else:
+                kind = "verify"
+                if arguments.command == "retire" and (
+                    (arguments.branch or "").startswith(TASK_BRANCH_PREFIX)
+                    or (arguments.worktree and arguments.worktree.parent.name == "task")
+                ):
+                    kind = "task"
+                placements = [(arguments.repo, kind)]
+            for checkout, kind in placements:
+                if (checkout.resolve(), kind) in probed:
+                    continue
+                probe = probe_worktree(checkout, kind)
                 if probe["status"] != "ok":
                     raise IsolationError(str(probe["message"]))
         if arguments.command == "isolate-task":
@@ -6509,7 +6532,7 @@ def main(argv: Optional[Sequence[str]] = None, *, probed_checkout: Optional[Path
                 arguments.task_branch,
             )
         elif arguments.command == "probe-worktree":
-            result = probe_worktree(arguments.repo)
+            result = probe_worktree(arguments.repo, arguments.placement, arguments.coordinator)
             if result["status"] != "ok":
                 print(json.dumps(result, sort_keys=True))
                 print(result["message"], file=sys.stderr)
