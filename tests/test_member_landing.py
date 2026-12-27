@@ -723,7 +723,9 @@ class MemberUpstreamTests(unittest.TestCase):
         recorded = git(self.member, "config", "--get", "remote.origin.url")
         git(self.member, "config", f"url.{origin.as_uri()}.insteadOf", recorded)
         git(self.member, "config", "remote.origin.promisor", "true")
-        (self.member / ".git/objects" / blob[:2] / blob[2:]).unlink()
+        loose_blob = self.member / ".git/objects" / blob[:2] / blob[2:]
+        loose_blob.chmod(0o600)  # Windows refuses to delete read-only Git objects.
+        loose_blob.unlink()
         with mock.patch.dict(os.environ, {"GIT_NO_LAZY_FETCH": "0"}):
             self.merge("lib.py|" + blob)
         git_environment = isolation._common.git_environment
