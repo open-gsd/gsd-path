@@ -1938,6 +1938,11 @@ def require_canonical_commit_body(
 
 def find_ship_commit(project: Path, archive_name: str, *, historical: bool = False) -> str:
     expected_subject = ship_subject(archive_name)
+    if historical:
+        # First: a squash commit in HEAD can carry the ship subject itself.
+        adopted = adopted_ship_commit(project, archive_name)
+        if adopted is not None:
+            return adopted
     log = require_git_success(
         run_git(project, "log", *([] if historical else ["--first-parent"]),
                 "--format=%H%x00%s", "HEAD"),
@@ -1950,10 +1955,6 @@ def find_ship_commit(project: Path, archive_name: str, *, historical: bool = Fal
         commit, subject = record.split("\x00", 1)
         if subject == expected_subject:
             matches.append(commit)
-    if not matches and historical:
-        adopted = adopted_ship_commit(project, archive_name)
-        if adopted is not None:
-            matches.append(adopted)
     if not matches:
         raise ArchiveError(f"no commit with exact subject {expected_subject!r} in HEAD history")
     if len(matches) != 1:
@@ -1972,12 +1973,11 @@ def adopted_ship_commit(project: Path, archive_name: str) -> Optional[str]:
     tag_ref = f"refs/tags/milestone/{archive_name}"
     if run_git(project, "rev-parse", "--verify", "--quiet", tag_ref).returncode != 0:
         return None
-    fields = tag_metadata_fields(project, tag_ref)
-    ship, landing = fields.get("Ship"), fields.get("Landing")
-    if fields.get("Mode") != _common.ADOPTED_LANDING_MODE or not ship or not landing:
-        return None
-    if (run_git(project, "merge-base", "--is-ancestor", landing, "HEAD").returncode != 0
-            or _common.adopted_landing_problem(project, ship, landing) is not None):
+    ship = tag_metadata_fields(project, tag_ref).get("Ship")
+    landing = _common.adopted_landing(project, ship) if ship else None
+    if (landing is None
+            or run_git(project, "merge-base", "--is-ancestor", landing, "HEAD").returncode != 0
+            or _common.landed_changes_problem(project, ship, landing, landing) is not None):
         return None
     subject = run_git(project, "log", "-1", "--format=%s", ship)
     return ship if subject.stdout.strip() == ship_subject(archive_name) else None
@@ -2328,9 +2328,10 @@ def parser() -> argparse.ArgumentParser:
         metavar="SHA",
         help=(
             "user-approved recovery when the milestone's work reached the default "
-            "branch outside Path (for example as squash merges, with the milestone "
-            "pull request closed): record that exact live default-branch tip as the "
-            "landing. Makes no merge. Pull-request integration only"
+            "branch in another way than its pull request (for example as squash "
+            "merges): record this default-branch commit as the landing, after Git "
+            "proves that every product change of the milestone is there. Makes no "
+            "merge. Pull-request integration only"
         ),
     )
 

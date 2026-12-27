@@ -717,19 +717,37 @@ def require_pull_request_identity(
     branch: str,
     ship_commit: str,
     base: str = "main",
+    *,
+    project: Optional[Path] = None,
+    any_head: bool = False,
 ) -> None:
+    """`project` also accepts a head that is the ship commit plus clean default-branch merges (#605)."""
     if pull["base"].get("ref") != base:
         raise ArchiveError(f"GitHub pull request base is not {base}")
     if pull["head"].get("ref") != branch:
         raise ArchiveError("GitHub pull request head is not the bound branch")
-    if pull["head"].get("sha") != ship_commit:
-        raise ArchiveError("GitHub pull request head is not the ship commit")
+    head = pull["head"].get("sha")
+    if head != ship_commit and not any_head:
+        message = "GitHub pull request head is not the ship commit"
+        if project is None:
+            raise ArchiveError(message)
+        problem = _common.updated_head_problem(project, ship_commit, head, f"origin/{base}")
+        if problem is not None:
+            way = (
+                f"Keep that work on another branch and set the pull request branch back to {ship_commit}; "
+                "then merge it, or use abandon-integration to change the milestone"
+                if pull["merged_at"] is None else
+                "If the milestone's own changes are all on the default branch, the user may approve "
+                "integrate --adopt-landed with the default-branch commit that holds them"
+            )
+            raise ArchiveError(f"{message}: {problem}. {way}")
     if not pull_request_head_matches_repository(pull, repository):
         raise ArchiveError("GitHub pull request head repository is not origin")
 
 
 def find_pull_request(
-    repository: str, branch: str, ship_commit: str, base: str = "main"
+    repository: str, branch: str, ship_commit: str, base: str = "main",
+    *, project: Optional[Path] = None, any_head: bool = False,
 ) -> Optional[dict]:
     pulls = require_pull_request_pages(
         github_api_json(
@@ -753,7 +771,11 @@ def find_pull_request(
             # Closed unmerged PRs from an abandoned cycle must not shadow the re-ship.
             or (
                 pull["head"].get("ref") == branch
-                and pull["state"] == "open"
+                and (pull["state"] == "open"
+                     # Merged after an update of its branch; never one of another cycle.
+                     or (pull["merged_at"] is not None and project is not None and run_git(
+                         project, "merge-base", "--is-ancestor", ship_commit, pull["head"]["sha"],
+                     ).returncode == 0))
                 and pull_request_head_matches_repository(pull, repository)
             )
         )
@@ -763,7 +785,8 @@ def find_pull_request(
     if not pulls:
         return None
     pull = pulls[0]
-    require_pull_request_identity(repository, pull, branch, ship_commit, base)
+    require_pull_request_identity(
+        repository, pull, branch, ship_commit, base, project=project, any_head=any_head)
     return pull
 
 
@@ -784,6 +807,7 @@ def update_pull_request_body(
     branch: str,
     expected_body: Optional[str] = None,
     base: str = "main",
+    project: Optional[Path] = None,
 ) -> dict:
     expected = (
         expected_body if expected_body is not None
@@ -800,7 +824,7 @@ def update_pull_request_body(
         f"body={expected}",
     )
     updated = require_pull_request_shape(response)
-    require_pull_request_identity(repository, updated, branch, ship_commit, base)
+    require_pull_request_identity(repository, updated, branch, ship_commit, base, project=project)
     if updated.get("body") != expected:
         raise ArchiveError("updated GitHub pull request is missing the credit footer")
     return updated
@@ -926,7 +950,11 @@ def require_pull_request_merge(
     elif len(parents) != 3:
         raise ArchiveError("pull-request integration must use a two-parent merge commit")
     elif parents[2] != ship_commit:
-        raise ArchiveError("pull-request merge second parent is not the ship commit")
+        # The coordinator's own request may also land the updated head (#605).
+        problem = _common.merge_landing_problem(project, ship_commit, merge_commit) if allow_rebase else ""
+        if problem is not None:
+            raise ArchiveError(
+                "pull-request merge second parent is not the ship commit" + (f": {problem}" if problem else ""))
     first_parent = archive_milestone.require_git_success(
         run_git(project, "rev-list", "--first-parent", remote_default),
         "inspect remote-default first-parent history",
@@ -1052,7 +1080,7 @@ def integrate_pull_request(
     require_github_authentication()
     repository = github_repository(project)
     base = state.default_branch
-    pull = find_pull_request(repository, branch, ship_commit, base)
+    pull = find_pull_request(repository, branch, ship_commit, base, project=project)
     if pull is None:
         publish_bound_branch(project, branch, ship_commit)
         pull = create_pull_request(
@@ -1065,7 +1093,10 @@ def integrate_pull_request(
         )
     elif pull["merged_at"] is None:
         if pull["state"] != "open":
-            raise ArchiveError("GitHub pull request was closed without merging")
+            raise ArchiveError(
+                "GitHub pull request was closed without merging. Reopen it on GitHub, then rerun ship "
+                "to merge it or abandon-integration to change it. If the work is already on the default "
+                "branch, the user may approve integrate --adopt-landed with the commit that holds it")
         pull = update_pull_request_body(
             repository,
             pull,
@@ -1073,11 +1104,15 @@ def integrate_pull_request(
             ship_commit,
             branch,
             base=base,
+            project=project,
         )
     if pull["merged_at"] is None:
         if pull["state"] != "open":
             raise ArchiveError("GitHub pull request was closed without merging")
-        publish_bound_branch(project, branch, ship_commit)
+        # An updated head already holds the ship commit; never move it back (#605).
+        head = pull["head"]["sha"]
+        if head == ship_commit or live_remote_ref(project, f"refs/heads/{branch}") != head:
+            publish_bound_branch(project, branch, ship_commit)
         require_pull_request_merge_provenance(repository, pull["number"])
         return {
             "status": "awaiting-merge",
@@ -1106,6 +1141,7 @@ def integrate_pull_request(
         ship_commit,
         branch,
         base=base,
+        project=project,
     )
     tag_name = f"milestone/{archive_name}"
     message = pull_request_tag_message(
@@ -1228,76 +1264,99 @@ def adopted_landing_tag_message(archive_name: str, ship_commit: str, landing: st
     )
 
 
-def is_adopted_landing_tag(project: Path, tag_ref: str) -> bool:
-    if run_git(project, "rev-parse", "--verify", "--quiet", tag_ref).returncode != 0:
-        return False
-    fields = archive_milestone.tag_metadata_fields(project, tag_ref)
-    return fields.get("Mode") == _common.ADOPTED_LANDING_MODE
-
-
 def adopt_coordinator_landing(
     project: Path,
     state: PipelineState,
-    archive_path: str,
     archive_name: str,
     ship_commit: str,
     remote_default: str,
-    remote_default_sha: str,
-    adopt: str,
-    *,
-    recorded: bool = False,
+    adopt: Optional[str],
 ) -> dict:
-    """Record a user-approved landing that reached the default branch outside Path (#617).
+    """Record a user-approved landing that reached the default branch in another way (#617).
 
-    Publishes only the milestone tag: no merge, no history rewrite, and the bound
-    branch stays at the ship commit.
+    Git proves the landing first, and again in validate_integrated. Publishes only
+    the milestone tag: no merge, no history rewrite, no branch. An unpublished
+    local tag is no approval: a rerun needs the same --adopt-landed.
     """
-    branch = state.branch
-    tag_name = f"milestone/{archive_name}"
     if state.integration != "pull-request":
         raise ArchiveError(
             f"--adopt-landed applies only to pull-request integration, not {state.integration}"
         )
-    # A recorded adoption resumes: the default branch may have moved since.
-    if not recorded and adopt != remote_default_sha:
-        raise ArchiveError(
-            f"--adopt-landed names {adopt}, but {remote_default} is {remote_default_sha}"
-        )
-    if recorded and adopt not in archive_milestone.require_git_success(
-        run_git(project, "rev-list", "--first-parent", remote_default),
-        "inspect remote-default first-parent history",
-    ).splitlines():
-        # The check validate_integrated makes, before the tag is published.
-        raise ArchiveError(f"adopted landing {adopt} is not on {remote_default} first-parent history")
-    if run_git(project, "merge-base", "--is-ancestor", ship_commit, remote_default).returncode != 1:
-        raise ArchiveError(
-            "--adopt-landed is only for a ship commit that is absent from the remote default"
-        )
-    shipped = run_git(project, "rev-parse", "--verify", "--quiet", f"{ship_commit}:.project")
-    landed = run_git(project, "rev-parse", "--verify", "--quiet", f"{adopt}:.project")
-    if shipped.returncode != 0 or shipped.stdout.strip() != landed.stdout.strip():
-        raise ArchiveError(f"{remote_default} does not hold .project as shipped")
+    tag_name = f"milestone/{archive_name}"
+    tag_ref = f"refs/tags/{tag_name}"
+    tracking_ref = f"refs/remotes/origin/tags/{tag_name}"
+    if optional_ref(project, tracking_ref) is not None:
+        recorded = archive_milestone.tag_metadata_fields(project, tracking_ref).get("Landing", "")
+        if adopt not in (None, recorded):
+            raise ArchiveError(f"the milestone tag already records landing {recorded}, not {adopt}")
+        ensure_integration_tag(
+            project, tag_name, recorded, adopted_landing_tag_message(archive_name, ship_commit, recorded))
+        return validate_integrated(project, archive_milestone.milestone_slug(state))
+    problem = _common.landed_changes_problem(project, ship_commit, adopt, remote_default)
+    if problem is not None:
+        raise ArchiveError(f"the milestone has not landed: {problem}")
     require_github_authentication()
     pull = find_pull_request(
-        github_repository(project), branch, ship_commit, state.default_branch
+        github_repository(project), state.branch, ship_commit, state.default_branch,
+        project=project, any_head=True,
     )
-    if pull is not None and pull["merged_at"] is not None:
-        raise ArchiveError("the milestone pull request is merged; run integrate without --adopt-landed")
     if pull is not None and pull["state"] == "open":
         raise ArchiveError("close the open milestone pull request before adopting a landing")
-    publish_bound_branch(project, branch, ship_commit)
-    message = adopted_landing_tag_message(archive_name, ship_commit, adopt)
-    tag_object, tag_published = ensure_integration_tag(project, tag_name, adopt, message)
-    if not tag_published:
+    if pull is not None and pull["merged_at"] is not None and pull_request_landing_problem(
+            project, pull, ship_commit, remote_default) is None:
+        raise ArchiveError("the milestone pull request is merged; run integrate without --adopt-landed")
+    require_ship_kept(project, state.branch, ship_commit, remote_default,
+                      live_remote_ref(project, f"refs/heads/{state.branch}"))
+    if optional_ref(project, tag_ref) is not None and _common.adopted_landing(project, ship_commit) != adopt:
+        fields = archive_milestone.tag_metadata_fields(project, tag_ref)
+        if fields.get("Mode") != _common.ADOPTED_LANDING_MODE:
+            raise ArchiveError(f"local tag {tag_name} is not an adopted landing; inspect it first")
         archive_milestone.require_git_success(
-            run_git(project, "push", "origin", f"refs/tags/{tag_name}:refs/tags/{tag_name}"),
-            "push milestone tag",
+            run_git(project, "update-ref", "-d", tag_ref, optional_ref(project, tag_ref)),
+            "drop the unpublished tag of an earlier adoption",
         )
-        archive_milestone.require_git_success(
-            run_git(project, "update-ref", f"refs/remotes/origin/tags/{tag_name}", tag_object),
-            "refresh local milestone-tag ref",
-        )
+    tag_object, _ = ensure_integration_tag(
+        project, tag_name, adopt, adopted_landing_tag_message(archive_name, ship_commit, adopt))
+    archive_milestone.require_git_success(
+        run_git(project, "push", "origin", f"{tag_ref}:{tag_ref}"), "push milestone tag")
+    archive_milestone.require_git_success(
+        run_git(project, "update-ref", tracking_ref, tag_object), "refresh local milestone-tag ref")
     return validate_integrated(project, archive_milestone.milestone_slug(state))
+
+
+def pull_request_landing_problem(
+    project: Path, pull: dict, ship_commit: str, remote_default: str
+) -> Optional[str]:
+    """Why a merged pull request is not an ordinary landing of the ship commit, else None."""
+    try:
+        require_pull_request_merge(
+            project, pull["merge_commit_sha"] or "", ship_commit, remote_default, allow_rebase=True)
+    except ArchiveError as error:
+        return str(error)
+    return _common.updated_head_problem(project, ship_commit, pull["head"]["sha"], remote_default)
+
+
+def require_ship_kept(
+    project: Path, branch: str, ship_commit: str, remote_default: str, live: Optional[str]
+) -> None:
+    """After an adopted landing origin must still reach the ship commit; `live` is its bound branch."""
+    if live == ship_commit:
+        return
+    if run_git(project, "merge-base", "--is-ancestor", ship_commit, remote_default).returncode == 0:
+        if live is not None:
+            raise ArchiveError(
+                f"origin/{branch} is {live}, not the ship commit; {remote_default} holds the ship "
+                "commit, so delete that branch on origin, then rerun the same command")
+        return
+    push = f"git push origin {ship_commit}:refs/heads/{branch}"
+    if live is None:
+        raise ArchiveError(
+            f"origin/{branch} must stay at ship commit {ship_commit} for an adopted landing, but it is "
+            f"missing. Restore it with: {push}")
+    raise ArchiveError(
+        f"origin/{branch} must stay at ship commit {ship_commit} for an adopted landing, but it is "
+        f"{live}. Keep the later commits on another branch, then restore it with: "
+        f"{push} --force-with-lease=refs/heads/{branch}:{live}")
 
 
 def integrate(
@@ -1352,26 +1411,17 @@ def integrate(
         raise ArchiveError(
             "--adopt-published-bound applies only to direct integration, "
             f"not {state.integration}")
-    recorded = None
-    for ref in (f"refs/tags/milestone/{archive_name}",
-                f"refs/remotes/origin/tags/milestone/{archive_name}"):
-        if is_adopted_landing_tag(project, ref):
-            recorded = archive_milestone.tag_metadata_fields(project, ref).get("Landing")
-            break
-    if recorded is not None and adopt_landed not in (None, recorded):
-        raise ArchiveError(f"the milestone tag already records landing {recorded}, not {adopt_landed}")
-    if recorded is not None or adopt_landed is not None:
+    published_tag = f"refs/remotes/origin/tags/milestone/{archive_name}"
+    adopted = optional_ref(project, published_tag) is not None and archive_milestone.tag_metadata_fields(
+        project, published_tag).get("Mode") == _common.ADOPTED_LANDING_MODE
+    if adopted or adopt_landed is not None:
         return adopt_coordinator_landing(
-            project,
-            state,
-            archive_path,
-            archive_name,
-            ship_commit,
-            remote_default,
-            remote_default_sha,
-            recorded or adopt_landed,
-            recorded=recorded is not None,
-        )
+            project, state, archive_name, ship_commit, remote_default, adopt_landed)
+    unpublished = _common.adopted_landing(project, ship_commit)
+    if unpublished is not None:
+        raise ArchiveError(
+            "an earlier adoption stopped before its tag was published; rerun integrate with "
+            f"--adopt-landed {unpublished}")
     if state.integration == "pull-request":
         return integrate_pull_request(
             project,
@@ -2329,17 +2379,12 @@ def validate_integrated(
     tag_name = f"milestone/{archive_name}"
     tag_ref = f"refs/tags/{tag_name}"
     pull_request = None
-    if state.integration == "pull-request" and is_adopted_landing_tag(project, tag_ref):
-        merge_commit = archive_milestone.tag_metadata_fields(project, tag_ref).get("Landing", "")
-        problem = _common.adopted_landing_problem(project, ship_commit, merge_commit)
+    adopted = _common.adopted_landing(project, ship_commit) if state.integration == "pull-request" else None
+    if adopted is not None:
+        merge_commit = adopted
+        problem = _common.landed_changes_problem(project, ship_commit, merge_commit, remote_default)
         if problem is not None:
             raise ArchiveError(f"adopted landing is not proven: {problem}")
-        first_parent = archive_milestone.require_git_success(
-            run_git(project, "rev-list", "--first-parent", remote_default),
-            "inspect remote-default first-parent history",
-        ).splitlines()
-        if merge_commit not in first_parent:
-            raise ArchiveError(f"adopted landing is not on {remote_default} first-parent history")
         require_annotated_tag(
             project,
             tag_ref,
@@ -2365,7 +2410,8 @@ def validate_integrated(
         repository = github_repository(project)
         # The PR head is the original ship commit, which the tag names; a
         # rebase-merged landing rewrites it on the default branch (#450).
-        pull = find_pull_request(repository, bound_branch, metadata["Ship"], default_name)
+        pull = find_pull_request(
+            repository, bound_branch, metadata["Ship"], default_name, project=project)
         if pull is None:
             raise ArchiveError("GitHub pull request for the ship commit is missing")
         if pull["html_url"] != pull_request:
@@ -2468,12 +2514,9 @@ def validate_integrated(
         f"refs/heads/{bound_branch}",
     ]
     remote_refs = live_remote_refs(project, prefetch_refs) if has_origin else None
-    # An adopted landing leaves the bound branch as the only ref that keeps the
-    # ship commit reachable, so it may not be missing.
-    if (state.integration == "pull-request" and is_adopted_landing_tag(project, tag_ref)
-            and has_origin and remote_refs[f"refs/heads/{bound_branch}"] != ship_commit):
-        raise ArchiveError(
-            f"origin/{bound_branch} must stay at ship commit {ship_commit} after an adopted landing")
+    if adopted is not None and has_origin:
+        require_ship_kept(project, bound_branch, ship_commit, remote_default,
+                          remote_refs[f"refs/heads/{bound_branch}"])
     require_published_integration(
         project,
         bound_branch,
@@ -2481,6 +2524,7 @@ def validate_integrated(
         tag_name,
         merge_commit,
         tag_ship=shipped.get("rebased_ship"),
+        merged_head=pull["head"]["sha"] if pull_request is not None else None,
         allow_missing_bound=state.integration in ("pull-request", "external-landing")
         or (historical and has_origin),
         retired=historical,
@@ -2532,6 +2576,7 @@ def require_published_integration(
     retired: bool = False,
     tag_ship: Optional[str] = None,
     remote_refs: Optional[dict] = None,
+    merged_head: Optional[str] = None,
 ) -> None:
     if allow_missing_bound:
         bound_ref_name = f"refs/heads/{bound_branch}"
@@ -2540,8 +2585,9 @@ def require_published_integration(
             else live_remote_ref(project, bound_ref_name)
         )
         # A surviving bound branch stays at the original ship commit, which a
-        # rebase merge rewrote into the landing validated here (#450).
-        expected_ships = {ship_commit} | ({tag_ship} if tag_ship else set())
+        # rebase merge rewrote into the landing validated here (#450), or at the
+        # head the caller proved to be the ship commit plus default-branch merges.
+        expected_ships = {ship_commit, tag_ship, merged_head}
         if published_ship is not None and published_ship not in expected_ships:
             raise ArchiveError(
                 f"origin/{bound_branch} is {published_ship}, expected ship commit {ship_commit}"

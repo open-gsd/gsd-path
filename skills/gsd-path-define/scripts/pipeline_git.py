@@ -494,10 +494,12 @@ def _require_tag_integration_proof(
         and _common.rebase_landing_problem(repo, ship, landing) is None
     )
     if adopted:
-        problem = _common.adopted_landing_problem(repo, ship, landing)
+        problem = _common.landed_changes_problem(repo, ship, landing, base)
         if problem is not None:
             raise PipelineGitError(f"adopted landing is not proven: {problem}")
-    elif not rebased and (len(parents) != 3 or parents[2] != ship):
+    elif not rebased and (len(parents) != 3 or parents[2] != ship) and (
+        mode != "pull-request" or _common.merge_landing_problem(repo, ship, landing) is not None
+    ):
         raise PipelineGitError(f"{mode} integration proof has invalid merge topology")
     first_parent = _run_git(repo, "rev-list", "--first-parent", base).stdout.splitlines()
     if landing not in first_parent:
@@ -708,6 +710,7 @@ def retire_previous_branch(
     *,
     allow_remote_absent: bool = False,
     rebased: bool = False,
+    published_sha: Optional[str] = None,
 ) -> None:
     """Delete an integrated previous bound branch, locally and on origin.
 
@@ -715,6 +718,7 @@ def retire_previous_branch(
     an ancestor of the validated remote default first, and the milestone tag
     preserves the integration merge. The live remote branch is deleted first
     with an expected-SHA lease; local cleanup follows only after that proof.
+    `published_sha` is the origin tip the caller proved, when it is not the ship.
     """
     local_ref = f"refs/heads/{previous_branch}"
     if _ref_exists(repo, local_ref):
@@ -730,14 +734,15 @@ def retire_previous_branch(
         if not allow_remote_absent:
             raise PipelineGitError(f"origin/{previous_branch} is missing before retirement")
     else:
-        if remote_sha != expected_sha:
+        published_sha = published_sha or expected_sha
+        if remote_sha != published_sha:
             raise PipelineGitError(
-                f"origin/{previous_branch} moved after ship: {remote_sha} != {expected_sha}"
+                f"origin/{previous_branch} moved after ship: {remote_sha} != {published_sha}"
             )
         push = _run_git(
             repo,
             "push",
-            f"--force-with-lease={remote_ref}:{expected_sha}",
+            f"--force-with-lease={remote_ref}:{published_sha}",
             "origin",
             "--delete",
             previous_branch,
@@ -867,10 +872,11 @@ def bind_next_milestone_branch(
     # pull-request milestone tag must then prove the landing. An adopted tag
     # is read first: a replayed landing must not be taken for a rebase merge,
     # which would retire the only ref that keeps the ship commit.
-    adopted = (
-        integrated.returncode == 1
-        and _common.adopted_landing_problem(repo, ship_sha, landing_sha) is None
-    )
+    adopted_landing = _common.adopted_landing(repo, ship_sha)
+    adopted = adopted_landing is not None
+    if adopted and adopted_landing != landing_sha:
+        raise PipelineGitError(
+            f"the milestone tag records the adopted landing {adopted_landing}, not {landing_sha}")
     rebased = (
         integrated.returncode == 1
         and not adopted
@@ -1005,7 +1011,7 @@ def bind_next_milestone_branch(
 
     remote_previous = _remote_ref_sha(repo, f"refs/heads/{previous_branch}")
     if remote_previous is None:
-        if adopted:
+        if adopted and integrated.returncode == 1:
             raise PipelineGitError(
                 f"origin/{previous_branch} is missing; an adopted landing keeps the ship commit only there"
             )
@@ -1016,9 +1022,17 @@ def bind_next_milestone_branch(
                 f"origin/{previous_branch} is missing before retirement"
             )
     elif remote_previous != ship_sha:
-        raise PipelineGitError(
-            f"origin/{previous_branch} moved after ship: {remote_previous} != {ship_sha}"
-        )
+        # "Update branch" on the pull request may have put clean merges of the
+        # default branch after the ship commit (#605); nothing else may be there.
+        problem = _common.updated_head_problem(repo, ship_sha, remote_previous, base_sha)
+        if problem is not None:
+            raise PipelineGitError(
+                f"origin/{previous_branch} moved after ship: {remote_previous} != {ship_sha}: {problem}"
+            )
+        if _require_tag_integration_proof(repo, ship_sha, base_sha, previous_branch) != landing_sha:
+            raise PipelineGitError(
+                "validated landing does not match the milestone tag integration proof"
+            )
 
     if current == previous_branch:
         if new_journal:
@@ -1027,9 +1041,9 @@ def bind_next_milestone_branch(
         journal["stage"] = "switched"
         _write_bind_next_journal(journal_path, journal)
 
-    # An adopted landing does not contain the ship commit, so the bound branch is
-    # the only ref that keeps it reachable: it is not retired.
-    if not adopted:
+    # When an adopted landing does not contain the ship commit, the bound branch
+    # is the only ref that keeps it reachable: it is not retired.
+    if not adopted or integrated.returncode == 0:
         retire_previous_branch(
             repo,
             previous_branch,
@@ -1038,6 +1052,7 @@ def bind_next_milestone_branch(
                 allow_remote_absent or journal["stage"] in {"switched", "retired"}
             ),
             rebased=rebased,
+            published_sha=remote_previous,
         )
     _retire_members(repo, ship_sha)
     journal["stage"] = "retired"

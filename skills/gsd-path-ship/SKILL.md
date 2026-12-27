@@ -411,8 +411,13 @@ The persisted `STATE.archive` field is the transaction identity.
      when `main` did not move). It then writes and pushes the annotated
      milestone tag containing the PR URL, ship SHA, and landing SHA. A
      milestone that was rebase-merged before this support existed recovers by
-     rerunning ship. A closed unmerged PR, squash, merge queue, moved
-     head, duplicate PR, or non-GitHub.com origin blocks. The remote bound
+     rerunning ship. GitHub's "Update branch" is allowed before the merge: the
+     PR head may be the ship commit plus merges of `main`, when the helper makes
+     each merge again and gets the same tree (Git 2.38 or later). Any other
+     commit after the ship commit blocks, and the message names its files. A
+     closed unmerged PR, squash, merge queue, duplicate PR, or non-GitHub.com
+     origin blocks. Reopen a closed PR to merge it or to run
+     `abandon-integration`. The remote bound
      branch may be absent after a valid merge because GitHub may auto-delete it.
    - `external-landing` is for an origin where Path cannot open the review
      itself, such as GitLab, Gitea, or GitHub Enterprise Server. It needs no
@@ -431,17 +436,26 @@ The persisted `STATE.archive` field is the transaction identity.
      SHA and landing SHA. A squash, rebase, fast-forward, or different merge
      message blocks.
 
-   A `pull-request` milestone whose work reached `main` outside Path (for
-   example as squash merges, with the milestone PR closed unmerged) cannot be
-   proven by ancestry. Only on the user's explicit ruling, after showing them
-   `git diff --stat <ship commit> <origin/main tip>`, run
-   `python3 <absolute archive_milestone.py> integrate --repo <root> --slug <STATE.milestone> --adopt-landed <live origin/main SHA>`.
-   It requires the SHA to be the live default-branch tip, `.project` there to
-   equal the shipped one, and no open or merged milestone PR. A rerun resumes the
-   recorded landing. It publishes only
-   an `adopted-landing` milestone tag: no merge, no history rewrite. The router's
-   `bind-next` accepts that tag and keeps the previous bound branch, because it
-   is the only ref that still reaches the ship commit.
+   A `pull-request` milestone whose work reached `main` in another way than
+   its pull request (split or squash merges, or a request that was closed, or
+   merged with later commits in it) needs the user's explicit ruling. Show them
+   `git diff --stat <ship commit> <default-branch commit>`, then run
+   `python3 <absolute archive_milestone.py> integrate --repo <root> --slug <STATE.milestone> --adopt-landed <default-branch SHA>`.
+   The ruling chooses the commit; it does not replace the proof. The helper
+   measures every product change of the milestone (added, changed, deleted and
+   renamed files, and file modes) from the commit where its branch left `main`,
+   and requires each one in the named first-parent commit, together with the
+   shipped `.project`. Work of others in the same file is allowed when a
+   three-way merge shows that the milestone's change is still there. When later
+   work rewrote the same lines, name the earlier commit that held everything. A
+   change that `main` took back is not landed. The same proof runs again in
+   `validate-integrated`, `bind-next`, and handoff recovery; the tag is only the
+   record. A refusal names the files and the next step.
+   Adoption makes no merge and publishes only an `adopted-landing` tag. It needs
+   the ship commit on origin's bound branch, or in `main`, and no open milestone
+   PR. After an interruption, rerun the same command with the same SHA; a local
+   tag is no approval. `bind-next` keeps the previous bound branch when `main`
+   does not contain the ship commit, because no other ref reaches it.
 
    A passing run returns the same proof exposed by `validate-integrated`.
    A non-zero result blocks; rerun the exact `integrate` command to resume a

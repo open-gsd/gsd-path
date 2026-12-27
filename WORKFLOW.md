@@ -732,13 +732,16 @@ and requires the remote default to be the recorded
   the next ship invocation, Path validates the two-parent merge on `main` and
   creates the annotated milestone tag.
 
-A `pull-request` milestone whose work reached `main` outside Path, such as
-squash merges with the milestone PR closed, cannot be proven by ancestry. On
-the user's explicit ruling, `integrate --adopt-landed <SHA>` records the live
-`main` tip in an annotated `adopted-landing` tag, after checking that its
-`.project/` tree equals the shipped one and that no milestone PR is open or
-merged. It makes no merge, and it keeps the previous bound branch, the only ref
-that still reaches the ship commit. The
+The pull request may be updated with `main` after the ship. Path accepts clean
+merges of `main` and refuses every other later commit.
+
+A `pull-request` milestone whose work reached `main` in another way, such as
+split squash merges with the milestone PR closed, can be adopted on the user's
+explicit ruling with `integrate --adopt-landed <SHA>`. Git must prove that every
+product change of the milestone is in that commit of `main` and was not taken
+back since. An equal `.project/` tree is not enough. The proof runs again at
+each validation and before the next milestone binds; a refusal names the missing
+files. The annotated `adopted-landing` tag is only the record. The
 [ship contract](https://github.com/open-gsd/gsd-path/blob/main/skills/gsd-path-ship/SKILL.md)
 owns the rules.
 

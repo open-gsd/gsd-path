@@ -5881,7 +5881,7 @@ Waves checked: 1
             ):
                 with self.assertRaisesRegex(archive_milestone.ArchiveError, "closed without merging"):
                     integration.integrate(repo, "demo")
-                with self.assertRaisesRegex(archive_milestone.ArchiveError, "--adopt-landed names"):
+                with self.assertRaisesRegex(archive_milestone.ArchiveError, "first-parent"):
                     integration.integrate(repo, "demo", adopt_landed=ship_sha)
                 adopted = integration.integrate(repo, "demo", adopt_landed=landing)
                 resumed = integration.integrate(repo, "demo")
@@ -5964,9 +5964,14 @@ Waves checked: 1
                 self.git(other, "add", "after.txt")
                 self.git(other, "commit", "-q", "-m", "after the landing")
                 self.git(other, "push", "-q", "origin", "HEAD:main")
+                with self.assertRaisesRegex(archive_milestone.ArchiveError, "first-parent"):
+                    integration.integrate(repo, "demo", adopt_landed=ship_sha)
+                # An unpublished local tag is no approval.
+                with self.assertRaisesRegex(archive_milestone.ArchiveError, f"--adopt-landed {landing}"):
+                    integration.integrate(repo, "demo")
+                resumed = integration.integrate(repo, "demo", adopt_landed=landing)
                 with self.assertRaisesRegex(archive_milestone.ArchiveError, "already records landing"):
                     integration.integrate(repo, "demo", adopt_landed=ship_sha)
-                resumed = integration.integrate(repo, "demo")
             self.assertEqual(resumed["landing"], landing)
             self.assertIn("milestone/", self.git(remote, "tag", "--list").stdout)
 
@@ -5992,10 +5997,10 @@ Waves checked: 1
                                  "-p", landing, "-m", "rewritten").stdout.strip()
                 self.git(other, "push", "-q", "--force", "origin", f"{merge}:main")
                 with self.assertRaisesRegex(archive_milestone.ArchiveError, "first-parent"):
-                    integration.integrate(repo, "demo")
+                    integration.integrate(repo, "demo", adopt_landed=landing)
             self.assertEqual(self.git(remote, "tag", "--list").stdout.strip(), "")
 
-    def test_adopted_tag_cannot_prove_a_landing_that_contains_the_ship_commit(self) -> None:
+    def test_adopted_tag_cannot_prove_a_landing_off_the_default_branch(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             repo, _remote, ship_sha, _landing = self.make_squash_landed_shipment(Path(temporary_directory))
             name = self.git(repo, "show", "-s", "--format=%B", ship_sha).stdout.split("Archive: ")[1].split()[0]
@@ -6006,9 +6011,10 @@ Waves checked: 1
 
             from scripts import _common
 
-            problem = _common.adopted_landing_problem(repo, ship_sha, ship_sha)
+            self.assertEqual(_common.adopted_landing(repo, ship_sha), ship_sha)
+            problem = _common.landed_changes_problem(repo, ship_sha, ship_sha, "origin/main")
 
-            self.assertIn("contains the ship commit", problem)
+            self.assertIn("first-parent", problem)
 
     def test_adopt_landed_refuses_a_default_branch_without_the_shipped_archive(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

@@ -1073,7 +1073,8 @@ def _bind_next_journal_recovery(
         and _common.rebase_landing_problem(repo, ship, landing) is not None
         and not (
             state.integration == "pull-request"
-            and _common.adopted_landing_problem(repo, ship, landing) is None
+            and _common.adopted_landing(repo, ship) == landing
+            and _common.landed_changes_problem(repo, ship, landing, base) is None
             # the adopted tag must also be the published one
             and _legacy_bind_next_landing(repo, state) == landing
         )
