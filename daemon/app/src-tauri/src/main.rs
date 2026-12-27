@@ -4,6 +4,8 @@
 // it started, and carries the frontend's requests to the daemon.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod api_response;
+
 use std::fs::{self, OpenOptions};
 use std::process::{Child, Command, Stdio};
 use std::path::PathBuf;
@@ -582,10 +584,7 @@ async fn api(app: AppHandle, method: String, path: String, body: Option<Value>) 
             request.send_string(&body.unwrap_or(Value::Object(Default::default())).to_string())
         };
         match response {
-            Ok(response) => {
-                let text = response.into_string().map_err(|e| e.to_string())?;
-                serde_json::from_str(&text).map_err(|e| e.to_string())
-            }
+            Ok(response) => api_response::read_json(response),
             // The daemon explains a refusal in {"error": ...}; pass that text on.
             Err(ureq::Error::Status(code, response)) => {
                 let text = response.into_string().unwrap_or_default();
