@@ -351,6 +351,13 @@ The persisted `STATE.archive` field is the transaction identity.
    the bound branch and an `adopted-landing` milestone tag at that tip and
    makes no merge. A mismatched or stale SHA is refused, and a later rerun
    validates the adoption without the flag.
+   If auto-merge blocks a member PR, report the PR and stop. Once GitHub
+   reports it merged, give the owner the member name, reviewed HEAD and
+   exact merge SHA. Only the owner may accept that landing by running
+   `close-members --repo <root> --accept-auto-merge-member <member>=<merge SHA>`.
+   The helper requires a human merge outside a merge queue, with the reviewed
+   HEAD as second parent on the default branch's first-parent history.
+   Resume with ordinary `close-members` after the owner publishes the tag.
 5. Only after preflight passes, record shipment through the journaled helper;
    for a program it atomically replaces both ROADMAP.md and STATE.md, setting
    the current entry to `Status: shipped` with the exact `Archive:` pointer:

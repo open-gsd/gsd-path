@@ -5280,46 +5280,41 @@ def closed_shell_execution_reason(
     return None
 
 
-def auto_merge_override_flag(argument):
-    """True for --accept-auto-merge, including the abbreviations argparse accepts."""
-    name = argument.lstrip("$").split("=", 1)[0]
-    return len(name) >= len("--ac") and "--accept-auto-merge".startswith(name)
-
-
-def runtime_hotfix_invocation(tokens, script="isolation", subcommand="runtime-hotfix", flag=None):
-    """True when any simple command, prefixed or wrapped, names script.py then subcommand.
-
-    With ``flag``, a later argument of that command must also satisfy it.
-    """
+def operator_only_reason(tokens):
+    """Check operator-only recoveries in simple and wrapped commands."""
     for segment in command_segments(tokens):
-        words = _without_redirections(segment)[0]
-        for index, (token, following) in enumerate(zip(words, [*words[1:], ""])):
-            # shell_tokens keeps the "$" of an ANSI-C quoted word.
-            if following.lstrip("$") != subcommand or (
-                flag is not None and not any(map(flag, words[index + 2:]))
-            ):
+        if any(token.lstrip("$").partition("=")[0] in ("--accept-auto-merge-member", "--accept-auto-merge") for token in segment):
+            return "--accept-auto-merge-member is operator-only — ask the owner to run close-members"
+        for index, (token, following) in enumerate(zip(segment, [*segment[1:], ""])):
+            if following != "runtime-hotfix":
                 continue
             clustered = re.fullmatch(r"-[A-Za-ln-z]*m(.+)", token)
             if clustered:
                 module = clustered.group(1)
             elif any(
                 earlier.startswith("-") and not earlier.startswith("--") and "m" in earlier
-                for earlier in words[:index]
+                for earlier in segment[:index]
             ):
                 module = token
             else:
                 module = None
-            if token == "-" or token.replace("\\", "/").rsplit("/", 1)[-1] == f"{script}.py" or (
-                module is not None and module.rsplit(".", 1)[-1] == script
+            if token == "-" or token.replace("\\", "/").rsplit("/", 1)[-1] == "isolation.py" or (
+                module is not None and module.rsplit(".", 1)[-1] == "isolation"
             ):
-                return True
+                return (
+                    "isolation.py runtime-hotfix records the owner authorization a "
+                    "landing trusts; it is operator-only — request the hotfix from "
+                    "the orchestrator instead of running it"
+                )
         try:
             wrapped = wrapped_command_tokens(segment, expand_parameters=False)
         except ValueError:  # the shape checks below refuse what cannot be unwrapped
             continue
-        if wrapped is not None and runtime_hotfix_invocation(wrapped, script, subcommand, flag):
-            return True
-    return False
+        if wrapped is not None:
+            reason = operator_only_reason(wrapped)
+            if reason:
+                return reason
+    return None
 
 
 def command_denial(command, working_directories, allow_destructive=True):
@@ -5335,26 +5330,9 @@ def command_denial(command, working_directories, allow_destructive=True):
         ):
             return None
         bundled_helper = bundled_helper_invocation(command, tokens, working_directories)
-        # runtime-hotfix is an operator-only recovery (#480): its receipt is
-        # the owner authorization a landing later trusts, so an agent running
-        # the command self-authorizes. Deny by subcommand name regardless of
-        # the script's path.
-        if runtime_hotfix_invocation(tokens):
-            return (
-                "isolation.py runtime-hotfix records the owner authorization a "
-                "landing trusts; it is operator-only — request the hotfix from "
-                "the orchestrator instead of running it"
-            )
-        # The auto-merge override records the owner's approval in the milestone
-        # tag (#629), so an agent running it self-authorizes.
-        if runtime_hotfix_invocation(
-            tokens, "archive_milestone", "integrate", auto_merge_override_flag
-        ):
-            return (
-                "integrate --accept-auto-merge records the owner's approval in the "
-                "milestone tag; it is operator-only — ask the user to run it in "
-                "their own terminal"
-            )
+        reason = operator_only_reason(tokens)
+        if reason:
+            return reason
         destructive = list(destructive_shell_invocations(tokens))
         if destructive and (
             not allow_destructive

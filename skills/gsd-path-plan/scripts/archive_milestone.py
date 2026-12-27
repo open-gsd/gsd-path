@@ -2292,6 +2292,7 @@ def parser() -> argparse.ArgumentParser:
 
     close_members_parser = subparsers.add_parser(
         "close-members",
+        allow_abbrev=False,
         help="after preflight, integrate each locked member in lock order before the ship commit",
     )
     close_members_parser.add_argument("--repo", required=True, type=Path)
@@ -2305,6 +2306,11 @@ def parser() -> argparse.ArgumentParser:
             "default branch outside Path; MEMBER=SHA names the live default-branch tip "
             "to adopt as the landing"
         ),
+    )
+
+    close_members_parser.add_argument(
+        "--accept-auto-merge-member", action="append", default=[], metavar="MEMBER=SHA",
+        help="operator only: accept auto-merge on a member PR at its exact merged landing",
     )
 
     integrate_parser = subparsers.add_parser(
@@ -2415,17 +2421,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif arguments.command == "refresh-origin":
             result = integration.refresh_origin(arguments.repo)
         elif arguments.command == "close-members":
-            adopt: dict[str, str] = {}
-            for item in arguments.adopt_landed_member:
-                name, separator, sha = item.partition("=")
-                if not name or not separator or not re.fullmatch(r"[0-9a-f]{40}", sha):
-                    parser_error = (
-                        f"--adopt-landed-member expects MEMBER=SHA (40-hex), got {item!r}"
-                    )
-                    print(parser_error, file=sys.stderr)
-                    return 2
-                adopt[name] = sha
-            result = integration.close_members(arguments.repo, adopt=adopt or None)
+            approvals: dict[str, dict[str, str]] = {}
+            for option, items in (
+                ("--adopt-landed-member", arguments.adopt_landed_member),
+                ("--accept-auto-merge-member", arguments.accept_auto_merge_member),
+            ):
+                pairs = approvals[option] = {}
+                for item in items:
+                    name, separator, sha = item.partition("=")
+                    if not name or not separator or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                        print(f"{option} expects MEMBER=SHA (40-hex), got {item!r}", file=sys.stderr)
+                        return 2
+                    if name in pairs:
+                        print(f"{option} repeats member {name}", file=sys.stderr)
+                        return 2
+                    pairs[name] = sha
+            result = integration.close_members(
+                arguments.repo, adopt=approvals["--adopt-landed-member"] or None,
+                accept_auto_merge=approvals["--accept-auto-merge-member"] or None,
+            )
         elif arguments.command == "integrate":
             adopt_bound = arguments.adopt_published_bound
             if adopt_bound is not None:

@@ -981,6 +981,7 @@ def require_pull_request_merge_provenance(
     repository: str,
     number: int,
     merge_commit: Optional[str] = None,
+    *,
     accept_auto_merge: bool = False,
 ) -> None:
     if accept_auto_merge and merge_commit is None:
@@ -2734,9 +2735,12 @@ def _member_merge_body(archive_path: str, member: str, reviewed_head: str) -> st
     return f"Archive: {archive_path}\nMember: {member}\nReviewed-HEAD: {reviewed_head}"
 
 
-def member_pull_request_tag_message(tag_name: str, pull_request: str, reviewed_head: str, landing: str) -> str:
+def member_pull_request_tag_message(
+    tag_name: str, pull_request: str, reviewed_head: str, landing: str, *, accepted: bool = False
+) -> str:
+    acceptance = "\nAuto-Merge: accepted" if accepted else ""
     return (f"milestone {tag_name.removeprefix('milestone/')}\n\nMode: pull-request\n"
-            f"Pull-Request: {pull_request}\nReviewed-HEAD: {reviewed_head}\nLanding: {landing}")
+            f"Pull-Request: {pull_request}\nReviewed-HEAD: {reviewed_head}\nLanding: {landing}{acceptance}")
 
 
 def member_adopted_tag_message(tag_name: str, reviewed_head: str, landing: str) -> str:
@@ -2931,7 +2935,10 @@ def integrate_member(coordinator: Path, member: str, archive_path: str, reviewed
     return validate_member_integrated(coordinator, member, archive_path, reviewed_head)
 
 
-def integrate_member_pull_request(coordinator: Path, member: str, archive_path: str, reviewed_head: str) -> dict:
+def integrate_member_pull_request(
+    coordinator: Path, member: str, archive_path: str, reviewed_head: str, *,
+    accept_auto_merge: Optional[str] = None,
+) -> dict:
     """Pull-request member close: open one PR for the bound branch; after a human merge, tag it."""
     checkout, project, bound, subject, tag_name, default = _member_names(coordinator, member, archive_path)
     body = _member_merge_body(archive_path, member, reviewed_head)
@@ -2940,6 +2947,8 @@ def integrate_member_pull_request(coordinator: Path, member: str, archive_path: 
     repository = github_repository(checkout)
     pull = find_pull_request(repository, bound, reviewed_head, default)
     if pull is None or pull["merged_at"] is None:
+        if accept_auto_merge is not None:
+            raise ArchiveError(f"member {member} requires a merged pull request to accept auto-merge")
         if pull is not None and pull["state"] != "open":
             raise ArchiveError(f"member {member} pull request was closed without merging")
         _publish_member_bound(checkout, project, member, bound, reviewed_head)
@@ -2959,14 +2968,20 @@ def integrate_member_pull_request(coordinator: Path, member: str, archive_path: 
     merge = pull["merge_commit_sha"]
     if pull["state"] != "closed" or not isinstance(merge, str):
         raise ArchiveError(f"member {member} pull request merge metadata is invalid")
-    require_pull_request_merge_provenance(repository, pull["number"], merge)
+    if accept_auto_merge is not None and accept_auto_merge != merge:
+        raise ArchiveError(f"member {member} --accept-auto-merge-member must match the PR landing {merge}")
     refresh_origin(checkout)
+    # A prior run may have published the tag before saving the journal.
+    tracking = f"refs/remotes/origin/tags/{tag_name}"
+    contents = run_git(checkout, "for-each-ref", "--format=%(contents)", tracking).stdout
+    accepted = accept_auto_merge is not None or "Auto-Merge: accepted" in contents.splitlines()
+    require_pull_request_merge_provenance(repository, pull["number"], merge, accept_auto_merge=accepted)
     require_pull_request_merge(checkout, merge, reviewed_head, f"origin/{default}")
     pull = update_pull_request_body(
         repository, pull, archive_path, reviewed_head, bound,
         f"{body}\n\n---\n{PR_CREDIT_LINE}", default,
     )
-    message = member_pull_request_tag_message(tag_name, pull["html_url"], reviewed_head, merge)
+    message = member_pull_request_tag_message(tag_name, pull["html_url"], reviewed_head, merge, accepted=accepted)
     tag_object, tag_published = ensure_integration_tag(checkout, tag_name, merge, message)
     if not tag_published:
         _push_member_ref(checkout, project, f"refs/tags/{tag_name}", f"refs/tags/{tag_name}", tag_object, None)
@@ -3059,11 +3074,12 @@ def validate_member_integrated(
         if (pull["state"] != "closed" or pull["merged_at"] is None
                 or pull["merge_commit_sha"] != merge):
             raise ArchiveError(f"member {member} GitHub pull request is not merged at the tagged landing")
-        require_pull_request_merge_provenance(repository, pull["number"], merge)
+        accepted = "Auto-Merge: accepted" in contents.splitlines()
+        require_pull_request_merge_provenance(repository, pull["number"], merge, accept_auto_merge=accepted)
         require_pull_request_merge(checkout, merge, reviewed_head, f"origin/{default}")
         require_annotated_tag(
             checkout, tracking, merge, f"member tag {tag_name}",
-            member_pull_request_tag_message(tag_name, pull["html_url"], reviewed_head, merge),
+            member_pull_request_tag_message(tag_name, pull["html_url"], reviewed_head, merge, accepted=accepted),
         )
     else:
         merge = _find_member_merge(checkout, subject, _member_merge_body(archive_path, member, reviewed_head),
@@ -3142,7 +3158,10 @@ def retire_member(coordinator: Path, member: str, archive_path: str, reviewed_he
     return {"member": member, "retired": bound}
 
 
-def close_members(repo: Path, adopt: Optional[Mapping[str, str]] = None) -> dict:
+def close_members(
+    repo: Path, adopt: Optional[Mapping[str, str]] = None, *,
+    accept_auto_merge: Optional[Mapping[str, str]] = None,
+) -> dict:
     """Close each locked member in lock order before the coordinator ship commit; resumable.
 
     ``adopt`` carries user-approved ``--adopt-landed-member`` recoveries: the
@@ -3179,19 +3198,24 @@ def close_members(repo: Path, adopt: Optional[Mapping[str, str]] = None) -> dict
         rows = {row["name"]: row for row in members.read_member_close(common, archive_name)}
     except members.MembersError as error:
         raise ArchiveError(str(error)) from error
-    if adopt:
+    for option, approvals, required_mode in (
+        ("--adopt-landed-member", adopt, "direct"),
+        ("--accept-auto-merge-member", accept_auto_merge, "pull-request"),
+    ):
+        if not approvals:
+            continue
         locked_names = {entry["name"] for entry in locked}
-        unknown = sorted(set(adopt) - locked_names)
+        unknown = sorted(set(approvals) - locked_names)
         if unknown:
             raise ArchiveError(
-                f"--adopt-landed-member names member(s) not locked in this milestone: {', '.join(unknown)}")
-        for adopted_name in sorted(adopt):
-            mode = modes.get(adopted_name, "default")
+                f"{option} names member(s) not locked in this milestone: {', '.join(unknown)}")
+        for name in sorted(approvals):
+            mode = modes.get(name, "default")
             if mode == "default":
                 mode = state.integration
-            if mode != "direct":
-                raise ArchiveError(
-                    f"--adopt-landed-member names {adopted_name}, which is not a direct-mode member")
+            if mode != required_mode:
+                raise ArchiveError(f"{option} names {name}, which is not a {required_mode}-mode member")
+
     def save() -> None:
         members.write_member_close(common, archive_name, [rows[item["name"]] for item in locked if item["name"] in rows])
 
@@ -3204,7 +3228,10 @@ def close_members(repo: Path, adopt: Optional[Mapping[str, str]] = None) -> dict
                                  "status": "pending", "merge": None, "tag": None}
         if row["reviewed_head"] != heads[name] or row["mode"] != mode:
             raise ArchiveError(f"member-close journal for {name} differs from FINAL.md or MEMBERS.md")
+        acceptance = (accept_auto_merge or {}).get(name)
         if row["status"] == "integrated":
+            if acceptance is not None and acceptance != row["merge"]:
+                raise ArchiveError(f"member {name} acceptance differs from the journaled landing")
             result = validate_member_integrated(project, name, state.archive, heads[name])
             if (result["merge"], result["tag"]) != (row["merge"], row["tag"]):
                 raise ArchiveError(f"member {name} integration differs from its member-close journal")
@@ -3217,7 +3244,8 @@ def close_members(repo: Path, adopt: Optional[Mapping[str, str]] = None) -> dict
             result = integrate_member(project, name, state.archive, heads[name],
                                       adopt=(adopt or {}).get(name))
         else:
-            result = integrate_member_pull_request(project, name, state.archive, heads[name])
+            result = integrate_member_pull_request(
+                project, name, state.archive, heads[name], accept_auto_merge=acceptance)
         if result.get("status") == "awaiting-merge":
             row["pull_request"] = result["pull_request"]
             save()
