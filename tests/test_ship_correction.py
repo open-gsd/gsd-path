@@ -4,7 +4,10 @@ Each test lands real tasks, blocks the final review, and then uses only the
 commands that the router names.
 """
 
+import re
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from unittest import mock
 
@@ -16,6 +19,9 @@ INTENT = ".project/intent/INTENT.md"
 OFFER = "The owner can correct the intent instead"
 REQUESTED = "ship intent corrections requested"
 DECLINED = "ship intent corrections declined"
+OTHER_INTENT = "was not made for the corrected intent that the owner approved"
+OTHER_WORDS = "INTENT.md differs from the text that the owner approved"
+NOT_STAGED = "the staged version differs from the file on disk"
 PUT_OFF = "Put off by C1: the demo test suite is green on the target machine."
 FINDING = "The help text has a spelling error."
 
@@ -25,8 +31,27 @@ class ShipCorrectionTests(CompletionCase):
         super().setUp()
         self.criteria = {"SC1": SC1, "SC2": SC2}
 
+    blocked = None  # The blocked repository is built once, and every test gets a copy.
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls.blocked is not None:
+            cls.blocked.cleanup()
+            cls.blocked = None
+        super().tearDownClass()
+
     def block_ship(self) -> str:
         """Land and review both tasks, then block the final review as SHIP.md says."""
+        cls = type(self)
+        if cls.blocked is None:
+            head = self.build_blocked_ship()
+            cls.blocked = tempfile.TemporaryDirectory()
+            shutil.copytree(self.root, Path(cls.blocked.name) / "repo", symlinks=True)
+            return head
+        shutil.copytree(Path(cls.blocked.name) / "repo", self.root, symlinks=True, dirs_exist_ok=True)
+        return self.head(self.root)
+
+    def build_blocked_ship(self) -> str:
         self.fixture(self.root)
         self.edit(INTENT, ("Surfaces: none", "Lane: quick\nSurfaces: none"))
         self.commit("define: choose the quick lane")
@@ -34,6 +59,15 @@ class ShipCorrectionTests(CompletionCase):
         self.complete_build()
         self.block_final()
         return self.head(self.root)
+
+    def write_review(self, cycle: int, *args, **options) -> str:
+        """After a correction a review names the approved intent that it was made for."""
+        relative = super().write_review(cycle, *args, **options)
+        log = (self.root / ".project/STATE.md").read_text(encoding="utf-8")
+        approved = re.findall(r'corrected intent approved: \{"blob": "([0-9a-f]+)"', log)
+        if approved:
+            self.edit(relative, ("Depth: full\n", f"Depth: full\nApproved intent: {approved[-1]}\n"))
+        return relative
 
     def complete_build(self) -> None:
         self.pass_gate(self.write_review(1, criteria=tuple(self.criteria.items())))
@@ -89,6 +123,20 @@ class ShipCorrectionTests(CompletionCase):
 
     def rebuild(self) -> None:
         """Approve the plan again, repeat the reviews, and return to ship."""
+        self.start_build()
+        self.assertNotEqual(self.driver(self.root, "complete")["status"], "done")
+        self.complete_build()
+        self.assertEqual(self.state(), "ship/active")
+
+    def archive_refusal(self) -> str:
+        """The first archive step that refuses, or an empty text."""
+        for step in (("prepare", "--slug", "demo"), ("render-manifest",), ("preflight",)):
+            result = self.cli(Path(pipeline_state.__file__).with_name("archive_milestone.py"), *step)
+            if result.returncode:
+                return result.stderr
+        return ""
+
+    def start_build(self) -> None:
         self.assertEqual(self.pipeline("route")["route"]["phase"], "plan")
         self.move("plan", "active", "planning started")
         plan = self.cli(HANDOFFS, "plan")
@@ -97,9 +145,6 @@ class ShipCorrectionTests(CompletionCase):
         self.assertEqual([item["wave"] for item in approved["recovery_reviews"]["review_again"]], [1])
         self.move("build", "active", "build started")
         self.commit("build: start corrected milestone")
-        self.assertNotEqual(self.driver(self.root, "complete")["status"], "done")
-        self.complete_build()
-        self.assertEqual(self.state(), "ship/active")
 
     def ship(self) -> None:
         """No final review is left over: the archive needs a fresh one."""
@@ -204,11 +249,116 @@ class ShipCorrectionTests(CompletionCase):
         self.enter()
         self.correct("Put SC2 off.")
         (self.root / INTENT).write_bytes(intent)
+        self.refuse_move("plan", "active", "planning started", OTHER_WORDS)
+
+    def test_review_of_the_old_intent_never_counts(self) -> None:
+        self.block_ship()
+        backup = Path(self.enter()["path"])
+        self.correct(f"I accept this finding, it is cosmetic: {FINDING}")
+        self.start_build()
+        name = "wave-1.cycle1.md"
+        (self.root / ".project/review").mkdir(exist_ok=True)
+        shutil.copyfile(backup / name, self.root / ".project/review" / name)
+        gate = self.gate(f".project/review/{name}")
+        self.assertNotEqual(gate.returncode, 0)
+        self.assertIn(OTHER_INTENT, gate.stderr)
+        self.commit("build: put the old review back")
+        self.assertNotEqual(self.driver(self.root, "complete")["status"], "done")
+        self.assertEqual(self.state(), "build/active")
+        # The archive asks again, also when STATE.md came to ship in another way.
+        self.edit(".project/STATE.md", ("phase: build", "phase: ship"))
+        self.commit("ship: skip the gate")
+        self.final_reviews()
+        self.assertIn(OTHER_INTENT, self.archive_refusal())
+
+    def test_driver_reviews_the_corrected_intent(self) -> None:
+        self.block_ship()
+        self.enter()
+        self.correct("I accept this spelling mistake.")
+        self.start_build()
+        receipt = self.review(self.root, "--wait", "60")
+        self.assertEqual(receipt["status"], "pass", receipt)
+        self.assertEqual(self.driver(self.root, "complete")["status"], "done")
+
+    def test_words_of_the_owner_are_kept_at_the_approval(self) -> None:
+        self.block_ship()
+        self.enter()
+        self.move("ship", "blocked", DECLINED)
+        self.enter()
+        self.correct("I accept this spelling mistake.")
+        approved = (self.root / INTENT).read_bytes()
+        other = approved.replace(b"I accept this spelling mistake.", b"Completely different words.")
+        self.assertNotEqual(other, approved)
+
+        def with_other_words(check) -> None:
+            (self.root / INTENT).write_bytes(other)
+            check()
+            (self.root / INTENT).write_bytes(approved)
+
+        with_other_words(lambda: self.refuse_move("plan", "active", "planning started", OTHER_WORDS))
         self.move("plan", "active", "planning started")
-        result = self.cli(Path(pipeline_state.__file__), "approve", "--kind", "plan",
-                          "--expected-head", self.head(self.root))
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("nothing is corrected", result.stderr)
+
+        def approve() -> None:
+            result = self.cli(Path(pipeline_state.__file__), "approve", "--kind", "plan",
+                              "--expected-head", self.head(self.root))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(OTHER_WORDS, result.stderr)
+
+        with_other_words(approve)
+        self.pipeline("approve", "--kind", "plan", "--expected-head", self.head(self.root))
+        with_other_words(lambda: self.refuse_move("build", "active", "build started", OTHER_WORDS))
+        self.move("build", "active", "build started")
+        self.commit("build: start corrected milestone")
+        self.complete_build()
+        self.final_reviews()
+
+        def finish() -> None:
+            self.assertIn(OTHER_WORDS, self.cli(HANDOFFS, "final").stderr)
+            self.assertIn(OTHER_WORDS, self.archive_refusal())
+
+        with_other_words(finish)
+        self.assertEqual(self.cli(HANDOFFS, "final").returncode, 0)
+
+    def test_other_words_need_a_new_approval_in_define(self) -> None:
+        self.block_ship()
+        self.enter()
+        self.correct("I accept this spelling mistake.")
+        first = build_recovery.require_approved_intent(self.root)
+        self.move("plan", "active", "planning started")
+        self.move("define", "active", "plan intent corrections requested")
+        self.edit(INTENT, ("I accept this spelling mistake.", "I accept this one mistake."))
+        self.move("define", "done", "milestone intent approved")
+        self.assertNotEqual(build_recovery.require_approved_intent(self.root), first)
+        self.move("plan", "active", "planning started")
+
+    def test_staged_only_work_stops_the_entry(self) -> None:
+        head = self.block_ship()
+        final = self.root / ".project/review/FINAL.md"
+        plain = final.read_bytes()
+        final.write_bytes(plain + b"\nA staged note.\n")
+        run_git(self.root, "add", ".project/review/FINAL.md")
+        index = run_git(self.root, "write-tree").stdout
+        final.write_bytes(plain)
+        self.refuse_move("define", "active", REQUESTED, NOT_STAGED)
+        self.assertEqual(run_git(self.root, "write-tree").stdout, index)
+        self.assertEqual((self.head(self.root), final.read_bytes()), (head, plain))
+
+    def test_declined_staged_draft_leaves_nothing_behind(self) -> None:
+        self.block_ship()
+        self.enter()
+        before = run_git(self.root, "write-tree").stdout
+        self.edit(INTENT, (SC2, PUT_OFF))
+        run_git(self.root, "add", INTENT)
+        staged = run_git(self.root, "write-tree").stdout
+        kept = self.edit(INTENT, (PUT_OFF, "Another draft.")).read_bytes()
+        self.refuse_move("ship", "blocked", DECLINED, NOT_STAGED)
+        self.assertEqual(run_git(self.root, "write-tree").stdout, staged)
+        self.assertEqual((self.root / INTENT).read_bytes(), kept)
+        run_git(self.root, "add", INTENT)
+        self.move("ship", "blocked", DECLINED)
+        self.assertEqual(run_git(self.root, "write-tree").stdout, before)
+        self.assertEqual(run_git(self.root, "status", "--porcelain", "--", INTENT).stdout, "")
+        self.enter()
 
     def test_second_correction_keeps_the_first(self) -> None:
         self.block_ship()

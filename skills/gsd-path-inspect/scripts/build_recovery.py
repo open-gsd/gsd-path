@@ -26,6 +26,7 @@ SHIP_OFFER = (
 )
 MARKER = "build recovery: "
 RENEWAL = "owner renewed plan repair: "
+APPROVED = "corrected intent approved: "
 RECOVERY_KEYS = frozenset({"base", "branch", "kind", "source"})
 
 
@@ -165,6 +166,72 @@ def _record(event: str) -> dict:
         return _parse_recovery_record(json.loads(event[len(MARKER):]))
     except ValueError as error:
         raise runtime().PipelineStateError("invalid build recovery record") from error
+
+
+def approved_intent(text: str, branch: str | None) -> str | None:
+    """The Git blob of INTENT.md that the owner approved in the last correction of this milestone, or None."""
+    approved = earlier = None
+    correcting = False
+    for phase, event in _events(text):
+        if event.startswith(MARKER):
+            earlier = approved
+            correcting = _record(event)["source"] == "ship"
+        elif event.startswith(APPROVED):
+            try:
+                record = json.loads(event[len(APPROVED):])
+                blob = record["blob"]
+                if not re.fullmatch(r"[0-9a-f]{40,64}", blob):
+                    raise ValueError
+            except (ValueError, KeyError, TypeError) as error:
+                raise runtime().PipelineStateError("invalid record of the approved intent") from error
+            approved = blob if record.get("branch") == branch else None
+            correcting = False
+        elif correcting and (phase, event) == ("ship", SHIP_DECLINED_EVENT):
+            approved, correcting = earlier, False
+        elif phase == "roadmap" and event.startswith("milestone abandoned: "):
+            approved = None
+    return approved
+
+
+def _same_text(repo: Path, blob: str, path: Path) -> bool:
+    """Whether a file still holds the approved text; only the numbering of old Corrections may differ (#551)."""
+    state = runtime()
+    git = state._run_git
+    if git(repo, "hash-object", "--no-filters", "--", str(path)).stdout.strip() == blob:
+        return True
+    kept = git(repo, "cat-file", "blob", blob, check=False)
+    return kept.returncode == 0 and state._common.intent_unchanged(
+        kept.stdout, state._read_real_file(path, "INTENT.md"))
+
+
+def record_approval(repo: Path, recovery: dict, text: str, branch: str) -> str | None:
+    """Keep the words that the owner approves now: the Log event for a changed intent, or None."""
+    state = runtime()
+    path = repo / ".project/intent/INTENT.md"
+    current = state._read_real_file(path, "INTENT.md")
+    approved = approved_intent(text, branch)
+    if approved:
+        unchanged = _same_text(repo, approved, path)
+    else:
+        before = checkpoint_runtime()._git_text_at(repo, recovery["base"], ".project/intent/INTENT.md")
+        unchanged = before is not None and _intent_matches(repo, recovery, before, current)
+    if unchanged:
+        return None
+    blob = state._run_git(repo, "hash-object", "-w", "--no-filters", "--", str(path)).stdout.strip()
+    return APPROVED + json.dumps({"blob": blob, "branch": branch}, sort_keys=True)
+
+
+def require_approved_intent(repo: Path, path: Path | None = None) -> str | None:
+    """INTENT.md must hold the words that the owner approved; returns their record, None without a correction."""
+    state = runtime()
+    current, text, _ = state.load_state(repo)
+    approved = approved_intent(text, current.branch)
+    path = path or repo / ".project/intent/INTENT.md"
+    if approved and not _same_text(repo, approved, path):
+        raise state.PipelineStateError(
+            "INTENT.md differs from the text that the owner approved. Put that text back from "
+            f"`git cat-file blob {approved}`, or return to Define and ask the owner to approve the new text")
+    return approved
 
 
 def _cause(text: str) -> str:
@@ -532,6 +599,15 @@ def decline(repo: Path, recovery: dict | None) -> None:
     if unexpected:
         raise state.PipelineStateError(
             "undo or move these changes before declining the correction: " + ", ".join(unexpected))
+    checkpoint_runtime().require_plain_index(repo)
+    # The draft is kept first; then the index and the files go back to the blocked ship.
+    if state._run_git(repo, "diff", "--name-only", base, "--", intent).stdout:
+        draft = state._read_real_file(repo / intent, "INTENT.md")
+        copies = (backup.parent / f"declined-intent-{number}.md" for number in range(1, 1000))
+        copy = next(path for path in copies if not path.exists() or path.read_text(encoding="utf-8") == draft)
+        backup.parent.mkdir(exist_ok=True)
+        state._atomic_write(copy, draft)
+    state._run_git(repo, "read-tree", "HEAD")
     if backup.exists():
         validate_review_backup(repo, recovery, backup)
         if reviews.exists():
@@ -541,13 +617,7 @@ def decline(repo: Path, recovery: dict | None) -> None:
             reviews.rmdir()
         backup.rename(reviews)
     validate_review_backup(repo, recovery, reviews)
-    draft = state._read_real_file(repo / intent, "INTENT.md")
-    if state._run_git(repo, "diff", "--name-only", base, "--", intent).stdout:
-        copies = (backup.parent / f"declined-intent-{number}.md" for number in range(1, 1000))
-        copy = next(path for path in copies if not path.exists() or path.read_text(encoding="utf-8") == draft)
-        backup.parent.mkdir(exist_ok=True)
-        state._atomic_write(copy, draft)
-        state._run_git(repo, "restore", f"--source={base}", "--worktree", "--", intent)
+    state._run_git(repo, "restore", f"--source={base}", "--worktree", "--", intent)
 
 
 def records_root(repo: Path) -> Path:
@@ -657,11 +727,11 @@ def _intent_matches(repo: Path, recovery: dict, approved: str, current: str) -> 
 def validate_plan(repo: Path) -> None:
     state = runtime()
     recovery = context(repo)
+    require_approved_intent(repo)
     if not recovery or not recovery["active"]:
         return
     if not review_backup(repo, recovery).is_dir():
         raise state.PipelineStateError("run prepare-build-recovery before planning")
-    require_correction(repo, recovery)
     validate_review_backup(repo, recovery, review_backup(repo, recovery))
     source = checkpoint_runtime()._task_contracts_at(repo, recovery["base"], ".project/tasks")
     current = settled_tasks(repo)
@@ -756,8 +826,10 @@ def restore_unchanged_reviews(repo: Path) -> dict | None:
             content = path.read_text(encoding="utf-8")
             if not destination.exists() or runtime()._read_real_file(destination, destination.name) != content:
                 runtime()._atomic_write(destination, content)
+    approved = require_approved_intent(repo)
     return {"restored": sorted(waves - reasons.keys()),
-            "review_again": [{"wave": wave, "reason": reasons[wave]} for wave in sorted(reasons)]}
+            "review_again": [{"wave": wave, "reason": reasons[wave]} for wave in sorted(reasons)],
+            **({"approved_intent": approved} if approved else {})}
 
 
 def inventory_checkpoint(repo: Path, head: str) -> bool:

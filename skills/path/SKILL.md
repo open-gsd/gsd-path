@@ -142,33 +142,51 @@ GitHub repository and no owned `.project/STATE.md` is active for that request.
 ### Existing state without a repository
 
 Enter this transaction only when `route` returns `bind-initial` with mode
-`adopt-repository`: STATE.md exists and is unbound, the history has no commit
-or only commits of Path's own files, the folder holds no other work, and there
-is no origin, or an empty one. Say `route.offer` first. The folder stays the
-project; there is no second checkout.
+`adopt-repository`: STATE.md exists and is unbound, every file in the folder and
+in every commit is one that Path itself writes, and there is no origin, or an
+empty one. Say `route.offer` first. The folder stays the project; there is no
+second checkout.
 
 1. Obtain the GitHub owner, repository name, and visibility; do not infer them.
    Run `bootstrap_repository.py adopt-preview --folder <absolute-root> --owner
    <owner> --repo <name> --visibility <visibility>`, with `--description` when
-   given. It changes nothing.
-2. Present **Outcome** as the preview, **Review** with the GitHub URL, the
-   visibility, the branch, and every path in `files`: these installed Path files
-   become the first commit and are published. Existing Path commits are pushed as they are.
-   **Next** offers `Create repository and keep this state (recommended)`, or
+   given. It builds the commit outside the folder and changes nothing.
+2. Present **Outcome** as the preview. Present **Review** in plain words, from
+   the returned fields and without leaving one out:
+   - What is created: with `create: true`, a new GitHub repository
+     `<owner>/<repo>` with its visibility. With `create: false`, nothing; the
+     existing empty repository at `address` is used.
+   - What goes online: every path in `files` with its size, and every entry of
+     `commits` with its author and message. The author's name and email go
+     online too. A path that only an earlier commit holds is listed as well.
+     Point out a large file or a name that looks like a password or key.
+   - What stays on this computer: files that `files` does not name, such as an
+     uncommitted STATE.md.
+   - The branch `default_branch` that receives the commit, and the milestone
+     branch `branch` that work continues on.
+   **Next** offers `Publish exactly this (recommended)`, or
    `Resume verified repository transaction (recommended)` for `mode: resume`,
    then `Change details` and `Cancel`.
 3. Only after approval, run `adopt` with the same arguments plus `--approval
    <approval value of that preview>` and `--repository-template` with the bundled
-   `templates/repository.md`. The helper journals the approval in the Git
-   directory, creates the empty repository, pushes the default branch without
-   force, creates the milestone branch at that commit, writes REPOSITORY.md, and binds
-   STATE.md through its transition. It never overwrites content on GitHub.
-   After an interruption, preview again and resume.
-4. Rerun `route`. Do not run `bind-initial` as well.
+   `templates/repository.md`. The approval stands for that one commit. The
+   helper creates the repository when `create` is true, pushes that commit by
+   its id to the approved address, creates the milestone branch at it, writes
+   REPOSITORY.md, and records the branch in STATE.md. It never overwrites
+   content on GitHub and never replaces what is staged.
+4. When it refuses or was interrupted, run `adopt-preview` again. `mode: resume`
+   means that nothing changed, or that the approved commit is already online;
+   run `adopt` with the same approval. `mode: create` means that something
+   changed: show the new preview and ask again. Never reuse the old approval. A
+   repository that appeared since the preview is not yours to use without a new
+   approval, also when it is empty.
+5. Rerun `route`. The branch is set now, so the ordinary binding is not needed.
 
-Mode `publish-first` means that the folder or its history holds the owner's own
-work. Do not run the transaction. Say `route.offer`, which names the other way,
-and wait. `bind-initial` without a mode is the ordinary binding below.
+Mode `publish-first` means that the folder or one of its commits holds a file
+that Path did not write. Do not run the transaction. Say `route.offer`, which
+names the file and the other way, and wait. Tell the owner that a push also
+publishes files that a later commit removed. `bind-initial` without a mode is
+the ordinary binding below.
 
 Never apply the new-folder transaction to an existing repository. The router binds an
 existing repository with `pipeline_git.py bind-initial`; build never creates or

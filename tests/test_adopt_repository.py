@@ -8,6 +8,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -79,6 +80,11 @@ FAKE_GH = textwrap.dedent(
             raise SystemExit(1)
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare(args[2]))], check=True)
         (bare(args[2]) / "visibility").write_text(args[3][2:])
+        if os.environ.get("FAKE_GH_TOUCH"):  # the owner saves a file in the same moment
+            Path(os.environ["FAKE_GH_TOUCH"]).write_bytes(b"# replaced\\n")
+        if os.environ.get("FAKE_GH_RACE"):  # somebody else was faster
+            print("name already exists", file=sys.stderr)
+            raise SystemExit(1)
         raise SystemExit(0)
     if args[:2] == ["repo", "view"]:
         path = bare(args[2]) if bare(args[2]).is_dir() else Path(args[2]).resolve()
@@ -126,8 +132,11 @@ class AdoptRepositoryTests(unittest.TestCase):
                 if path.is_file() and ".git" not in path.relative_to(self.folder).parts}
 
     def git_state(self) -> str:
+        if not (self.folder / ".git").exists():
+            return "no Git directory"
         return run_git(self.folder, "status", "--porcelain", "--untracked-files=all").stdout + run_git(
-            self.folder, "for-each-ref").stdout + (self.folder / ".git/config").read_text(encoding="utf-8")
+            self.folder, "for-each-ref").stdout + run_git(self.folder, "ls-files", "-s").stdout + (
+            self.folder / ".git/HEAD").read_text(encoding="utf-8") + (self.folder / ".git/config").read_text(encoding="utf-8")
 
     def remote(self, name: str = "acme/demo") -> Path:
         """A repository that exists on the forge, without content."""
@@ -194,7 +203,6 @@ class AdoptRepositoryTests(unittest.TestCase):
         self.assertEqual(run_git(self.folder, "ls-remote", "origin").stdout,
                          f"{base}\tHEAD\n{base}\trefs/heads/main\n")
         self.assertFalse((self.folder / ".git" / pipeline_state.TAKEOVER_JOURNAL_NAME).exists())
-        self.assertFalse((self.folder / ".git/gsd-path-adopt.index").exists())
         route = self.route()
         self.assertEqual((route["action"], route["phase"]), ("run-phase", "define"))
         self.assertNotIn("offer", route)
@@ -219,8 +227,12 @@ class AdoptRepositoryTests(unittest.TestCase):
         self.assertEqual((self.files(), self.git_state()), (before, git_before))
         self.assertEqual(preview["mode"], "create")
         installed = sorted(set(before) - {".project/STATE.md"})
-        self.assertEqual(sorted(preview["files"]), installed)
+        self.assertEqual(preview["files"], {name: len(before[name]) for name in installed})
+        self.assertEqual((preview["create"], preview["address"], preview["repo"]), (True, None, "demo"))
+        self.assertEqual(preview["commits"], [{"commit": preview["commit"], "author": "Owner <owner@example.invalid>",
+                                               "message": "router: start the repository"}])
         result = self.adopt(preview["approval"])
+        self.assertEqual(result["base"], preview["commit"])
         self.assertEqual(run_git(self.folder, "ls-tree", "-r", "--name-only", result["base"]).stdout.split(), installed)
         self.assertEqual(run_git(self.folder, "status", "--porcelain", "--untracked-files=all").stdout.splitlines(),
                          ["?? .project/REPOSITORY.md", "?? .project/STATE.md"])
@@ -243,7 +255,7 @@ class AdoptRepositoryTests(unittest.TestCase):
         self.write(".project/STATE.md", STATE + "- 2026-12-03 — define — one more answer\n")
         before = self.files()
         preview = self.preview()
-        self.assertEqual((preview["base"], preview["files"]), (commit, {}))
+        self.assertEqual((preview["commit"], preview["files"]), (commit, {".project/STATE.md": len(STATE.encode("utf-8"))}))
         self.assertEqual(self.adopt(preview["approval"])["base"], commit)
         self.assert_adopted(before, commit)
 
@@ -255,11 +267,11 @@ class AdoptRepositoryTests(unittest.TestCase):
         self.assertEqual((route["action"], route["mode"]), ("bind-initial", "publish-first"))
         self.assertIn("src/app.py", route["offer"])
         self.assertIn("push the default branch", route["offer"])
-        self.refused("holds work of the owner (src/app.py)")
+        self.refused("holds work that is not Path's own (src/app.py)")
         # A file that a later commit removed is still work in the history.
         run_git(self.folder, "rm", "-q", "src/app.py")
         run_git(self.folder, "commit", "-qm", "remove it")
-        self.refused("holds work of the owner (src/app.py)")
+        self.refused("holds work that is not Path's own (src/app.py)")
         # The named way works with the ordinary binding.
         run_git(self.folder, "remote", "add", "origin", str(self.remote()))
         run_git(self.folder, "push", "-q", "origin", "main")
@@ -273,24 +285,25 @@ class AdoptRepositoryTests(unittest.TestCase):
             self.folder, route["branch"], "origin/main", base)["status"], "bound")
 
     def test_uncommitted_work_is_never_taken_over(self) -> None:
-        for name in ("notes.txt", ".env", "skills/gsd-path/SKILL.md", ".claude/settings.json"):
+        for name in ("notes.txt", ".env", "skills/gsd-path/SKILL.md", ".claude/settings.json", ".project/notes.txt",
+                     ".gsd-path/notes.txt", ".claude/skills/gsd-path/key.pem", ".mine/skills/gsd-path/SKILL.md"):
             with self.subTest(name=name):
                 self.write(name, '{"hooks": {}, "env": {}}')
                 self.assertEqual(self.route()["mode"], "publish-first")
-                self.refused(f"holds work of the owner ({name})")
+                self.refused(f"holds work that is not Path's own ({name})")
                 (self.folder / name).unlink()
         # The installer keeps the owner's own text in these files, so a name alone proves nothing.
         for name, text in {"AGENTS.md": AGENTS + "\nMy own rule.\n", "WORKFLOW.md": "# How we work\n",
                            ".claude/CLAUDE.md": install.CLAUDE_BRIDGE + "My own rule.\n"}.items():
             with self.subTest(name=name):
                 self.write(name, text)
-                self.refused(f"holds work of the owner ({name})")
+                self.refused(f"holds work that is not Path's own ({name})")
                 (self.folder / name).unlink()
         run_git(self.folder, "commit", "-q", "--allow-empty", "-m", "empty")
         self.write("staged.txt", "mine")
         run_git(self.folder, "add", "staged.txt")
         (self.folder / "staged.txt").unlink()
-        self.refused("holds work of the owner (staged.txt)")
+        self.refused("holds work that is not Path's own (staged.txt)")
 
     def test_work_on_another_branch_is_work_of_the_owner(self) -> None:
         run_git(self.folder, "switch", "-q", "-c", "side")
@@ -299,7 +312,7 @@ class AdoptRepositoryTests(unittest.TestCase):
         run_git(self.folder, "commit", "-qm", "side work")
         run_git(self.folder, "switch", "-q", "--orphan", "fresh")
         self.assertFalse((self.folder / "side.txt").exists())
-        self.refused("holds work of the owner (side.txt)")
+        self.refused("holds work that is not Path's own (side.txt)")
 
     def test_empty_origin_is_used(self) -> None:
         run_git(self.folder, "remote", "add", "origin", str(self.remote()))
@@ -317,7 +330,7 @@ class AdoptRepositoryTests(unittest.TestCase):
         self.fill(remote)
         run_git(self.folder, "remote", "add", "origin", str(remote))
         self.assertEqual(set(self.route()) & {"mode", "offer"}, set())
-        self.refused("use pipeline_git.py bind-initial")
+        self.refused("Run `git fetch origin`, then the router again")
 
     def test_unreadable_origin_proves_nothing(self) -> None:
         run_git(self.folder, "remote", "add", "origin", str(self.forge / "absent.git"))
@@ -327,7 +340,7 @@ class AdoptRepositoryTests(unittest.TestCase):
     def test_name_already_taken(self) -> None:
         theirs = self.fill(self.remote())
         self.assertEqual(self.route()["mode"], "adopt-repository")
-        self.refused("acme/demo already exists; choose another name")
+        self.refused("acme/demo already exists and has content; choose another name")
         self.assertEqual(run_git(self.forge / "acme/demo.git", "rev-parse", "main").stdout.strip(), theirs)
 
     def test_name_taken_after_the_approval_is_not_overwritten(self) -> None:
@@ -341,7 +354,7 @@ class AdoptRepositoryTests(unittest.TestCase):
         with mock.patch.object(bootstrap_repository, "first_commit", side_effect=taken):
             code, _, err = self.call("adopt", "--approval", approval)
         self.assertEqual(code, 1)
-        self.assertIn("nothing was overwritten", err)
+        self.assertIn("already exists and has content", err)
         self.assertEqual(run_git(self.forge / "acme/demo.git", "rev-parse", "main").stdout.strip(), self.theirs)
         self.assertIn("branch: null", (self.folder / ".project/STATE.md").read_text(encoding="utf-8"))
 
@@ -351,35 +364,215 @@ class AdoptRepositoryTests(unittest.TestCase):
         approval = self.preview()["approval"]
         self.write("AGENTS.md", AGENTS.replace("# AGENTS.md", "# AGENTS.md, newer"))
         self.refused("differs from the approved preview", "--approval", approval)
+        self.write("AGENTS.md", AGENTS)
+        self.write(".project/STATE.md", STATE.replace("project: demo", "project: other"))
+        self.refused("differs from the approved preview", "--approval", approval)
+        self.write(".project/STATE.md", STATE)
+        run_git(self.folder, "add", "AGENTS.md")
+        self.refused("differs from the approved preview", "--approval", approval)
+        run_git(self.folder, "reset", "-q")
+        run_git(self.folder, "symbolic-ref", "HEAD", "refs/heads/development")
+        self.refused("differs from the approved preview", "--approval", approval)
 
     def test_file_changed_after_an_interruption_needs_a_new_preview(self) -> None:
         self.write("AGENTS.md", AGENTS)
         approval = self.preview()["approval"]
-        with mock.patch.object(bootstrap_repository, "first_commit", side_effect=KeyboardInterrupt):
+        with mock.patch.object(bootstrap_repository, "publish_commit", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 self.call("adopt", "--approval", approval)
         self.write("AGENTS.md", AGENTS + "\nA private note.\n")
+        self.refused("holds work that is not Path's own (AGENTS.md)", "--approval", approval)
+        self.assertEqual(self.route()["mode"], "publish-first")
+        self.assertEqual(self.published(), "")
+        self.write("AGENTS.md", AGENTS)
+        self.assertEqual(self.adopt(approval)["status"], "complete")
+
+    def published(self, name: str = "acme/demo") -> str:
+        return run_git(self.forge / f"{name}.git", "for-each-ref").stdout
+
+    def test_refused_push_then_changes_need_a_new_approval(self) -> None:
+        self.write(".gsd-path/status_runtime.py", "# approved\n")
+        run_git(self.folder, "remote", "add", "origin", str(self.remote()))
+        hook = self.forge / "acme/demo.git/hooks/pre-receive"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_bytes(b"#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        approval = self.preview()["approval"]
         code, _, err = self.call("adopt", "--approval", approval)
         self.assertEqual(code, 1)
-        self.assertIn("a file changed after the approved preview", err)
+        self.assertIn("push the default branch failed", err)
+        hook.unlink()
+        self.write(".gsd-path/status_runtime.py", "# changed\n")
+        self.refused("differs from the approved preview", "--approval", approval)
+        self.write("work.txt", "mine")
+        self.refused("holds work that is not Path's own (work.txt)", "--approval", approval)
+        self.assertEqual(self.published(), "")
+        (self.folder / "work.txt").unlink()
+        before = self.files()
+        result = self.adopt()
+        self.assertEqual(run_git(self.folder, "show", "origin/main:.gsd-path/status_runtime.py").stdout, "# changed\n")
+        self.assert_adopted(before, result["base"])
+
+    def test_file_changed_while_the_commit_is_built_is_not_published(self) -> None:
+        self.write(".gsd-path/status_runtime.py", "# approved\n")
+        approval = self.preview()["approval"]
+        real = bootstrap_repository.first_commit
+
+        def change(*args):
+            self.write(".gsd-path/status_runtime.py", "# replaced\n")
+            return real(*args)
+
+        with mock.patch.object(bootstrap_repository, "first_commit", side_effect=change):
+            code, _, err = self.call("adopt", "--approval", approval)
+        self.assertEqual(code, 1)
+        self.assertIn("differs from the approved preview", err)
         self.assertEqual(list(self.forge.rglob("*.git")), [])
+
+    def test_file_changed_after_the_creation_is_not_published(self) -> None:
+        self.write(".gsd-path/status_runtime.py", "# approved\n")
+        approval = self.preview()["approval"]
+        with mock.patch.dict(os.environ, {"FAKE_GH_TOUCH": str(self.folder / ".gsd-path/status_runtime.py")}):
+            code, _, err = self.call("adopt", "--approval", approval)
+        self.assertEqual(code, 1)
+        self.assertIn("the folder changed after the approval, so nothing was pushed", err)
+        self.assertEqual(self.published(), "")
+        # The repository exists now, and the next approval names it.
+        preview = self.preview()
+        self.assertEqual((preview["mode"], preview["create"]), ("create", False))
+        self.assertEqual(self.adopt(preview["approval"])["base"], preview["commit"])
+
+    def test_private_file_in_an_earlier_commit_is_refused(self) -> None:
+        self.write(".project/private-notes.txt", "secret")
+        run_git(self.folder, "add", ".")
+        run_git(self.folder, "commit", "-qm", "state and notes")
+        run_git(self.folder, "rm", "-q", ".project/private-notes.txt")
+        run_git(self.folder, "commit", "-qm", "remove the notes")
         self.assertEqual(self.route()["mode"], "publish-first")
+        self.refused("holds work that is not Path's own (.project/private-notes.txt)")
+
+    def test_preview_names_every_commit_and_every_path_in_it(self) -> None:
+        self.write(".project/research/RESEARCH.md", "# Research\n")
+        run_git(self.folder, "add", ".")
+        run_git(self.folder, "commit", "-qm", "router: record the state", "-m", "with a body")
+        run_git(self.folder, "rm", "-q", ".project/research/RESEARCH.md")
+        run_git(self.folder, "commit", "-qm", "router: drop the research")
+        preview = self.preview()
+        self.assertEqual([item["message"] for item in preview["commits"]],
+                         ["router: drop the research", "router: record the state\n\nwith a body"])
+        self.assertEqual(sorted(preview["files"]), [".project/STATE.md", ".project/research/RESEARCH.md"])
+
+    def test_push_address_that_leads_elsewhere_is_refused(self) -> None:
+        approved, other = self.remote(), self.remote("acme/other")
+        run_git(self.folder, "remote", "add", "origin", str(approved))
+        approval = self.preview()["approval"]
+        settings = {
+            "pushurl": ("remote.origin.pushurl", str(other)),
+            "insteadOf": (f"url.{other}.insteadOf", str(approved)),
+            "pushInsteadOf": (f"url.{other}.pushInsteadOf", str(approved)),
+        }
+        for name, (key, value) in settings.items():
+            with self.subTest(name=name):
+                run_git(self.folder, "config", key, value)
+                self.refused("the Git settings lead from")
+                self.refused("the Git settings lead from", "--approval", approval)
+                run_git(self.folder, "config", "--unset", key)
+        self.assertEqual((self.published(), self.published("acme/other")), ("", ""))
+        self.assertEqual(self.adopt(approval)["status"], "complete")
+        self.assertEqual(self.published("acme/other"), "")
+
+    def test_same_repository_by_ssh_is_the_same_place(self) -> None:
+        run_git(self.folder, "config", "url.git@github.com:.insteadOf", "https://github.com/")
+        bootstrap_repository.require_direct_address(self.folder, "https://github.com/acme/demo")
+        run_git(self.folder, "config", "url.git@github.com:other/.insteadOf", "https://github.com/acme/")
+        with self.assertRaisesRegex(bootstrap_repository.BootstrapError, "to git@github.com:other/demo"):
+            bootstrap_repository.require_direct_address(self.folder, "https://github.com/acme/demo")
+
+    def test_staged_version_that_differs_from_the_file_is_kept(self) -> None:
+        self.write(".gsd-path/status_runtime.py", "# staged\n")
+        run_git(self.folder, "add", ".gsd-path/status_runtime.py")
+        self.write(".gsd-path/status_runtime.py", "# working\n")
+        self.refused("stage or unstage it first: .gsd-path/status_runtime.py")
+        run_git(self.folder, "add", ".gsd-path/status_runtime.py", ".project/STATE.md")
+        self.adopt()
+        self.assertEqual(run_git(self.folder, "show", ":.gsd-path/status_runtime.py").stdout, "# working\n")
+        self.assertEqual(run_git(self.folder, "show", ":.project/STATE.md").stdout, STATE)
+
+    def test_version_staged_after_the_push_is_kept(self) -> None:
+        self.write(".gsd-path/status_runtime.py", "# approved\n")
+        approval = self.preview()["approval"]
+        with mock.patch.object(bootstrap_repository, "bind_adopted", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.call("adopt", "--approval", approval)
+        self.write(".gsd-path/status_runtime.py", "# staged later\n")
+        run_git(self.folder, "add", ".gsd-path/status_runtime.py")
+        self.assertEqual(self.preview()["mode"], "resume")
+        self.adopt(approval)
+        self.assertEqual(run_git(self.folder, "show", ":.gsd-path/status_runtime.py").stdout, "# staged later\n")
+        self.assertEqual(run_git(self.folder, "show", "HEAD:.gsd-path/status_runtime.py").stdout, "# approved\n")
+
+    def test_repository_made_by_somebody_else_is_not_ours(self) -> None:
+        approval = self.preview()["approval"]
+        before = self.files(), self.git_state()
+        with mock.patch.dict(os.environ, {"FAKE_GH_RACE": "1"}):
+            code, _, err = self.call("adopt", "--approval", approval)
+        self.assertEqual(code, 1)
+        self.assertIn("name already exists", err)
+        self.assertEqual((self.files(), self.git_state()), before)
+        self.assertEqual(self.published(), "")
+        self.refused("differs from the approved preview", "--approval", approval)
+        preview = self.preview()
+        self.assertEqual((preview["create"], Path(preview["address"]).name), (False, "demo.git"))
+        self.assertEqual(self.adopt(preview["approval"])["status"], "complete")
 
     def test_refused_creation_lets_the_owner_choose_again(self) -> None:
         approval = self.preview()["approval"]
         with mock.patch.dict(os.environ, {"FAKE_GH_DENY": "1"}):
-            code, _, err = self.call("adopt", "--approval", approval)
-        self.assertEqual(code, 1)
-        self.assertIn("permission denied", err)
+            self.refused("permission denied", "--approval", approval)
         self.assertEqual(self.preview()["mode"], "create")
+
+    def test_refused_creation_without_git_leaves_the_folder_alone(self) -> None:
+        self.folder = self.folder.with_name("plain")
+        self.write(".project/STATE.md", STATE)
+        approval = self.preview()["approval"]
+        with mock.patch.dict(os.environ, {"FAKE_GH_DENY": "1"}):
+            self.refused("permission denied", "--approval", approval)
+        self.assertFalse((self.folder / ".git").exists())
+        # The owner starts a repository of their own; the old approval does not move its branch.
+        run_git(self.folder, "init", "-q", "-b", "development")
+        run_git(self.folder, "commit", "-q", "--allow-empty", "-m", "start")
+        run_git(self.folder, "add", ".project/STATE.md")
+        self.refused("differs from the approved preview", "--approval", approval)
+        self.assertEqual(run_git(self.folder, "branch", "--show-current").stdout.strip(), "development")
+
+    def test_file_behind_a_link_is_not_offered(self) -> None:
+        outside = self.forge / "outside"
+        outside.mkdir()
+        (outside / "SKILL.md").write_bytes(b"not in this project")
+        link = self.folder / ".claude/skills/gsd-path"
+        link.parent.mkdir(parents=True)
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(outside)],
+                           check=True, capture_output=True)
+        else:
+            link.symlink_to(outside, target_is_directory=True)
+        self.assertEqual(self.route()["mode"], "publish-first")
+        code, _, err = self.call("adopt-preview")
+        self.assertEqual(code, 1)
+        self.assertIn("holds work that is not Path's own (.claude/skills/gsd-path", err)
+
+    def test_own_names_are_what_path_ships(self) -> None:
+        shipped = [name.split("/", 2) for name in run_git(ROOT, "ls-files", "skills").stdout.splitlines()]
+        self.assertEqual(pipeline_state._OWN_SKILL_FILES, {name for _, _, name in shipped} | {"VERSION"})
+        self.assertEqual(pipeline_state._OWN_SKILLS, {skill for _, skill, _ in shipped})
+        self.assertEqual({f".{name}/skills" for name in pipeline_state._OWN_ROOTS}, set(install.LOCAL_ROOTS.values()))
 
     def test_interrupted_after_each_step_runs_again(self) -> None:
         self.write("AGENTS.md", AGENTS)
         before = self.files()
         approval = self.preview()["approval"]
         steps = [
-            (bootstrap_repository, "first_commit"), (bootstrap_repository, "verify_adopted_origin"),
-            (bootstrap_repository, "publish_base"), (bootstrap_repository, "bind_adopted"),
+            (bootstrap_repository, "store_commit"), (bootstrap_repository, "local_evidence"),
+            (bootstrap_repository, "publish_commit"), (bootstrap_repository, "bind_adopted"),
             (bootstrap_repository, "write_exact"), (pipeline_state, "transition_state"),
         ]
         for module, name in steps:
@@ -398,7 +591,7 @@ class AdoptRepositoryTests(unittest.TestCase):
                     self.assertEqual(self.route()["mode"], "adopt-repository")
                     self.assertEqual(self.preview()["mode"], "resume")
                     self.assertEqual(self.files()[".project/STATE.md"], before[".project/STATE.md"])
-        result = self.adopt("unused")
+        result = self.adopt(approval)
         self.assert_adopted(before, result["base"])
         self.assertEqual((self.forge / "calls.txt").read_text(encoding="utf-8").count("repo create"), 1)
 

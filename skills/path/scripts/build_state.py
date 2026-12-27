@@ -715,9 +715,15 @@ def _unreviewed_waves(project: Project, waves: Sequence[int]) -> List[int]:
         )
     }
     if review_dir.is_dir() and not review_dir.is_symlink():
+        try:
+            approved = check_handoffs.approved_intent(
+                project.repo, project.tasks_dir.parent.relative_to(project.repo).as_posix())
+        except check_handoffs.HandoffError as error:
+            raise BuildStateError("intent-changed", str(error)) from error
         for path in review_dir.iterdir():
             named = check_handoffs.WAVE_REVIEW_NAME.fullmatch(path.name)
-            if named is not None and path.is_file() and not path.is_symlink():
+            if named is not None and path.is_file() and not path.is_symlink() and check_handoffs.names_intent(
+                    path.read_text(encoding="utf-8", errors="replace"), approved):
                 reviewed.add(int(named.group("wave")))
     return [wave for wave in waves if wave not in reviewed]
 

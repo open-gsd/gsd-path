@@ -338,6 +338,8 @@ advance past an unresolved required follow-up.
 - For intent corrections or structural plan repair during a blocked build, and
   for a criterion put off or a finding accepted at a blocked ship,
   follow the [build recovery contract](skills/gsd-path/references/build-recovery.md).
+  After the approved intent changes, every wave is reviewed again; older
+  reviews do not count.
 - Task briefs are linted against the real base tree (`check_task_briefs.py`)
   before any agent is dispatched, and every coder runs a preflight — paths
   exist or are declared, interface contracts match siblings verbatim — so a
@@ -379,8 +381,12 @@ For an explicit new-GitHub request, the router previews the owner, visibility,
 default checkout, `gsd-path/M001` branch, and sibling linked worktree. A
 journaled helper performs the approved creation and safely resumes a matching
 partial remote/clone/worktree transaction; the default checkout stays clean.
-A project whose state was set up before its GitHub repository existed keeps its
-folder and state: the router offers to create the repository for it.
+A project that has its state but is not on GitHub yet keeps its folder and
+state. Path first shows every file and commit that would go online, and where.
+After you approve, it creates the repository, or uses an empty one that you
+already have, and publishes exactly that commit. When the folder or an earlier
+commit holds work of your own, Path does not publish it and says how you can.
+See [what goes online](WORKFLOW.md#new-github-repository-creation).
 
 ## Multi-repo milestones
 

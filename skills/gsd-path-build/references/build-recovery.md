@@ -109,8 +109,9 @@ reason. A finding that must be fixed goes to patch planning.
    `--set-phase define --set-status active`, and the exact event
    `ship intent corrections requested`. The helper commits the blocked final
    review, PATCH-FINDINGS.md, STATE.md and the verify ledger first, and
-   refuses any other uncommitted file. After an interruption, run the same
-   transition again.
+   refuses any other uncommitted file. It also refuses a staged version that
+   differs from the file on disk, and names the file; ask the owner which one
+   to keep. After an interruption, run the same transition again.
 2. Follow the Define preparation below. Append the owner's words as the next
    `- C<n> <date>: <words>` entry. Keep the number of every criterion: restate
    a criterion that is put off as what this milestone now promises, and name
@@ -119,13 +120,25 @@ reason. A finding that must be fixed goes to patch planning.
 3. Approval refuses an intent without a new entry, and an intent that changes
    an earlier entry. Finished tasks stay as they are. Plan the work that the
    correction needs, if any, as new pending tasks. INTENT.md changed, so every
-   wave is reviewed again, and the final review starts from nothing.
+   wave is reviewed again, and the final review starts from nothing. The
+   approval keeps the owner's words: Plan, Build and ship refuse an INTENT.md
+   with other words until the owner approves them in Define.
 4. When the owner refuses the correction before approval, run the transition
    back with `--set-phase ship --set-status blocked` and the exact event
-   `ship intent corrections declined`. The helper puts the approved INTENT.md
-   and the blocked reviews back, and keeps the refused draft as
+   `ship intent corrections declined`. The helper puts the approved INTENT.md,
+   the blocked reviews and the staged files back, and keeps the refused draft as
    `plan/build-recovery-<base>/declined-intent-<n>.md`. The milestone is
    blocked as before, with the same two ways out.
+
+### Reviews after a changed intent
+
+A review counts only for the intent that it was made for. After an approval that
+changed INTENT.md, plan approval returns `recovery_reviews.approved_intent`, and
+every new wave review has the line `Approved intent: <that value>` under
+`Depth:`. `dispatch_driver.py review` gives the line to the reviewer; write it
+yourself in a `verify-only` review. The wave gate, build completion and the
+archive refuse a review without it. Never add the line to an older review or
+copy a review back from the recovery backup: judge the wave again.
 
 ## Define and Plan: prepare before editing
 

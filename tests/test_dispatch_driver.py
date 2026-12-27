@@ -93,6 +93,7 @@ FAKE_REVIEWER = textwrap.dedent(
                 "T002": ("The demo test suite is green.", "SC2")}
     lines = [f"# Review — wave {wave}, cycle {cycle}", "", f"Wave verdict: {verdict}", f"Cycle: {cycle}",
              "Depth: " + ("deep" if lens else "full")]
+    lines += re.findall(r"`(Approved intent: \\S+)`", brief)
     if lens:
         lines.append(f"Lens: {lens.group(1)}")
     lines.append(f"Tasks reviewed: {len(tasks)}")

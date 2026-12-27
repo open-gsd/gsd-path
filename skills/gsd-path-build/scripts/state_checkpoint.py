@@ -319,7 +319,27 @@ def checkpoint_blocked_ship(repo: Path, head: str) -> str:
                              "Why: preserve the blocked review before intent correction")
 
 
+def require_plain_index(repo: Path) -> None:
+    """Refuse staged content that is neither committed nor in the file on disk: a checkpoint would lose it."""
+    git = pipeline_state._run_git
+    staged = set(git(repo, "diff", "--cached", "--no-renames", "--name-only", "-z").stdout.split("\0")) - {""}
+    index: dict[str, str] = {}
+    for entry in filter(None, git(repo, "ls-files", "-s", "-z").stdout.split("\0")):
+        fields, path = entry.split("\t", 1)
+        index[path] = fields.split()[1] if fields.split()[2] == "0" else ""
+    differs = []
+    for path in sorted(staged):
+        file = repo / path
+        disk = git(repo, "hash-object", "--", path).stdout.strip() if file.is_file() and not file.is_symlink() else None
+        if index.get(path) != disk:
+            differs.append(path)
+    if differs:
+        raise PipelineStateError(
+            "the staged version differs from the file on disk, so stage or unstage it first: " + ", ".join(differs))
+
+
 def _checkpoint_paths(repo: Path, head: str, paths: set[str], subject: str, body: str) -> str:
+    require_plain_index(repo)
     index = pipeline_state._run_git(repo, "write-tree").stdout.strip()
     try:
         commit = _commit_draft(repo, head, paths, subject, body)
