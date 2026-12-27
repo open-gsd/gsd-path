@@ -128,7 +128,6 @@ LOOKAHEAD_EVIDENCE_RE = re.compile(r"^research/evidence-[a-z0-9][a-z0-9-]*\.md$"
 PROMOTION_RESIDUAL = ".gsd-path-promote-next-residual"
 CHECKPOINT_SCHEMA = "gsd-path/state-checkpoint/v1"
 CHECKPOINT_JOURNAL_NAME = "gsd-path-state-checkpoint.json"
-RECOVERY_LINES = "gsd-path-last-recovery.json"
 CHECKPOINT_KINDS = ("plan", "roadmap", "roadmap-reslice")
 SHIPMENT_SCHEMA = "gsd-path/shipment/v1"
 SHIPMENT_JOURNAL_NAME = "gsd-path-shipment.json"
@@ -1878,8 +1877,6 @@ def transition_state(
             if pending.exists() and _read_json(pending).get("kind") == "plan-draft":
                 raise PipelineStateError(
                     "finish the draft with pipeline_state.py resume-checkpoint --repo <root> before changing STATE")
-            if after.phase == "define":
-                _build_recovery().check_draft_log(resolved, text)
         target = after.branch if state.phase == "shipped" and after.phase in {"inspect", "define"} else None
         recovery_context = _build_recovery().context(
             resolved, text, next_branch=target) if project_dir == ".project" else None
@@ -1934,7 +1931,6 @@ def transition_state(
                 raise PipelineStateError("intent correction requires the active track")
             recovery = _build_recovery().begin(resolved, state, after, event)
         if recovery:
-            start = len(rendered)
             if renewal is not None:
                 _, ruling = renewal
                 rendered = _append_event(
@@ -1943,10 +1939,18 @@ def transition_state(
                 rendered, after.phase,
                 _build_recovery().MARKER + json.dumps(recovery, sort_keys=True),
             )
-            # A second correction may arrive before approval commits these lines.
-            _write_json(_git_path(resolved, RECOVERY_LINES),
-                        {"base": recovery["base"], "lines": rendered[start:].splitlines()})
         _atomic_write(path, rendered)
+        if recovery and renewal is not None:
+            base = recovery["base"]
+            try:
+                isolation_checkpoint(resolved, base, "build: renew plan repair",
+                                     "Why: owner authorized one more repair", [".project/STATE.md"])
+            except IsolationError as error:
+                # Entry required a clean tree. Roll back only our own failed write.
+                if (_run_git(resolved, "rev-parse", "HEAD").stdout.strip() == base
+                        and _read_real_file(path, "STATE.md") == rendered):
+                    _run_git(resolved, "restore", "--staged", "--worktree", "--", ".project/STATE.md")
+                raise PipelineStateError(f"renewal checkpoint failed: {error}") from error
     return {
         "schema": STATE_SCHEMA,
         "status": "transitioned",

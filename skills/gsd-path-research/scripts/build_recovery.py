@@ -142,23 +142,16 @@ def _events(text: str):
 
 
 def check_draft_log(repo: Path, text: str) -> None:
-    """Only a helper-issued recovery may extend HEAD's protected log in a draft."""
-    state = runtime()
-    head = state._run_git(repo, "rev-parse", "HEAD").stdout.strip()
-    def protected(contents):
+    """A genuine renewal is already committed when Plan starts."""
+    def renewals(contents):
         return [line for line in contents.splitlines()
-                if line.split(" — ", 2)[-1].strip().casefold().startswith(
-                    ("owner renewed plan repair:", "build recovery:", "build blocked:"))]
-    expected = protected(checkpoint_runtime()._git_text_at(repo, head, ".project/STATE.md") or "")
-    pending = state._git_path(repo, state.RECOVERY_LINES)
-    if pending.exists():
-        issued = state._read_json(pending)
-        if issued.get("base") == head:
-            expected.extend(issued["lines"])
-    if protected(text) != expected:
-        raise state.PipelineStateError(
-            "STATE.md recovery lines changed outside the helper. Undo only the manual log edits "
-            "and use pipeline_state.py transition or renew-repair for the owner's ruling.")
+                if line.split(" — ", 2)[-1].strip().startswith(RENEWAL)]
+
+    committed = checkpoint_runtime()._git_text_at(repo, "HEAD", ".project/STATE.md") or ""
+    if renewals(text) != renewals(committed):
+        raise runtime().PipelineStateError(
+            f"Undo the uncommitted '{RENEWAL.rstrip()}' line change in STATE.md "
+            "and use pipeline_state.py renew-repair with the owner's ruling.")
 
 
 def _record(event: str) -> dict:
@@ -277,6 +270,9 @@ def context(repo: Path, text: str | None = None, *, next_branch: str | None = No
             raise
         return None
     text = loaded if text is None else text
+    # A historical inventory checkpoint can predate a later ruling.
+    if text == loaded and RENEWAL in text:
+        check_draft_log(repo, text)
     if next_branch:
         committed = checkpoint_runtime()._git_text_at(repo, "HEAD", ".project/STATE.md") or ""
         if [e for _, e in _events(text) if e.startswith(MARKER)] != [

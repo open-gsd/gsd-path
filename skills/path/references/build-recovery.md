@@ -17,8 +17,8 @@ intent. Run `pipeline_state.py transition` with all current fields expected,
 intent, research, PLAN.md, task briefs and plan panel records before entry.
 On a repeated correction it also verifies the active review backup against
 the recovery base and includes the files moved by `prepare-build-recovery`.
-Keep recovery, renewal and build blocker entries in STATE exactly as the
-helpers wrote them. Undo manual edits to those entries before retrying.
+Undo any uncommitted edits to an `owner renewed plan repair:` line in
+STATE before retrying. Only `pipeline_state.py renew-repair` records a ruling.
 The checkpoint checks staged file modes and rejects links and submodules.
 Product edits, archives, links and junctions block the checkpoint. Use
 `isolation.py checkpoint` for separate project bookkeeping. If a hook
@@ -73,8 +73,9 @@ The checkpoint leaves the plan unapproved. Follow Define preparation below.
    UTF-8 text in a plain file outside the worktree, at most 64 KiB.
 
    If HEAD changed, show the new evidence and ask again. Never reuse an
-   earlier answer. The command records the ruling in the STATE log and
-   handoff and enters Plan for one repair. That repair counts as the first
+   earlier answer. The command commits the ruling and entry into Plan
+   together in STATE.md and shows the ruling in the handoff. Use the new
+   HEAD for plan approval. That repair counts as the first
    of four. Prior repairs of the same fault still count, so each further
    retry of that fault needs a fresh answer. Resume at step 3. Normal plan
    approval is still required.

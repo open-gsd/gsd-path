@@ -592,7 +592,7 @@ class BuildReentryTests(unittest.TestCase):
                 self.assertEqual(self.cli("route")["route"]["action"], "run-phase")
                 self.reopen("plan")
             self.cli("prepare-build-recovery")
-            self.cli("approve", "--kind", "plan", "--expected-head", self.base)
+            self.cli("approve", "--kind", "plan", "--expected-head", git(self.repo, "rev-parse", "HEAD"))
             self.move("build", "active", "build started")
             self.move("build", "blocked", f"build blocked: wave {index + 1}: new reason {index}")
             self.base = self.commit()
@@ -647,7 +647,7 @@ class BuildReentryTests(unittest.TestCase):
         self.assertIn(ruling, self.cli("status")["handoff"]["outcome"])
         self.assertEqual(self.cli("route")["route"]["mode"], "build-repair")
         self.cli("prepare-build-recovery")
-        self.cli("approve", "--kind", "plan", "--expected-head", self.base)
+        self.cli("approve", "--kind", "plan", "--expected-head", git(self.repo, "rev-parse", "HEAD"))
         self.move("build", "active", "build started")
         self.move("build", "blocked", event)
         self.commit()
@@ -657,6 +657,11 @@ class BuildReentryTests(unittest.TestCase):
         for other in ("wave 2: dependency deadlock", "wave 1: blocked recovery"):
             self.move("build", "blocked", f"build blocked: {other}")
             self.assertEqual(self.cli("route")["route"]["action"], "block")
+        blocked = self.commit()
+        self.cli("renew-repair", "--expected-head", blocked, "--ruling", "Try a different split.")
+        history = git(self.repo, "show", "HEAD:.project/STATE.md")
+        self.assertEqual(history.count("owner renewed plan repair:"), 2)
+        self.assertIn(f"owner renewed plan repair: {blocked}: Try a different split.", history)
 
     def test_second_planning_correction_checkpoints_only_prepared_reviews(self):
         self.rewrite_state(phase="plan", status="active")
@@ -676,17 +681,94 @@ class BuildReentryTests(unittest.TestCase):
         self.assertEqual(self.cli("route")["recovery"]["source"], "plan")
         self.cli("prepare-build-recovery")
 
-    def test_draft_refuses_handwritten_repair_events(self):
+    def retry_failed_correction(self, edit):
         self.rewrite_state(phase="plan", status="active")
+        self.commit()
         log = self.project / "STATE.md"
-        original = log.read_text(encoding="utf-8")
-        for event in (f"owner renewed plan repair: {self.base}: continue", "build blocked: new reason",
-                      "build recovery: {}"):
-            with self.subTest(event=event):
-                log.write_bytes((original + f"- 2026-01-01 — plan — {event}\n").encode())
-                failure = self.move("define", "active", "plan intent corrections requested", success=False)
-                self.assertIn("helper", failure)
-                self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.base)
+        draft = self.project / "plan/PLAN.md"
+        if edit:
+            draft.write_bytes(draft.read_bytes() + b"\nEdited plan\n")
+        event = "plan intent corrections requested"
+        if sys.platform == "win32":
+            with log.open("rb"):
+                self.assertIn("PermissionError", self.move("define", "active", event, success=False))
+        else:
+            # POSIX allows replacing open files. Occupy the atomic writer's scratch path instead.
+            (self.repo / ".git/info").mkdir(exist_ok=True)
+            with (self.repo / ".git/info/exclude").open("a") as exclude:
+                exclude.write("\n.STATE.md.gsd-path-tmp\n")
+            scratch = self.project / ".STATE.md.gsd-path-tmp"
+            scratch.touch()
+            self.assertIn("atomic-write", self.move("define", "active", event, success=False))
+            scratch.unlink()
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        if edit:
+            self.assertIn("Edited plan", git(self.repo, "show", "HEAD:.project/plan/PLAN.md"))
+        self.assertEqual(self.move("define", "active", event)["state"]["phase"], "define")
+
+    def test_retry_clean_correction_after_failed_write(self):
+        self.retry_failed_correction(False)
+
+    def test_retry_edited_correction_after_failed_write(self):
+        self.retry_failed_correction(True)
+
+    def test_repeat_correction_after_checkout(self):
+        self.rewrite_state(phase="plan", status="active")
+        self.commit()
+        self.move("define", "active", "plan intent corrections requested")
+        git(self.repo, "checkout", "HEAD", "--", ".project/STATE.md")
+        self.move("define", "active", "plan intent corrections requested")
+        self.assertEqual(self.cli("route")["recovery"]["source"], "plan")
+
+    def test_draft_refuses_handwritten_renewal_until_undone(self):
+        self.rewrite_state(phase="plan", status="active")
+        self.base = self.commit()
+        log = self.project / "STATE.md"
+        event = f"owner renewed plan repair: {self.base}: continue"
+        log.write_bytes(log.read_bytes() + f"- 2026-01-01 — plan — {event}\r\n".encode())
+        for failure in (self.move("define", "active", "plan intent corrections requested", success=False),
+                        self.cli("approve", "--kind", "plan", "--expected-head", self.base, success=False)):
+            self.assertIn("owner renewed plan repair:", failure)
+            self.assertIn("use pipeline_state.py renew-repair", failure)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.base)
+        git(self.repo, "checkout", "HEAD", "--", ".project/STATE.md")
+        self.move("define", "active", "plan intent corrections requested")
+
+    def test_renewal_commits_once_in_linked_worktree_with_crlf(self):
+        self.blocked_after_repairs("graph", "graph", "graph")
+        primary = self.repo
+        git(primary, "checkout", "-qb", "other")
+        with tempfile.TemporaryDirectory() as directory:
+            self.repo = Path(directory).resolve() / "linked"
+            git(primary, "worktree", "add", "-q", str(self.repo), "gsd-path/M001")
+            self.project = self.repo / ".project"
+            args = ["renew-repair", "--expected-head", self.base, "--ruling", "Proceed once."]
+            self.cli(*args)
+            renewed = git(self.repo, "rev-parse", "HEAD")
+            self.assertEqual(git(self.repo, "rev-parse", "HEAD^"), self.base)
+            self.assertEqual(git(self.repo, "diff", "--name-only", self.base), ".project/STATE.md")
+            self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+            self.cli(*args, success=False)
+            self.assertEqual(git(self.repo, "rev-parse", "HEAD"), renewed)
+            self.assertEqual(git(self.repo, "show", "HEAD:.project/STATE.md").count("Proceed once."), 1)
+            self.assertEqual(git(primary, "rev-parse", "HEAD"), self.base)
+            log = self.project / "STATE.md"
+            log.write_bytes(log.read_text(encoding="utf-8").replace("\n", "\r\n").encode())
+            self.move("define", "active", "plan intent corrections requested")
+
+    def test_rejected_renewal_commit_can_retry(self):
+        self.blocked_after_repairs("graph", "graph", "graph")
+        hook = self.repo / ".git/hooks/pre-commit"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_bytes(b"#!/bin/sh\necho 'reject renewal' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        args = ["renew-repair", "--expected-head", self.base, "--ruling", "One more time."]
+        self.assertIn("reject renewal", self.cli(*args, success=False))
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual(self.cli("route")["route"]["action"], "block")
+        hook.unlink()
+        self.cli(*args)
+        self.assertIn("One more time.", git(self.repo, "show", "HEAD:.project/STATE.md"))
 
     def test_draft_refuses_nonregular_index_entries(self):
         self.rewrite_state(phase="plan", status="active")
