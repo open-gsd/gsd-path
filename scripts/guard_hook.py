@@ -430,7 +430,8 @@ GIT_REASONS = {
     ),
     "override-tag": (
         "git tag messages carrying Auto-Merge: are denied: that line records the "
-        "owner's approval, which only integrate writes"
+        "owner's approval, which only integrate writes for the coordinator "
+        "and close-members writes for a member"
     ),
     "worktree": (
         "git worktree remove --force discards uncommitted task work the recovery "
@@ -5283,8 +5284,14 @@ def closed_shell_execution_reason(
 def operator_only_reason(tokens):
     """Check operator-only recoveries in simple and wrapped commands."""
     for segment in command_segments(tokens):
-        if any(token.lstrip("$").partition("=")[0] in ("--accept-auto-merge-member", "--accept-auto-merge") for token in segment):
-            return "--accept-auto-merge-member is operator-only — ask the owner to run close-members"
+        # The same option records owner approval for either kind of PR.
+        # Check the option itself so paths, modules and redirections are immaterial.
+        for token in segment:
+            name = token.lstrip("$").partition("=")[0]
+            if name == "--accept-auto-merge" or (
+                "integrate" in segment and len(name) >= 4 and "--accept-auto-merge".startswith(name)
+            ):
+                return "--accept-auto-merge is operator-only. Ask the owner to run it in their terminal"
         for index, (token, following) in enumerate(zip(segment, [*segment[1:], ""])):
             if following != "runtime-hotfix":
                 continue

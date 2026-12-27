@@ -5158,8 +5158,29 @@ class RuntimeHotfixRefGuardTests(unittest.TestCase):
             f"--expected-head {'a' * 40} --ruling 'Try one more repair of wave one.'"))
         self.assertEqual(status, 0, error + output)
 
+    def test_auto_merge_guard_windows_shells(self) -> None:
+        for action, prefix in (("close-members", "web="), ("integrate --slug demo", "")):
+            base = rf"py -3 .\scripts\archive_milestone.py {action} --repo ."
+            flag = f"--accept-auto-merge={prefix}{'a' * 40}"
+            event = self.event(f"& {base} {flag}")
+            event["tool_name"] = "PowerShell"
+            status, output, error = run_guard(event)
+            self.assertEqual(status, 2, error + output)
+            self.assertIn("operator-only", output)
+            for command in (
+                f'powershell.exe -NoProfile -Command "& {base} {flag}"',
+                f"pwsh -c '{base} {flag}'",
+                f'cmd.exe /d /s /c "{base} {flag}"',
+                f"python -Bm scripts.archive_milestone {action} {flag}",
+                f"python - {action} {flag} < scripts/archive_milestone.py",
+            ):
+                with self.subTest(command=command):
+                    status, output, error = run_guard(self.event(command))
+                    self.assertEqual(status, 2, error + output)
+                    self.assertIn("operator-only", output)
+
     def test_agent_cannot_accept_member_auto_merge(self) -> None:
-        command = "python3 scripts/archive_milestone.py close-members --repo . --accept-auto-merge-member"
+        command = "python3 scripts/archive_milestone.py close-members --repo . --accept-auto-merge"
         for invocation in (f"{command} web={'a' * 40}", f"sh -c '{command}=web={'a' * 40}'"):
             status, output, error = run_guard(self.event(invocation))
             self.assertEqual(status, 2, error + output)
