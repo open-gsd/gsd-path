@@ -1,0 +1,407 @@
+"""A project that has its state before its GitHub repository can create that repository (#575).
+
+The forge is a stand-in for `gh` in front of local bare repositories.
+"""
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from scripts import bootstrap_repository, install, pipeline_state
+from tests.test_dispatch_driver import run_git
+
+ROOT = Path(__file__).resolve().parents[1]
+TEMPLATES = ROOT / "skills/gsd-path/templates"
+# What the installer writes when the project has no AGENTS.md of its own.
+AGENTS = install._merged_agents(ROOT, ROOT / "no-such-folder/AGENTS.md").decode("utf-8")
+STATE = """---
+pipeline: gsd-path/v2
+project: demo
+milestone: null
+phase: define
+status: active
+branch: null
+archive: null
+integration_default: direct
+integration: direct
+integration_source: default
+---
+
+# State
+
+## Log
+
+- 2026-12-01 — define — project initialized
+- 2026-12-02 — define — the owner answered three questions
+"""
+FAKE_GH = textwrap.dedent(
+    """\
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(os.environ["FAKE_GH_ROOT"]).resolve()
+    args = sys.argv[1:]
+    with open(root / "calls.txt", "a", encoding="utf-8") as calls:
+        calls.write(" ".join(args) + "\\n")
+
+    def bare(name):
+        return root / f"{name}.git"
+
+    if args[:2] == ["auth", "status"]:
+        raise SystemExit(0)
+    if args[:2] == ["config", "get"]:
+        print("https")
+        raise SystemExit(0)
+    if args[:1] == ["api"]:
+        name = next(arg for arg in args if arg.startswith("repos/"))[len("repos/"):]
+        if not bare(name).is_dir():
+            print("HTTP 404: Not Found", file=sys.stderr)
+            raise SystemExit(1)
+        if ".visibility" in args:
+            print((bare(name) / "visibility").read_text())
+        raise SystemExit(0)
+    if args[:2] == ["repo", "create"]:
+        if os.environ.get("FAKE_GH_DENY"):
+            print("permission denied", file=sys.stderr)
+            raise SystemExit(1)
+        if bare(args[2]).exists():
+            print("name already exists", file=sys.stderr)
+            raise SystemExit(1)
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare(args[2]))], check=True)
+        (bare(args[2]) / "visibility").write_text(args[3][2:])
+        raise SystemExit(0)
+    if args[:2] == ["repo", "view"]:
+        path = bare(args[2]) if bare(args[2]).is_dir() else Path(args[2]).resolve()
+        print(path.relative_to(root).as_posix()[:-4] if ".nameWithOwner" in args else path.as_posix())
+        raise SystemExit(0)
+    print(f"unsupported fake gh command: {args}", file=sys.stderr)
+    raise SystemExit(2)
+    """
+)
+
+
+class AdoptRepositoryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        binary, self.forge = root / "bin", root / "forge"
+        binary.mkdir()
+        self.forge.mkdir()
+        script = binary / "gh"
+        script.write_bytes(f"#!{sys.executable}\n{FAKE_GH}".encode("utf-8"))
+        script.chmod(0o755)
+        if os.name == "nt":
+            (binary / "gh.cmd").write_bytes(f'@"{sys.executable}" "%~dp0gh" %*\r\n'.encode("utf-8"))
+        environment = mock.patch.dict(os.environ, {
+            "PATH": f"{binary}{os.pathsep}{os.environ['PATH']}", "FAKE_GH_ROOT": str(self.forge),
+            "GIT_AUTHOR_NAME": "Owner", "GIT_AUTHOR_EMAIL": "owner@example.invalid",
+            "GIT_COMMITTER_NAME": "Owner", "GIT_COMMITTER_EMAIL": "owner@example.invalid",
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+        # The real gh must never run here.
+        self.assertEqual(Path(shutil.which("gh")).resolve().parent, binary.resolve())
+        self.folder = root / "demo"
+        self.write(".project/STATE.md", STATE)
+        run_git(self.folder, "init", "-q", "-b", "main")
+
+    def write(self, relative: str, text: str) -> None:
+        path = self.folder / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+
+    def files(self) -> dict:
+        return {path.relative_to(self.folder).as_posix(): path.read_bytes() for path in self.folder.rglob("*")
+                if path.is_file() and ".git" not in path.relative_to(self.folder).parts}
+
+    def git_state(self) -> str:
+        return run_git(self.folder, "status", "--porcelain", "--untracked-files=all").stdout + run_git(
+            self.folder, "for-each-ref").stdout + (self.folder / ".git/config").read_text(encoding="utf-8")
+
+    def remote(self, name: str = "acme/demo") -> Path:
+        """A repository that exists on the forge, without content."""
+        path = self.forge / f"{name}.git"
+        path.mkdir(parents=True)
+        run_git(path, "init", "-q", "--bare", "-b", "main")
+        (path / "visibility").write_bytes(b"private")
+        return path
+
+    def fill(self, remote: Path) -> str:
+        seed = self.forge / "seed"
+        run_git(self.forge, "clone", "-q", str(remote), str(seed))
+        (seed / "README.md").write_bytes(b"# Theirs\n")
+        run_git(seed, "add", ".")
+        run_git(seed, "commit", "-qm", "their work")
+        run_git(seed, "push", "-q", "origin", "HEAD:main")
+        return run_git(seed, "rev-parse", "HEAD").stdout.strip()
+
+    def call(self, command: str, *extra: str) -> tuple:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = bootstrap_repository.main([
+                command, "--folder", str(self.folder), "--owner", "acme", "--repo", "demo",
+                "--visibility", "private", "--repository-template", str(TEMPLATES / "repository.md"), *extra])
+        return code, out.getvalue(), err.getvalue()
+
+    def preview(self) -> dict:
+        code, out, err = self.call("adopt-preview")
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def adopt(self, approval: str = "") -> dict:
+        code, out, err = self.call("adopt", "--approval", approval or self.preview()["approval"])
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def refused(self, reason: str, *extra: str) -> None:
+        """The command refuses, and neither the folder nor the forge changes."""
+        before = self.files(), self.git_state(), sorted(path.name for path in self.forge.rglob("*.git"))
+        code, _, err = self.call("adopt" if extra else "adopt-preview", *extra)
+        self.assertEqual(code, 1)
+        self.assertIn(reason, err)
+        self.assertEqual((self.files(), self.git_state(),
+                          sorted(path.name for path in self.forge.rglob("*.git"))), before)
+
+    def route(self) -> dict:
+        return pipeline_state.route_state(self.folder)["route"]
+
+    def assert_adopted(self, before: dict, base: str) -> None:
+        """The state is as before except for its binding, and Path's ordinary work goes on."""
+        after = self.files()
+        binding = after.pop(".project/REPOSITORY.md").decode("utf-8")
+        self.assertIn("Kind: adopted-github\nRemote: https://github.com/acme/demo\n", binding)
+        self.assertNotIn("<", binding.split("-->", 1)[1])
+        state = after.pop(".project/STATE.md").decode("utf-8")
+        old = before.pop(".project/STATE.md").decode("utf-8")
+        self.assertEqual(after, before)
+        changed, _, event = state.rstrip("\n").rpartition("\n")
+        self.assertEqual(changed + "\n", old.replace("branch: null", "branch: gsd-path/M001"))
+        self.assertTrue(event.endswith(" — define — router bound initial milestone"), event)
+        for ref in ("HEAD", "origin/main", "main", "gsd-path/M001"):
+            self.assertEqual(run_git(self.folder, "rev-parse", ref).stdout.strip(), base, ref)
+        self.assertEqual(run_git(self.folder, "branch", "--show-current").stdout.strip(), "gsd-path/M001")
+        self.assertEqual(run_git(self.folder, "ls-remote", "origin").stdout,
+                         f"{base}\tHEAD\n{base}\trefs/heads/main\n")
+        self.assertFalse((self.folder / ".git" / pipeline_state.TAKEOVER_JOURNAL_NAME).exists())
+        self.assertFalse((self.folder / ".git/gsd-path-adopt.index").exists())
+        route = self.route()
+        self.assertEqual((route["action"], route["phase"]), ("run-phase", "define"))
+        self.assertNotIn("offer", route)
+
+    def test_router_offers_the_takeover_in_one_sentence(self) -> None:
+        status = pipeline_state.status_state(self.folder)
+        self.assertEqual((status["route"]["action"], status["route"]["mode"]), ("bind-initial", "adopt-repository"))
+        for key in ("next", "router_next"):
+            self.assertEqual(status["handoff"][key].count(pipeline_state.TAKEOVER_OFFER), 1)
+        self.assertEqual(status["route"]["offer"].count(". "), 0)
+
+    def test_no_commit_and_no_origin(self) -> None:
+        self.write("AGENTS.md", AGENTS)
+        self.write("WORKFLOW.md", (ROOT / "WORKFLOW.md").read_text(encoding="utf-8"))
+        self.write(".claude/CLAUDE.md", install.CLAUDE_BRIDGE)
+        self.write(".gsd-path/status_runtime.py", "# runtime\n")
+        self.write(".claude/skills/gsd-path-plan/SKILL.md", "# Plan\n")
+        self.write(".claude/settings.json", json.dumps({"hooks": {"PreToolUse": [{"matcher": ".*", "hooks": [
+            {"type": "command", "command": 'python3 "$CLAUDE_PROJECT_DIR/.gsd-path/guard_hook.py"'}]}]}}))
+        before, git_before = self.files(), self.git_state()
+        preview = self.preview()
+        self.assertEqual((self.files(), self.git_state()), (before, git_before))
+        self.assertEqual(preview["mode"], "create")
+        installed = sorted(set(before) - {".project/STATE.md"})
+        self.assertEqual(sorted(preview["files"]), installed)
+        result = self.adopt(preview["approval"])
+        self.assertEqual(run_git(self.folder, "ls-tree", "-r", "--name-only", result["base"]).stdout.split(), installed)
+        self.assertEqual(run_git(self.folder, "status", "--porcelain", "--untracked-files=all").stdout.splitlines(),
+                         ["?? .project/REPOSITORY.md", "?? .project/STATE.md"])
+        self.assert_adopted(before, result["base"])
+        self.assertEqual(self.preview()["mode"], "complete")
+        self.assertEqual(self.adopt("unused")["status"], "complete")
+
+    def test_folder_without_git(self) -> None:
+        run_git(self.folder, "status")
+        self.folder = self.folder.with_name("plain")
+        self.write(".project/STATE.md", STATE)
+        before = self.files()
+        self.assertEqual(self.route()["mode"], "adopt-repository")
+        self.assert_adopted(before, self.adopt()["base"])
+
+    def test_one_commit_of_path_is_kept(self) -> None:
+        run_git(self.folder, "add", ".")
+        run_git(self.folder, "commit", "-qm", "router: record the state")
+        commit = run_git(self.folder, "rev-parse", "HEAD").stdout.strip()
+        self.write(".project/STATE.md", STATE + "- 2026-12-03 — define — one more answer\n")
+        before = self.files()
+        preview = self.preview()
+        self.assertEqual((preview["base"], preview["files"]), (commit, {}))
+        self.assertEqual(self.adopt(preview["approval"])["base"], commit)
+        self.assert_adopted(before, commit)
+
+    def test_commits_of_the_owner_go_the_other_way(self) -> None:
+        self.write("src/app.py", "print('mine')\n")
+        run_git(self.folder, "add", "src")
+        run_git(self.folder, "commit", "-qm", "my work")
+        route = self.route()
+        self.assertEqual((route["action"], route["mode"]), ("bind-initial", "publish-first"))
+        self.assertIn("src/app.py", route["offer"])
+        self.assertIn("push the default branch", route["offer"])
+        self.refused("holds work of the owner (src/app.py)")
+        # A file that a later commit removed is still work in the history.
+        run_git(self.folder, "rm", "-q", "src/app.py")
+        run_git(self.folder, "commit", "-qm", "remove it")
+        self.refused("holds work of the owner (src/app.py)")
+        # The named way works with the ordinary binding.
+        run_git(self.folder, "remote", "add", "origin", str(self.remote()))
+        run_git(self.folder, "push", "-q", "origin", "main")
+        run_git(self.folder, "fetch", "-q", "origin")
+        route = self.route()
+        self.assertEqual(route["action"], "bind-initial")
+        self.assertNotIn("offer", route)
+        base = run_git(self.folder, "rev-parse", "HEAD").stdout.strip()
+        from scripts import pipeline_git
+        self.assertEqual(pipeline_git.bind_initial_milestone_branch(
+            self.folder, route["branch"], "origin/main", base)["status"], "bound")
+
+    def test_uncommitted_work_is_never_taken_over(self) -> None:
+        for name in ("notes.txt", ".env", "skills/gsd-path/SKILL.md", ".claude/settings.json"):
+            with self.subTest(name=name):
+                self.write(name, '{"hooks": {}, "env": {}}')
+                self.assertEqual(self.route()["mode"], "publish-first")
+                self.refused(f"holds work of the owner ({name})")
+                (self.folder / name).unlink()
+        # The installer keeps the owner's own text in these files, so a name alone proves nothing.
+        for name, text in {"AGENTS.md": AGENTS + "\nMy own rule.\n", "WORKFLOW.md": "# How we work\n",
+                           ".claude/CLAUDE.md": install.CLAUDE_BRIDGE + "My own rule.\n"}.items():
+            with self.subTest(name=name):
+                self.write(name, text)
+                self.refused(f"holds work of the owner ({name})")
+                (self.folder / name).unlink()
+        run_git(self.folder, "commit", "-q", "--allow-empty", "-m", "empty")
+        self.write("staged.txt", "mine")
+        run_git(self.folder, "add", "staged.txt")
+        (self.folder / "staged.txt").unlink()
+        self.refused("holds work of the owner (staged.txt)")
+
+    def test_work_on_another_branch_is_work_of_the_owner(self) -> None:
+        run_git(self.folder, "switch", "-q", "-c", "side")
+        self.write("side.txt", "mine")
+        run_git(self.folder, "add", "side.txt")
+        run_git(self.folder, "commit", "-qm", "side work")
+        run_git(self.folder, "switch", "-q", "--orphan", "fresh")
+        self.assertFalse((self.folder / "side.txt").exists())
+        self.refused("holds work of the owner (side.txt)")
+
+    def test_empty_origin_is_used(self) -> None:
+        run_git(self.folder, "remote", "add", "origin", str(self.remote()))
+        before = self.files()
+        self.assertEqual(self.route()["mode"], "adopt-repository")
+        self.assert_adopted(before, self.adopt()["base"])
+        self.assertNotIn("repo create", (self.forge / "calls.txt").read_text(encoding="utf-8"))
+
+    def test_origin_of_another_repository_is_refused(self) -> None:
+        run_git(self.folder, "remote", "add", "origin", str(self.remote("acme/other")))
+        self.refused("origin belongs to 'acme/other'")
+
+    def test_origin_with_content_keeps_the_ordinary_binding(self) -> None:
+        remote = self.remote()
+        self.fill(remote)
+        run_git(self.folder, "remote", "add", "origin", str(remote))
+        self.assertEqual(set(self.route()) & {"mode", "offer"}, set())
+        self.refused("use pipeline_git.py bind-initial")
+
+    def test_unreadable_origin_proves_nothing(self) -> None:
+        run_git(self.folder, "remote", "add", "origin", str(self.forge / "absent.git"))
+        self.assertNotIn("offer", self.route())
+        self.refused("cannot be read")
+
+    def test_name_already_taken(self) -> None:
+        theirs = self.fill(self.remote())
+        self.assertEqual(self.route()["mode"], "adopt-repository")
+        self.refused("acme/demo already exists; choose another name")
+        self.assertEqual(run_git(self.forge / "acme/demo.git", "rev-parse", "main").stdout.strip(), theirs)
+
+    def test_name_taken_after_the_approval_is_not_overwritten(self) -> None:
+        approval = self.preview()["approval"]
+        real = bootstrap_repository.first_commit
+
+        def taken(*args):
+            self.theirs = self.fill(self.remote())
+            return real(*args)
+
+        with mock.patch.object(bootstrap_repository, "first_commit", side_effect=taken):
+            code, _, err = self.call("adopt", "--approval", approval)
+        self.assertEqual(code, 1)
+        self.assertIn("nothing was overwritten", err)
+        self.assertEqual(run_git(self.forge / "acme/demo.git", "rev-parse", "main").stdout.strip(), self.theirs)
+        self.assertIn("branch: null", (self.folder / ".project/STATE.md").read_text(encoding="utf-8"))
+
+    def test_only_the_approved_preview_is_carried_out(self) -> None:
+        self.refused("adopt requires --approval", "--description", "x")
+        self.write("AGENTS.md", AGENTS)
+        approval = self.preview()["approval"]
+        self.write("AGENTS.md", AGENTS.replace("# AGENTS.md", "# AGENTS.md, newer"))
+        self.refused("differs from the approved preview", "--approval", approval)
+
+    def test_file_changed_after_an_interruption_needs_a_new_preview(self) -> None:
+        self.write("AGENTS.md", AGENTS)
+        approval = self.preview()["approval"]
+        with mock.patch.object(bootstrap_repository, "first_commit", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.call("adopt", "--approval", approval)
+        self.write("AGENTS.md", AGENTS + "\nA private note.\n")
+        code, _, err = self.call("adopt", "--approval", approval)
+        self.assertEqual(code, 1)
+        self.assertIn("a file changed after the approved preview", err)
+        self.assertEqual(list(self.forge.rglob("*.git")), [])
+        self.assertEqual(self.route()["mode"], "publish-first")
+
+    def test_refused_creation_lets_the_owner_choose_again(self) -> None:
+        approval = self.preview()["approval"]
+        with mock.patch.dict(os.environ, {"FAKE_GH_DENY": "1"}):
+            code, _, err = self.call("adopt", "--approval", approval)
+        self.assertEqual(code, 1)
+        self.assertIn("permission denied", err)
+        self.assertEqual(self.preview()["mode"], "create")
+
+    def test_interrupted_after_each_step_runs_again(self) -> None:
+        self.write("AGENTS.md", AGENTS)
+        before = self.files()
+        approval = self.preview()["approval"]
+        steps = [
+            (bootstrap_repository, "first_commit"), (bootstrap_repository, "verify_adopted_origin"),
+            (bootstrap_repository, "publish_base"), (bootstrap_repository, "bind_adopted"),
+            (bootstrap_repository, "write_exact"), (pipeline_state, "transition_state"),
+        ]
+        for module, name in steps:
+            for late in (False, True):
+                real = getattr(module, name)
+
+                def stop(*args, **options):
+                    if late:
+                        real(*args, **options)
+                    raise KeyboardInterrupt
+
+                with self.subTest(step=name, late=late), mock.patch.object(module, name, side_effect=stop):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.call("adopt", "--approval", approval)
+                if (name, late) != ("transition_state", True):
+                    self.assertEqual(self.route()["mode"], "adopt-repository")
+                    self.assertEqual(self.preview()["mode"], "resume")
+                    self.assertEqual(self.files()[".project/STATE.md"], before[".project/STATE.md"])
+        result = self.adopt("unused")
+        self.assert_adopted(before, result["base"])
+        self.assertEqual((self.forge / "calls.txt").read_text(encoding="utf-8").count("repo create"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

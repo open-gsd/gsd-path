@@ -220,6 +220,15 @@ unowned collision blocks without deletion. The journal is removed only after
 both artifacts are durable. Existing repositories do not pass through this
 transaction.
 
+A project can have its state before its GitHub repository exists. When STATE.md
+is unbound, origin is missing or empty, and the history is proven empty (no
+commit, or commits of Path's own files only) with no other file in the folder,
+the router offers `adopt-preview` and, after approval, `adopt`. The folder stays
+the project and its state stays as it is, except for the branch binding and
+`.project/REPOSITORY.md`. A folder with other work, committed or not, is never
+taken over: commit it, push it to an empty GitHub repository, and let
+`bind-initial` bind it. An origin with content also uses `bind-initial`.
+
 ## Phase 0 — Inspect (`gsd-path-inspect`)
 
 **Input:** an existing codebase with no `.project/STATE.md`, or owned v2 state

@@ -295,7 +295,7 @@ question. The rules change for every primary mode:
    question with approve first as `(recommended)` only when the evidence
    supports it. Record corrections verbatim under `## Corrections`, update the
    file, and present the new link before asking again. When STATE records a new
-   new-GitHub REPOSITORY.md binding, include its remote, default checkout, GSD
+   GitHub REPOSITORY.md binding, include its remote, default checkout, GSD
    Path branch, and primary worktree under `## Constraints`. Recompute and write
    the lane after every correction before relinking the file.
 

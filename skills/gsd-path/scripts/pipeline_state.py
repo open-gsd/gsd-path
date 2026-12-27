@@ -889,6 +889,105 @@ def _valid_patch_findings(repo: Path) -> bool:
     return result.returncode == 0
 
 
+TAKEOVER_JOURNAL_NAME = "gsd-path-adopt-repository.json"
+TAKEOVER_OFFER = (
+    "This project has no GitHub repository with content yet; after a preview and the owner's approval, "
+    "Path creates it and takes this state over as it is."
+)
+PUBLISH_OFFER = (
+    "This project has no GitHub repository with content yet and the folder holds work of the owner ({}), so commit "
+    "that work, create an empty GitHub repository as origin, push the default branch, and run the router again."
+)
+_OWN_PATH = re.compile(
+    r"\.project/.+|\.gsd-path/.+"
+    r"|\.[a-z-]+/(?:skills/(?:(?:ogsd|gsd-path)(?:-[a-z0-9-]+)?|path)/.+|agents/gsd-path\.md)"
+)
+# The installer keeps the owner's text beside its own, so these count only when nothing else is in them.
+_OWN_CONTRACTS = {
+    "AGENTS.md": re.compile(r"\s*<!-- gsd-path:begin -->\n(?:(?!<!-- gsd-path:).)*<!-- gsd-path:end -->\s*", re.S),
+    "WORKFLOW.md": re.compile(r"# WORKFLOW\.md — GSD Path Pipeline SOP\n.*", re.S),
+    ".claude/CLAUDE.md": re.compile(r"@\.\./AGENTS\.md\n@\.\./WORKFLOW\.md\n"),
+}
+_HOOK_SETTINGS = frozenset({".claude/settings.json", ".codex/hooks.json", ".cursor/hooks.json"})
+
+
+def _own_file(path: str, read) -> bool:
+    """Whether Path wrote this file, and nothing of the owner is in it."""
+    if path in _OWN_CONTRACTS:
+        try:
+            return _OWN_CONTRACTS[path].fullmatch(read().replace("\r\n", "\n")) is not None
+        except (OSError, ValueError):
+            return False
+    if path not in _HOOK_SETTINGS:
+        return _OWN_PATH.fullmatch(path) is not None
+    commands: list[str] = []
+
+    def pairs(items):
+        commands.extend(value for key, value in items if key.startswith("command") and isinstance(value, str))
+        return dict(items)
+
+    try:
+        settings = json.loads(read(), object_pairs_hook=pairs)
+    except (OSError, ValueError):
+        return False
+    return (isinstance(settings, dict) and set(settings) <= {"hooks", "version"} and bool(commands)
+            and all(re.search(r"\.gsd-path[/\\]+guard_hook\.py", command) for command in commands))
+
+
+def repository_takeover(repo: Path) -> Optional[dict[str, object]]:
+    """Whether Path may create the GitHub repository of this unbound project; None when bind-initial applies.
+
+    The proof is a history without commits, or with commits of Path's own files
+    only, and no file of anyone else in the folder. It changes nothing.
+    """
+    git_dir = repo / ".git"
+    commits: list[str] = []
+    origin = None
+    if git_dir.is_symlink() or git_dir.is_file():
+        return None  # a linked worktree or a submodule belongs to another repository
+    if git_dir.exists():
+        if (git_dir / TAKEOVER_JOURNAL_NAME).exists():
+            return {"mode": "adopt-repository", "offer": TAKEOVER_OFFER}
+        if _run_git(repo, "for-each-ref", "--count=1", "refs/remotes/origin").stdout:
+            return None
+        remote = _run_git(repo, "remote", "get-url", "origin", check=False)
+        if remote.returncode == 0:
+            origin = remote.stdout.strip()
+            try:
+                listed = subprocess.run(
+                    _common.git_command(repo, "ls-remote", "origin"), capture_output=True, timeout=20,
+                    env={**_common.git_environment(), "GIT_TERMINAL_PROMPT": "0"})
+            except subprocess.TimeoutExpired:
+                return None
+            if listed.returncode != 0 or listed.stdout:
+                return None
+        head = _optional_rev(repo, "HEAD")
+        commits = _run_git(repo, "rev-list", "--all", *([head] if head else [])).stdout.split()
+        paths = _run_git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard").stdout.split("\0")
+    else:
+        if _run_git(repo, "rev-parse", "--git-dir", check=False).returncode == 0:
+            return None  # a folder inside another repository
+        paths = [path.relative_to(repo).as_posix() for path in repo.rglob("*") if path.is_symlink() or path.is_file()]
+    foreign = [path for path in sorted(set(paths) - {""})
+               if (repo / path).is_symlink() or not _own_file(path, lambda: (repo / path).read_text(encoding="utf-8"))]
+    for commit in commits:
+        if foreign:
+            break
+        for entry in filter(None, _run_git(repo, "ls-tree", "-r", "-z", commit).stdout.split("\0")):
+            fields, path = entry.split("\t", 1)
+            if fields.split()[0] not in {"100644", "100755"} or not _own_file(
+                    path, lambda: _run_git(repo, "show", f"{commit}:{path}").stdout):
+                foreign.append(path)
+    if foreign:
+        return {"mode": "publish-first", "foreign": foreign,
+                "offer": PUBLISH_OFFER.format(foreign[0] + (", …" if len(foreign) > 1 else ""))}
+    return {
+        "mode": "adopt-repository", "offer": TAKEOVER_OFFER, "origin": origin, "commits": commits,
+        "files": [path for path in sorted(set(paths) - {""})
+                  if not path.startswith(".project/") and (repo / path).is_file()],
+    }
+
+
 def _selected_initial_branch(project: Path, state: PipelineState) -> str:
     roadmap = project / "ROADMAP.md"
     if roadmap.exists() or roadmap.is_symlink():
@@ -1341,6 +1440,9 @@ def _route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]
             reason="active state has no router-owned branch binding",
         )
         result["route"]["branch"] = _selected_initial_branch(project, state)
+        takeover = repository_takeover(resolved)
+        if takeover is not None:
+            result["route"].update({key: takeover[key] for key in ("mode", "offer")})
         return result
 
     if state.branch is not None:

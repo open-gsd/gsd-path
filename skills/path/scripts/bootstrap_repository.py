@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
-"""Create or resume an approved GitHub repository and GSD Path worktree."""
+"""Create or resume an approved GitHub repository and GSD Path worktree.
+
+`preview` and `create` start a project in new folders. `adopt-preview` and
+`adopt` create the repository for a folder that already has its STATE.md.
+"""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -92,10 +97,7 @@ def require_outside_worktree(path: Path, label: str) -> None:
 
 
 def request_from_arguments(arguments: argparse.Namespace) -> BootstrapRequest:
-    if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", arguments.owner):
-        raise BootstrapError("GitHub owner is invalid")
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", arguments.repo):
-        raise BootstrapError("GitHub repository name is invalid")
+    validate_repository_name(arguments.owner, arguments.repo)
     if arguments.visibility not in {"public", "private", "internal"}:
         raise BootstrapError("visibility must be public, private, or internal")
 
@@ -580,17 +582,24 @@ def render_binding(
     remote_default: str,
     base: str,
 ) -> str:
+    return fill_binding(template, {
+        "Kind": "new-github",
+        "Remote": f"https://github.com/{request.repository}",
+        "Visibility": request.visibility,
+        "Remote default": remote_default,
+        "Remote default SHA": base,
+        "Default checkout": request.default_checkout,
+        "GSD Path branch": request.branch,
+        "Primary worktree": request.worktree,
+    })
+
+
+def fill_binding(template: Path, values: dict) -> str:
     if template.is_symlink() or not template.is_file():
         raise BootstrapError(f"repository template must be a real file: {template}")
+    names = {"GSD Path branch": "branch"}
     replacements = {
-        "<kind>": "new-github",
-        "<remote>": f"https://github.com/{request.repository}",
-        "<visibility>": request.visibility,
-        "<remote-default>": remote_default,
-        "<remote-default-sha>": base,
-        "<default-checkout>": request.default_checkout,
-        "<branch>": request.branch,
-        "<primary-worktree>": request.worktree,
+        f"<{names.get(field, field.lower().replace(' ', '-'))}>": value for field, value in values.items()
     }
     content = template.read_text(encoding="utf-8")
     for placeholder, value in replacements.items():
@@ -699,6 +708,294 @@ def create(
     }
 
 
+@dataclass(frozen=True)
+class AdoptRequest:
+    folder: str
+    owner: str
+    repo: str
+    visibility: str
+    branch: str
+    default_branch: str
+    description: Optional[str]
+
+    @property
+    def repository(self) -> str:
+        return f"{self.owner}/{self.repo}"
+
+    @property
+    def path(self) -> Path:
+        return Path(self.folder)
+
+    @property
+    def journal_path(self) -> Path:
+        return self.path / ".git" / _pipeline_state().TAKEOVER_JOURNAL_NAME
+
+
+def _pipeline_state():
+    if __package__:
+        from . import pipeline_state
+    else:
+        import pipeline_state
+    return pipeline_state
+
+
+def validate_repository_name(owner: str, repo: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", owner):
+        raise BootstrapError("GitHub owner is invalid")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", repo):
+        raise BootstrapError("GitHub repository name is invalid")
+
+
+def adopt_request(arguments: argparse.Namespace) -> AdoptRequest:
+    validate_repository_name(arguments.owner, arguments.repo)
+    folder = arguments.folder.resolve()
+    require_real_directory(folder, "project folder")
+    module = _pipeline_state()
+    state = module.load_state(folder)[0]
+    branch = state.branch or module._selected_initial_branch(folder / ".project", state)
+    return AdoptRequest(str(folder), arguments.owner, arguments.repo, arguments.visibility, branch,
+                        state.default_branch, arguments.description)
+
+
+def adopt_payload(request: AdoptRequest) -> dict:
+    return {"schema": "gsd-path/adopt-github/v1", **asdict(request)}
+
+
+def adopt_binding(request: AdoptRequest, base: str) -> dict:
+    return {
+        "Kind": "adopted-github",
+        "Remote": f"https://github.com/{request.repository}",
+        "Visibility": request.visibility,
+        "Remote default": request.default_branch,
+        "Remote default SHA": base,
+        "Default checkout": "none",
+        "GSD Path branch": request.branch,
+        "Primary worktree": request.folder,
+    }
+
+
+def adopted_base(request: AdoptRequest) -> Optional[str]:
+    """The base of a finished adoption; None while STATE.md has no branch."""
+    if _pipeline_state().load_state(request.path)[0].branch is None:
+        return None
+    path = request.path / ".project" / "REPOSITORY.md"
+    if path.is_symlink() or not path.is_file():
+        raise BootstrapError("STATE.md is already bound to a repository")
+    content = path.read_text(encoding="utf-8")
+    base = binding_field(content, "Remote default SHA")
+    for name, value in adopt_binding(request, base).items():
+        if binding_field(content, name) != value:
+            raise BootstrapError(f"STATE.md is already bound; REPOSITORY.md has another {name}")
+    return base
+
+
+def adopt_journal(request: AdoptRequest) -> Optional[dict]:
+    path = request.journal_path
+    if not path.exists() and not path.is_symlink():
+        return None
+    try:
+        if path.is_symlink():
+            raise ValueError("it is a link")
+        journal = json.loads(path.read_text(encoding="utf-8"))
+        approved = {key: journal[key] for key in adopt_payload(request)}
+        _ = journal["approval"], journal["files"], journal["base"], journal["origin"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise BootstrapError(f"transaction journal is unreadable: {path}: {error}") from error
+    if approved != adopt_payload(request):
+        raise BootstrapError("transaction journal does not match the approved repository")
+    return journal
+
+
+def file_digests(folder: Path, files: Sequence[str]) -> dict:
+    return {path: hashlib.sha256((folder / path).read_bytes()).hexdigest() for path in files
+            if (folder / path).is_file()}
+
+
+def adopt_preview(request: AdoptRequest) -> dict:
+    """Prove that the adoption is possible. It changes nothing."""
+    gh_authentication()
+    payload = adopt_payload(request)
+    base = adopted_base(request)
+    if base is not None:
+        return {**payload, "mode": "complete", "base": base}
+    journal = adopt_journal(request)
+    if journal is not None:
+        return {**journal, "mode": "resume"}
+    module = _pipeline_state()
+    found = module.repository_takeover(request.path)
+    if found is None:
+        raise BootstrapError(
+            "this folder is part of another repository, or its origin has content or cannot be read; "
+            "fetch origin and use pipeline_git.py bind-initial")
+    if found["mode"] != "adopt-repository":
+        raise BootstrapError(str(found["offer"]))
+    if (request.path / ".project" / "REPOSITORY.md").exists():
+        raise BootstrapError("REPOSITORY.md already names a repository for this unbound state")
+    state = module.load_state(request.path)[0]
+    pending = module._pending_discussion_block(request.path, state.phase if state.status == "active" else None)
+    if pending and state.status != "blocked":
+        raise BootstrapError(pending)
+    head = module._optional_rev(request.path, "HEAD") if found["commits"] else None
+    if found["commits"] and head is None:
+        raise BootstrapError("the current branch has no commit, but another branch has; switch to that branch first")
+    if found["origin"]:
+        verify_adopted_origin(request)
+        verify_remote_visibility(request)
+    elif remote_exists(request):
+        raise BootstrapError(
+            f"GitHub repository {request.repository} already exists; choose another name, "
+            "or add it as origin when it is yours and empty")
+    # Only a first commit publishes files; an existing history is pushed as it is.
+    files = {} if head else file_digests(request.path, found["files"])
+    evidence = {**payload, "origin": found["origin"], "base": head, "files": files}
+    approval = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode("utf-8")).hexdigest()
+    return {**evidence, "approval": approval, "mode": "create"}
+
+
+def verify_adopted_origin(request: AdoptRequest) -> None:
+    origin = git_output(request.path, "remote", "get-url", "origin")
+    owner = require_success(
+        run("gh", "repo", "view", origin, "--json", "nameWithOwner", "--jq", ".nameWithOwner"),
+        "verify repository origin")
+    if owner.casefold() != request.repository.casefold():
+        raise BootstrapError(f"origin belongs to {owner!r}, not {request.repository!r}")
+
+
+def first_commit(request: AdoptRequest, files: Sequence[str]) -> str:
+    """The commit that the default branch starts with: Path's installed files, or no file at all."""
+    index = request.path / ".git" / "gsd-path-adopt.index"
+    environment = {**_common.git_environment(), "GIT_INDEX_FILE": str(index)}
+
+    def git(*arguments: str, stdin: Optional[str] = None) -> str:
+        return require_success(
+            _common.run_git(request.path, *arguments, input=stdin, env=environment), "create the first commit")
+
+    try:
+        git("read-tree", "--empty")
+        if files:
+            git("--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul", stdin="\0".join(files))
+        return git("commit-tree", git("write-tree"), "-m", "router: start the repository")
+    finally:
+        index.unlink(missing_ok=True)
+
+
+def publish_base(request: AdoptRequest, base: str) -> None:
+    """Push the base to an empty origin. Content of anyone else is never touched."""
+    folder, default = request.path, request.default_branch
+    wanted = {"HEAD": base, f"refs/heads/{default}": base}
+
+    def published() -> dict:
+        rows = git_output(folder, "ls-remote", "origin").splitlines()
+        return {name: sha for sha, name in (row.split("\t") for row in rows)}
+
+    present = published()
+    if not present:
+        require_success(run("git", "-C", str(folder), "push", "origin", f"{base}:refs/heads/{default}"),
+                        "push the default branch")
+        present = published()
+    if present != wanted:
+        raise BootstrapError(
+            f"origin must hold only {default} at {base}, with {default} as its default branch; nothing was overwritten")
+    git_output(folder, "fetch", "origin")
+    git_output(folder, "remote", "set-head", "origin", "--auto")
+
+
+def bind_adopted(request: AdoptRequest, base: str, first: bool) -> None:
+    folder = request.path
+    head = f"refs/heads/{request.branch}"
+    for ref in (f"refs/heads/{request.default_branch}", head):
+        if run("git", "-C", str(folder), "rev-parse", "--verify", "--quiet", ref).returncode != 0:
+            git_output(folder, "update-ref", ref, base, "")
+    if git_output(folder, "rev-parse", head) != base:
+        raise BootstrapError(f"existing branch {request.branch} is not at the approved base")
+    # Both sides are the same commit, so no file changes and only the name of the branch does.
+    git_output(folder, "symbolic-ref", "HEAD", head)
+    if first:
+        listed = _common.run_git(folder, "ls-tree", "-r", "-z", base).stdout
+        if listed:
+            require_success(_common.run_git(folder, "update-index", "-z", "--index-info", input=listed),
+                            "record the first commit in the index")
+
+
+def adopt(request: AdoptRequest, approval: str, repository_template: Path) -> dict:
+    """Create the approved repository and bind the existing state. Every step can run again."""
+    folder = request.path
+    found = adopt_preview(request)
+    if found["mode"] == "complete":
+        if adopt_journal(request) is not None:
+            request.journal_path.unlink()
+        return {**found, "status": "complete"}
+    if approval != found["approval"]:
+        raise BootstrapError("the folder or the request differs from the approved preview; show a new preview")
+    journal = {key: value for key, value in found.items() if key != "mode"}
+
+    def record() -> None:
+        atomic_write(request.journal_path, json.dumps(journal, indent=2, sort_keys=True) + "\n")
+
+    if found["mode"] == "create":
+        if not (folder / ".git").exists():
+            git_output(folder, "init", "-q", "-b", request.default_branch)
+        journal["first"] = journal["base"] is None
+        record()
+    if journal["base"] is None:
+        if file_digests(folder, sorted(journal["files"])) != journal["files"]:
+            request.journal_path.unlink()  # nothing exists yet, so a new preview can be approved
+            raise BootstrapError("a file changed after the approved preview; show a new preview")
+        journal["base"] = first_commit(request, sorted(journal["files"]))
+        record()
+    base = journal["base"]
+    if run("git", "-C", str(folder), "remote", "get-url", "origin").returncode != 0:
+        if not remote_exists(request):
+            command = ["gh", "repo", "create", request.repository, f"--{request.visibility}"]
+            if request.description:
+                command.extend(("--description", request.description))
+            created = run(*command, cwd=folder)
+            if created.returncode != 0 and not remote_exists(request):
+                request.journal_path.unlink()  # nothing exists yet, so the owner can choose another name
+                require_success(created, "create GitHub repository")
+        field = "sshUrl" if run("gh", "config", "get", "git_protocol").stdout.strip() == "ssh" else "url"
+        url = require_success(run("gh", "repo", "view", request.repository, "--json", field, "--jq", f".{field}"),
+                              "read the repository address")
+        git_output(folder, "remote", "add", "origin", url)
+    verify_adopted_origin(request)
+    verify_remote_visibility(request)
+    publish_base(request, base)
+    bind_adopted(request, base, journal["first"])
+    write_exact(folder / ".project" / "REPOSITORY.md",
+                fill_binding(repository_template, adopt_binding(request, base)))
+    module = _pipeline_state()
+    state = module.load_state(folder)[0]
+    module.transition_state(folder, state.json(), {"branch": request.branch}, "router bound initial milestone")
+    request.journal_path.unlink()
+    return {**adopt_payload(request), "status": "complete", "base": base}
+
+
+def adopt_parser() -> argparse.ArgumentParser:
+    result = argparse.ArgumentParser(description="Create the GitHub repository of a project that has its state")
+    result.add_argument("command", choices=("adopt-preview", "adopt"))
+    result.add_argument("--folder", type=Path, required=True)
+    result.add_argument("--owner", required=True)
+    result.add_argument("--repo", required=True)
+    result.add_argument("--visibility", choices=("public", "private", "internal"), required=True)
+    result.add_argument("--description")
+    result.add_argument("--approval", help="adopt: the `approval` value of the preview that the owner approved")
+    result.add_argument("--repository-template", type=Path)
+    return result
+
+
+def adopt_main(argv: Sequence[str]) -> dict:
+    arguments = adopt_parser().parse_args(argv)
+    try:
+        request = adopt_request(arguments)
+        if arguments.command == "adopt-preview":
+            return adopt_preview(request)
+        if arguments.approval is None or arguments.repository_template is None:
+            raise BootstrapError("adopt requires --approval and the bundled --repository-template")
+        return adopt(request, arguments.approval, arguments.repository_template.resolve())
+    except _pipeline_state().PipelineStateError as error:
+        raise BootstrapError(str(error)) from error
+
+
 def parser() -> argparse.ArgumentParser:
     argument_parser = argparse.ArgumentParser(description=__doc__)
     argument_parser.add_argument("command", choices=("preview", "create"))
@@ -718,7 +1015,11 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
     try:
+        if argv and argv[0].startswith("adopt"):
+            print(json.dumps(adopt_main(argv), sort_keys=True))
+            return 0
         arguments = parser().parse_args(argv)
         request = request_from_arguments(arguments)
         if arguments.command == "preview":

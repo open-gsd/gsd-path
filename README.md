@@ -379,6 +379,8 @@ For an explicit new-GitHub request, the router previews the owner, visibility,
 default checkout, `gsd-path/M001` branch, and sibling linked worktree. A
 journaled helper performs the approved creation and safely resumes a matching
 partial remote/clone/worktree transaction; the default checkout stays clean.
+A project whose state was set up before its GitHub repository existed keeps its
+folder and state: the router offers to create the repository for it.
 
 ## Multi-repo milestones
 

@@ -139,7 +139,38 @@ GitHub repository and no owned `.project/STATE.md` is active for that request.
    contract; it reads REPOSITORY.md and records the binding under INTENT.md's
    Constraints.
 
-Never apply this transaction to an existing repository. The router binds an
+### Existing state without a repository
+
+Enter this transaction only when `route` returns `bind-initial` with mode
+`adopt-repository`: STATE.md exists and is unbound, the history has no commit
+or only commits of Path's own files, the folder holds no other work, and there
+is no origin, or an empty one. Say `route.offer` first. The folder stays the
+project; there is no second checkout.
+
+1. Obtain the GitHub owner, repository name, and visibility; do not infer them.
+   Run `bootstrap_repository.py adopt-preview --folder <absolute-root> --owner
+   <owner> --repo <name> --visibility <visibility>`, with `--description` when
+   given. It changes nothing.
+2. Present **Outcome** as the preview, **Review** with the GitHub URL, the
+   visibility, the branch, and every path in `files`: these installed Path files
+   become the first commit and are published. Existing Path commits are pushed as they are.
+   **Next** offers `Create repository and keep this state (recommended)`, or
+   `Resume verified repository transaction (recommended)` for `mode: resume`,
+   then `Change details` and `Cancel`.
+3. Only after approval, run `adopt` with the same arguments plus `--approval
+   <approval value of that preview>` and `--repository-template` with the bundled
+   `templates/repository.md`. The helper journals the approval in the Git
+   directory, creates the empty repository, pushes the default branch without
+   force, creates the milestone branch at that commit, writes REPOSITORY.md, and binds
+   STATE.md through its transition. It never overwrites content on GitHub.
+   After an interruption, preview again and resume.
+4. Rerun `route`. Do not run `bind-initial` as well.
+
+Mode `publish-first` means that the folder or its history holds the owner's own
+work. Do not run the transaction. Say `route.offer`, which names the other way,
+and wait. `bind-initial` without a mode is the ordinary binding below.
+
+Never apply the new-folder transaction to an existing repository. The router binds an
 existing repository with `pipeline_git.py bind-initial`; build never creates or
 selects a milestone branch.
 
@@ -385,7 +416,9 @@ to try once more. Follow the [renewal procedure](references/build-recovery.md)
 only with their explicit reply. An unattended run stops and never supplies
 the owner's words. `bind-initial`
 means initialization is complete and phase work must wait for the initial
-router binding: resolve the exact fetched `origin/<default_branch>` SHA, call `bind-initial` as
+router binding. With mode `adopt-repository` or `publish-first`, follow
+[Existing state without a repository](#existing-state-without-a-repository).
+Otherwise resolve the exact fetched `origin/<default_branch>` SHA, call `bind-initial` as
 above with `route.branch`, then persist its returned branch with
 `pipeline_state.py transition` using the route result's `state` phase and status plus its
 null branch and archive as expected fields. Set `--set-branch` to the helper's

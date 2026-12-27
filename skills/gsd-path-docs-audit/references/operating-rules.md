@@ -122,7 +122,8 @@ bundles this file; spawned agents follow their role brief instead.
   After validated PR integration, `bind-next --allow-missing-previous` may
   retire only the local previous branch when GitHub already auto-deleted its
   remote branch.
-  `bind-initial`, this handoff, and the approved new-repository bootstrap are
+  `bind-initial`, this handoff, and the approved repository bootstrap (`create`
+  for new folders, `adopt` for an existing unbound state) are
   the only bound-branch creation authorities, and the handoff's retirement
   push is the router's only bound-branch deletion authority. When a lookahead
   track exists, the router then calls `scripts/pipeline_state.py promote-next`;

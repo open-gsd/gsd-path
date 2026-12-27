@@ -271,7 +271,7 @@ applies exclusions there, so task and verify copies do not displace it.
 | Path | Role |
 | --- | --- |
 | `STATE.md` | Phase, branch, milestone, archive id |
-| `REPOSITORY.md` | Persistent new-GitHub checkout/worktree binding |
+| `REPOSITORY.md` | Persistent binding to a GitHub repository that Path created |
 | `CHARTER.md` | Program scope and vetoes (program flow; never archives) |
 | `ROADMAP.md` | Milestone slicing (program flow; never archives) |
 | `SYNTHESIS.md` | Program decisions at top level (program flow; never archives) |
