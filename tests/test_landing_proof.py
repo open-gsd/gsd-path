@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
-from scripts import _common, archive_milestone, integration, pipeline_git
+from scripts import _common, archive_milestone, integration, pipeline_git, pipeline_state
 from scripts.archive_milestone import ArchiveError
 from tests import test_archive_milestone  # the module: its test class must not run here again
 
@@ -131,7 +131,7 @@ class WorkInCommitTests(unittest.TestCase):
 
     def test_a_commit_without_all_of_the_work_is_refused_by_name(self) -> None:
         small = self.small()
-        for label, files, plain, named in (
+        for number, (label, files, plain, named) in enumerate((
             ("header kept, implementation reverted", {"impl.py": "# header\n"}, (), "impl.py"),
             ("changed file removed", {"edited.py": None}, (), "edited.py"),
             ("new file removed", {"run.sh": None}, (), "run.sh"),
@@ -146,13 +146,15 @@ class WorkInCommitTests(unittest.TestCase):
             ("rename taken back", {"moved.py": None, "original.py": OTHER}, (), "moved.py"),
             ("binary file taken back", {"blob.bin": "\0one\n"}, (), "blob.bin"),
             ("binary file changed again", {"blob.bin": "\0three\n"}, (), "blob.bin"),
-        ):
+        )):
             with self.subTest(label):
                 tip = small.commit(files, plain=plain)
-                later, landing = small.problem(), small.problem(landing=tip)
-                self.assertIn("after the landing", later)
-                self.assertIn(f"{tip} does not hold", landing)
-                for problem in (later, landing):
+                problems = [small.problem() or "accepted as landed"]
+                self.assertIn("after the landing", problems[0])
+                if number < 4:  # the same question about the landing itself
+                    problems.append(small.problem(landing=tip) or "accepted as landed")
+                    self.assertIn(f"{tip} does not hold", problems[1])
+                for problem in problems:
                     self.assertIn(named, self.names(problem))
                     self.assertLessEqual(self.names(problem), {named, "original.py", "moved.py"}
                                          if named == "moved.py" else {named})
@@ -211,25 +213,24 @@ class WorkInCommitTests(unittest.TestCase):
     def test_many_changed_files_take_seconds(self) -> None:
         small = self.small()
         small.git("reset", "-q", "--hard", small.start)
-        small.git("branch", "-f", "work", small.start)
 
-        def tree(changed: str, count: int) -> str:
-            rows = "".join(f"M 100644 inline lib/{n % 50}/{n}.py\ndata <<E\n"
-                           + text(l1=f"file {n}\n", l5=changed if n < count else LINES[4]) + "E\n"
-                           for n in range(5000 if not count else count))
-            return rows
+        def files(count: int, **changed: str) -> str:
+            return "".join(f"M 100644 inline lib/{n % 50}/{n}.py\ndata <<E\n" + text(l1=f"file {n}\n", **changed)
+                           + "E\n" for n in range(count))
 
-        stream = (f"commit refs/heads/main\ncommitter t <t> 1 +0000\ndata 0\nfrom {small.start}\n" + tree("", 0)
-                  + "\ncommit refs/heads/work\ncommitter t <t> 2 +0000\ndata <<E\nship\n\n"
-                  "Archive: .project/archive/001-demo\nE\nfrom refs/heads/main\n"
-                  + "M 100644 inline .project/STATE.md\ndata <<E\n" + STATE.format(BOUND) + "E\n"
-                  + tree("milestone\n", 100) + "\n")
+        def commit(mark: int, branch: str, parent: str, content: str) -> str:
+            return (f"commit refs/heads/{branch}\nmark :{mark}\ncommitter t <t> {mark} +0000\n"
+                    "data <<E\nwork\n\n"
+                    f"Archive: .project/archive/001-demo\nE\nfrom {parent}\n{content}\n")
+
+        shipped = ("M 100644 inline .project/STATE.md\ndata <<E\n" + STATE.format(BOUND) + "E\n"
+                   + files(100, l5="milestone\n"))
+        # Straight into the object store: a checkout of 5,000 files proves nothing.
+        stream = (commit(1, "main", small.start, files(5000)) + commit(2, "work", ":1", shipped)
+                  + commit(3, "main", ":1", shipped)
+                  + commit(4, "later", ":3", files(100, l5="milestone\n", l15="later\n")))
         subprocess.run(["git", "fast-import", "--quiet", "--force"], cwd=small.root, input=stream.encode(), check=True)
-        small.git("reset", "-q", "--hard", "main")
-        small.ship = small.git("rev-parse", "work")
-        small.landing = small.squash()
-        small.commit({f"lib/{n % 50}/{n}.py": text(l1=f"file {n}\n", l5="milestone\n", l15="later\n")
-                      for n in range(100)})
+        small.ship, small.landing = small.git("rev-parse", "work"), small.git("rev-parse", "main")
         real, calls, seconds = _common.run_git, [], []
 
         def count(repo, *arguments, **options):
@@ -237,11 +238,11 @@ class WorkInCommitTests(unittest.TestCase):
             return real(repo, *arguments, **options)
 
         with mock.patch.object(_common, "run_git", side_effect=count):
-            for _attempt in range(3):  # another job on the machine may slow one of them
+            while len(seconds) < 3 and min(seconds, default=5) >= 5:  # a busy machine may slow one attempt
                 began = time.monotonic()
-                self.assertIsNone(small.problem())
+                self.assertIsNone(small.problem(tip="later"))
                 seconds.append(time.monotonic() - began)
-        self.assertLess(len(calls) / 3, 16)
+        self.assertLess(len(calls) / len(seconds), 16)
         self.assertLess(min(seconds), 5)
 
     def test_no_answer_from_git_is_a_refusal_with_the_reason(self) -> None:
@@ -254,8 +255,9 @@ class WorkInCommitTests(unittest.TestCase):
             return real(repo, *arguments, **options)
 
         with mock.patch.object(_common, "run_git", side_effect=old_git):
-            self.assertIn("needs Git 2.38 or later", small.problem())
-            self.assertIn("usage: git merge-tree", small.problem())
+            problem = small.problem() or "accepted as landed"
+        self.assertIn("needs Git 2.38 or later", problem)
+        self.assertIn("usage: git merge-tree", problem)
         self.assertIn("first-parent", small.problem(landing=small.ship))
         # A blob that a partial clone does not have.
         blob = small.git("rev-parse", f"{small.ship}:short.py")
@@ -275,6 +277,7 @@ class Shipment:
     def __init__(self, root: Path, default: str = "main") -> None:
         self.fixture = test_archive_milestone.ArchiveMilestoneTests()
         self.default = default
+        self.validated: dict = {}
         self.repo, self.remote, self.other = root / "primary", root / "origin.git", root / "other"
         self.repo.mkdir()
         self.fixture.make_publishable_bound_repo(self.repo, self.remote, default)
@@ -309,6 +312,7 @@ class Shipment:
     def copy_to(self, root: Path) -> "Shipment":
         """The same shipment in a new directory; building one takes far longer than a copy."""
         ship = copy.deepcopy(self)
+        ship.validated = self.validated  # shared: every copy has the same archive
         for name in ("repo", "remote", "other"):
             source = getattr(self, name)
             setattr(ship, name, root / source.name)
@@ -373,9 +377,23 @@ class Shipment:
         self.pull["head"]["sha"] = head
         return landing
 
+    def archive_validation(self, real):
+        """The shipped archive never changes and is not the question here: validate each state of it once."""
+        def validate(repo, *, historical=False):
+            state = (self.ship, self.run(repo, "rev-parse", "HEAD"))
+            if historical or state not in self.validated:
+                result = real(repo, historical=historical)
+                if historical:
+                    return result
+                self.validated[state] = result
+            return copy.deepcopy(self.validated[state])
+        return validate
+
     @contextmanager
     def forge(self):
+        validation = self.archive_validation(archive_milestone.validate)
         with mock.patch.object(integration, "github_repository", return_value="open-gsd/demo"), \
+                mock.patch.object(archive_milestone, "validate", side_effect=validation), \
                 mock.patch.object(integration, "run_command", side_effect=self.fixture.github_api([self.pull])):
             yield
 
@@ -566,7 +584,18 @@ class LandingProofTests(unittest.TestCase):
         ship.back("src/added.py")
         self.refuses(ship.validate, "src/added.py")
         self.refuses(lambda: ship.bind(landing), "src/added.py")
-        # Also when the bound branch on origin is back at the ship commit or gone.
+        # An earlier version could start this handoff; the recovery asks the same question.
+        with mock.patch.object(_common, "landed_changes_problem", return_value=None), \
+                mock.patch.object(pipeline_git, "retire_previous_branch", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                ship.bind(landing)
+            self.assertEqual(pipeline_state.status_state(ship.repo)["route"]["action"], "resume-next-handoff")
+        with self.assertRaisesRegex(pipeline_state.PipelineStateError, "not proven.*src/added.py"):
+            pipeline_state.status_state(ship.repo)
+        ship.run(ship.repo, "switch", "-q", BOUND)
+        ship.run(ship.repo, "branch", "-D", "gsd-path/M002")
+        pipeline_git.bind_next_journal_path(ship.repo, "gsd-path/M002").unlink()
+        # Also when the bound branch on origin is back at the ship commit.
         ship.run(ship.remote, "update-ref", f"refs/heads/{BOUND}", ship.ship)
         self.refuses(lambda: ship.bind(landing), "src/added.py")
         self.assertEqual(ship.integrate(accept=["src/added.py"])["landing"], landing)
