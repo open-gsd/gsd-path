@@ -98,13 +98,13 @@ def _closed_recovery_belongs_to_abandoned_milestone(recovery, before, current, t
     if recovery.get("active"):
         return False
     milestone = before.milestone
-    if milestone is None or milestone == current.milestone:
+    if before.branch != current.branch:
         return False
-    event = f"milestone abandoned: {milestone};"
-    for line in text.splitlines():
-        if " — " not in line:
-            continue
-        if line.split(" — ", 2)[-1].startswith(event):
+    event = f"milestone abandoned: {milestone};" if milestone else "milestone abandoned: "
+    for phase, entry in reversed(list(_events(text))):
+        if entry.startswith(MARKER):
+            return False
+        if phase == "roadmap" and entry.startswith(event):
             return True
     return False
 

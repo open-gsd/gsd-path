@@ -1130,6 +1130,41 @@ sys.exit(pipeline_state.main())
         self.assertEqual(routed["route"]["phase"], "inspect")
         self.assertEqual(routed["state"]["milestone"], "next")
 
+    def abandon_repaired_build(self):
+        from scripts import archive_milestone
+        (self.project / "CHARTER.md").write_bytes(b"# Charter\n")
+        (self.project / "ROADMAP.md").write_bytes(
+            "# Roadmap\n\n### M001 — demo\n\nStatus: active\n".encode())
+        (self.project / "research").mkdir(exist_ok=True)
+        (self.project / "research/SYNTHESIS.md").write_bytes(b"# Synthesis\n")
+        self.commit()
+        archive_milestone.abandon(self.repo, "demo", "stop")
+
+    def test_reused_milestone_name_gets_its_own_recovery(self):
+        from scripts import build_recovery
+        self.close_plan_repair()
+        self.abandon_repaired_build()
+        self.cli("transition", "--expect-phase", "roadmap", "--expect-status", "active",
+                 "--expect-branch", "gsd-path/M001", "--expect-archive", "null",
+                 "--expect-milestone", "null", "--set-phase", "inspect", "--set-milestone", "demo",
+                 "--event", "roadmap approved after abandoned milestone: demo")
+        changed = self.cli("configure-integration", "--scope", "milestone", "--mode", "pull-request")
+        self.assertEqual(changed["state"]["integration"], "pull-request")
+        self.assertIsNone(build_recovery.context(self.repo))
+        # A later repair of the replacement build still owns its dispatch records.
+        self.rewrite_state(phase="build", status="blocked")
+        self.blocked_after_repairs("first", "second")
+        self.assertEqual(build_recovery.records_root(self.repo).name, git(self.repo, "rev-parse", "HEAD^"))
+
+    def test_abandon_retires_legacy_recovery_named_after_build_resumed(self):
+        from scripts import build_recovery
+        self.unnamed_base()
+        self.blocked_after_repairs("first", "second")
+        self.name_milestone("null", "demo")
+        self.abandon_repaired_build()
+        self.assertIsNone(build_recovery.context(self.repo))
+        self.assertEqual(self.cli("route")["route"]["phase"], "roadmap")
+
     def test_unsettled_reviewer_blocks_recovery(self):
         from scripts import dispatch_driver
         record = dispatch_driver.records_root(self.repo) / "reviews/wave-1/attempt-1/state.json"
