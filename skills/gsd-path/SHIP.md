@@ -339,9 +339,10 @@ The persisted `STATE.archive` field is the transaction identity.
    `Default branch`); when the command reports
    `remote default must be <recorded>`, stop and report it. When it returns
    `awaiting-merge`, report the member PR
-   link, stop, and rerun the same command after the user merges it; never
-   merge a member PR yourself. When it returns `integrated`, keep its `body`
-   for the ship commit below. When it refuses with
+   link, tell the owner to leave auto-merge off, and stop. Rerun the same
+   command after the user merges it. Never merge a member PR yourself.
+   When it returns `integrated`, keep its `body` for the ship commit below.
+   When it refuses with
    `member reviewed HEAD reached <default> outside Path`, the member's work
    was already published past its reviewed HEAD by an earlier user-approved
    step: present the member, its reviewed HEAD, and the live default-branch
@@ -351,6 +352,19 @@ The persisted `STATE.archive` field is the transaction identity.
    the bound branch and an `adopted-landing` milestone tag at that tip and
    makes no merge. A mismatched or stale SHA is refused, and a later rerun
    validates the adoption without the flag.
+   If GitHub recorded auto-merge, even briefly, stop and report the PR.
+   Once merged, show the owner the member name, reviewed HEAD and full
+   landing SHA. Only the owner may run this in their own terminal, with
+   the placeholders filled in. Never run it for them.
+
+   ```bash
+   python3 <absolute archive_milestone.py> close-members --repo <root> --accept-auto-merge <member>=<40-hex landing SHA>
+   ```
+
+   The PR must have a human merger, no merge queue, and a two-parent
+   merge on the default branch's first-parent history with the reviewed
+   HEAD as second parent. Each member needs its own decision. Once the
+   tag is published, resume with ordinary `close-members`.
 5. Only after preflight passes, record shipment through the journaled helper;
    for a program it atomically replaces both ROADMAP.md and STATE.md, setting
    the current entry to `Status: shipped` with the exact `Archive:` pointer:
@@ -423,8 +437,27 @@ The persisted `STATE.archive` field is the transaction identity.
      PR is open, the helper returns `status: awaiting-merge`. Present
      **Outcome**, link
      the returned PR as **Review**, and state in **Next** that the user must
-     merge it with GitHub's merge-commit or rebase method. Stop this ship
-     invocation; Path never enables auto-merge or merges the PR.
+     merge it with GitHub's merge-commit or rebase method and leave
+     auto-merge off. Stop this ship invocation. Never merge the PR or
+     enable auto-merge for the user.
+     If GitHub recorded auto-merge, even before a manual merge, stop.
+     Once merged, report the PR, ship commit and full landing SHA. Only
+     the owner may accept that landing by running the following command
+     in their own terminal. Fill in every placeholder and stop.
+
+     ```bash
+     python3 <absolute archive_milestone.py> integrate --repo <root> --slug <STATE.milestone> --accept-auto-merge <40-hex landing SHA>
+     ```
+
+     The same merge checks apply as for a member, with the exact ship
+     commit as PR head and second parent. The milestone landing proof
+     needs Git 2.38 or later. Neither a squash nor a rebase qualifies. Each
+     repository's milestone tag records `Auto-Merge: accepted` for its
+     own landing. If interrupted before publication, the owner must
+     repeat the command. After publication, resume normally and check
+     `validate-integrated`. After acceptance and until `bind-next`, a later
+     change that the landing proof lists under `Changed later` requires
+     the owner to approve that version with `--accept-later <path>`.
      While awaiting-merge, a red required forge check may instead be rolled
      back before anything is merged or tagged (#457): when the user rules the
      failing check must be fixed rather than merged, run
@@ -494,8 +527,10 @@ The persisted `STATE.archive` field is the transaction identity.
    The ruling chooses the commit; it does not replace the proof. The named
    commit must be on `main`'s first-parent history and hold the shipped `.project`.
 
-   The proof for an adopted landing and for an updated PR: Git merges the ship
-   commit once more into the landing, with the commit where the milestone branch
+   The coordinator checks the milestone landing for an adoption, an updated PR
+   or an accepted auto-merge. Member repositories keep their own merge and tag
+   checks. To prove the milestone landed, Git merges the ship commit once more
+   into the landing, with the commit where the milestone branch
    left `main` as merge base. When that merge changes no file and no mode and has
    no conflict, the work is there. The current `main` must pass the same test.
    Every file that Git names is asked about, except one that stands under this

@@ -5273,9 +5273,15 @@ def closed_shell_execution_reason(
     return None
 
 
-def runtime_hotfix_invocation(tokens):
-    """True when any simple command, prefixed or wrapped, names isolation.py then runtime-hotfix."""
+def operator_only_reason(tokens):
+    """Check operator-only recoveries in simple and wrapped commands."""
     for segment in command_segments(tokens):
+        # The same option records owner approval for either kind of PR.
+        # Check the option itself so paths, modules and redirections are immaterial.
+        for token in segment:
+            name = token.lstrip("$").partition("=")[0]
+            if name == "--accept-auto-merge":
+                return "--accept-auto-merge is operator-only. Ask the owner to run it in their terminal"
         for index, (token, following) in enumerate(zip(segment, [*segment[1:], ""])):
             if following != "runtime-hotfix":
                 continue
@@ -5292,14 +5298,20 @@ def runtime_hotfix_invocation(tokens):
             if token == "-" or token.replace("\\", "/").rsplit("/", 1)[-1] == "isolation.py" or (
                 module is not None and module.rsplit(".", 1)[-1] == "isolation"
             ):
-                return True
+                return (
+                    "isolation.py runtime-hotfix records the owner authorization a "
+                    "landing trusts; it is operator-only — request the hotfix from "
+                    "the orchestrator instead of running it"
+                )
         try:
             wrapped = wrapped_command_tokens(segment, expand_parameters=False)
         except ValueError:  # the shape checks below refuse what cannot be unwrapped
             continue
-        if wrapped is not None and runtime_hotfix_invocation(wrapped):
-            return True
-    return False
+        if wrapped is not None:
+            reason = operator_only_reason(wrapped)
+            if reason:
+                return reason
+    return None
 
 
 def command_denial(command, working_directories, allow_destructive=True):
@@ -5315,16 +5327,9 @@ def command_denial(command, working_directories, allow_destructive=True):
         ):
             return None
         bundled_helper = bundled_helper_invocation(command, tokens, working_directories)
-        # runtime-hotfix is an operator-only recovery (#480): its receipt is
-        # the owner authorization a landing later trusts, so an agent running
-        # the command self-authorizes. Deny by subcommand name regardless of
-        # the script's path.
-        if runtime_hotfix_invocation(tokens):
-            return (
-                "isolation.py runtime-hotfix records the owner authorization a "
-                "landing trusts; it is operator-only — request the hotfix from "
-                "the orchestrator instead of running it"
-            )
+        reason = operator_only_reason(tokens)
+        if reason:
+            return reason
         destructive = list(destructive_shell_invocations(tokens))
         if destructive and (
             not allow_destructive

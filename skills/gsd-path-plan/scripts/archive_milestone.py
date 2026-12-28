@@ -2037,7 +2037,7 @@ def tag_metadata_fields(project: Path, tag_ref: str) -> dict[str, str]:
     )
     fields: dict[str, str] = {}
     for line in message.splitlines():
-        match = re.fullmatch(r"(Mode|Pull-Request|Ship|Landing): (.+)", line)
+        match = re.fullmatch(r"(Mode|Pull-Request|Ship|Landing|Auto-Merge): (.+)", line)
         if match:
             if match.group(1) in fields:
                 raise ArchiveError("milestone tag repeats metadata")
@@ -2068,7 +2068,8 @@ def accept_rebased_ship(
         fields = tag_metadata_fields(project, tag_ref)
     except ArchiveError:
         return None
-    if fields.get("Mode") != "pull-request":
+    # The auto-merge override never covers a rebase landing.
+    if fields.get("Mode") != "pull-request" or "Auto-Merge" in fields:
         return None
     original = fields.get("Ship")
     if not original or fields.get("Landing") != ship_commit:
@@ -2241,8 +2242,16 @@ def validate(repo: Path, *, historical: bool = False) -> dict:
     return result
 
 
+class _ArchiveParser(argparse.ArgumentParser):
+    def _get_option_tuples(self, option_string):
+        # argparse resolves exact names first. Keep the old short forms of
+        # --accept-later and --adopt-landed-member, never abbreviate a new approval.
+        return [item for item in super()._get_option_tuples(option_string)
+                if item[1] != "--accept-auto-merge"]
+
+
 def parser() -> argparse.ArgumentParser:
-    argument_parser = argparse.ArgumentParser(description=__doc__)
+    argument_parser = _ArchiveParser(description=__doc__)
     subparsers = argument_parser.add_subparsers(dest="command", required=True)
 
     prepare_parser = subparsers.add_parser("prepare", help="prepare or resume an archive transaction")
@@ -2306,6 +2315,11 @@ def parser() -> argparse.ArgumentParser:
         ),
     )
 
+    close_members_parser.add_argument(
+        "--accept-auto-merge", action="append", default=[], metavar="MEMBER=SHA",
+        help="operator only: accept auto-merge on a member PR at its exact merged landing",
+    )
+
     integrate_parser = subparsers.add_parser(
         "integrate",
         help="resume and publish the shipped milestone integration",
@@ -2343,6 +2357,16 @@ def parser() -> argparse.ArgumentParser:
             "a file of the milestone that a refusal named, when a person looked and wants "
             "what the default branch holds; repeat for each file. The milestone tag records "
             "the content: another change of the file asks again"
+        ),
+    )
+    integrate_parser.add_argument(
+        "--accept-auto-merge", action="append", default=[],
+        metavar="SHA",
+        help=(
+            "user-approved recovery when the merged milestone pull request had "
+            "auto-merge enabled; SHA is the 40-hex landing, which must be a "
+            "two-parent merge of the ship commit. The milestone tag records the "
+            "override. Pull-request integration only"
         ),
     )
 
@@ -2385,6 +2409,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 from . import integration
             else:
                 import integration
+        if arguments.command in {"integrate", "close-members"}:
+            targets: dict[str, str] = {}
+            for item in arguments.accept_auto_merge:
+                member = arguments.command == "close-members"
+                name, _, sha = item.partition("=") if member else ("", "", item)
+                if (member and not name) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+                    form = "MEMBER=SHA (40-hex)" if member else "a 40-hex SHA"
+                    print(f"--accept-auto-merge expects {form}, got {item!r}", file=sys.stderr)
+                    return 2
+                if name in targets:
+                    print(f"--accept-auto-merge repeats {name or 'the milestone'}", file=sys.stderr)
+                    return 2
+                targets[name] = sha.lower()
+            if targets:
+                conflicts = (targets.keys() & {item.partition("=")[0] for item in arguments.adopt_landed_member}
+                             if arguments.command == "close-members" else
+                             arguments.adopt_landed is not None or arguments.adopt_published_bound is not None)
+                if conflicts:
+                    print("--accept-auto-merge cannot be combined with adoption for the same target", file=sys.stderr)
+                    return 2
         if arguments.command == "prepare":
             result = prepare(arguments.repo, arguments.slug)
         elif arguments.command == "render-manifest":
@@ -2414,7 +2458,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     print(parser_error, file=sys.stderr)
                     return 2
                 adopt[name] = sha
-            result = integration.close_members(arguments.repo, adopt=adopt or None)
+            result = integration.close_members(arguments.repo, adopt=adopt or None, accept_auto_merge=targets or None)
         elif arguments.command == "integrate":
             adopt_bound = arguments.adopt_published_bound
             if adopt_bound is not None:
@@ -2430,8 +2474,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 adopt_landed = adopt_landed.lower()
                 if not re.fullmatch(r"[0-9a-f]{40}", adopt_landed):
                     raise ArchiveError(f"--adopt-landed expects a 40-hex SHA, got {adopt_landed!r}")
+            accept_landing = targets.get("")
             result = integration.integrate(
-                arguments.repo, arguments.slug, adopt_bound, adopt_landed, arguments.accept_later)
+                arguments.repo, arguments.slug, adopt_bound, adopt_landed, arguments.accept_later,
+                accept_auto_merge=accept_landing,
+            )
         else:
             result = validate(arguments.repo)
     except (ArchiveError, OSError) as error:

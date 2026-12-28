@@ -5158,6 +5158,34 @@ class RuntimeHotfixRefGuardTests(unittest.TestCase):
             f"--expected-head {'a' * 40} --ruling 'Try one more repair of wave one.'"))
         self.assertEqual(status, 0, error + output)
 
+    def test_auto_merge_guard_windows_shells(self) -> None:
+        for action, prefix in (("close-members", "web="), ("integrate --slug demo", "")):
+            base = rf"py -3 .\scripts\archive_milestone.py {action} --repo ."
+            flag = f"--accept-auto-merge={prefix}{'a' * 40}"
+            event = self.event(f"& {base} {flag}")
+            event["tool_name"] = "PowerShell"
+            status, output, error = run_guard(event)
+            self.assertEqual(status, 2, error + output)
+            self.assertIn("operator-only", output)
+            for command in (
+                f'powershell.exe -NoProfile -Command "& {base} {flag}"',
+                f"pwsh -c '{base} {flag}'",
+                f'cmd.exe /d /s /c "{base} {flag}"',
+                f"python -Bm scripts.archive_milestone {action} {flag}",
+                f"python - {action} {flag} < scripts/archive_milestone.py",
+            ):
+                with self.subTest(command=command):
+                    status, output, error = run_guard(self.event(command))
+                    self.assertEqual(status, 2, error + output)
+                    self.assertIn("operator-only", output)
+
+    def test_agent_cannot_accept_member_auto_merge(self) -> None:
+        command = "python3 scripts/archive_milestone.py close-members --repo . --accept-auto-merge"
+        for invocation in (f"{command} web={'a' * 40}", f"sh -c '{command}=web={'a' * 40}'"):
+            status, output, error = run_guard(self.event(invocation))
+            self.assertEqual(status, 2, error + output)
+            self.assertIn("operator-only", output)
+
     def test_agent_cannot_run_runtime_hotfix_in_any_command_shape(self) -> None:
         tail = f"runtime-hotfix --repo . --task-id T001 --runtime {'1' * 64} --authorized-by x"
         for command in (
@@ -5201,6 +5229,27 @@ class RuntimeHotfixRefGuardTests(unittest.TestCase):
                 status, output, error = run_guard(self.event(command))
                 self.assertEqual(status, 2, error + output)
                 self.assertIn("refs/gsd-path/", output)
+
+    def test_agent_cannot_accept_auto_merge(self) -> None:
+        base = "scripts/archive_milestone.py integrate --repo . --slug demo"
+        for command in (
+            f"python3 {base} --accept-auto-merge {'a' * 40}",
+            f"python3 {base} --accept-auto-merge={'a' * 40}",
+            f"sh -c 'python3 {base} --accept-auto-merge {'a' * 40}'",
+            f"python3 -m scripts.archive_milestone integrate --accept-auto-merge {'a' * 40}",
+            f"python3 {base} $'--accept-auto-merge' {'a' * 40}",
+            f"python3 scripts/archive_milestone.py $'integrate' --accept-auto-merge {'a' * 40}",
+            f"cd /tmp && python3 {self.repo}/scripts/archive_milestone.py </dev/null integrate --accept-auto-merge {'a' * 40}",
+        ):
+            with self.subTest(command=command):
+                status, output, error = run_guard(self.event(command))
+                self.assertEqual(status, 2, error + output)
+                self.assertIn("operator-only", output)
+        status, output, error = run_guard(self.event(f"python3 {base}"))
+        self.assertNotIn("operator-only", output + error)
+        # --ac is the existing abbreviation of --accept-later.
+        status, output, error = run_guard(self.event(f"python3 {base} --ac one.py"))
+        self.assertNotIn("operator-only", output + error)
 
     def test_agent_cannot_push_or_fetch_into_path_owned_refs(self) -> None:
         ref = f"refs/gsd-path/runtime-hotfix/T001-{'a' * 40}"

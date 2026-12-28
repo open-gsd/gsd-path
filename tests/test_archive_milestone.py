@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -6666,6 +6668,326 @@ Waves checked: 1
                 self.git(remote, "show-ref", "--tags", "--quiet").returncode,
                 0,
             )
+
+    def auto_merged_pull_request(self, root: Path, *, rebase: bool = False):
+        repo = root / "primary"
+        repo.mkdir()
+        remote = root / "origin.git"
+        self.make_publishable_bound_repo(repo, remote)
+        self.enable_pull_request_integration(repo)
+        archive_name, ship_sha = self.ship_canonical_bound(repo)
+        self.git(repo, "push", "-q", "origin", "gsd-path/M001")
+        if rebase:
+            landing = self.rebase_merge(repo, ship_sha, moved=False)
+        else:
+            landing = self.integrate_bound(
+                repo,
+                archive_name,
+                ship_sha,
+                tag=False,
+                subject="Merge pull request #7 from open-gsd/gsd-path/M001",
+            )
+            self.git(repo, "push", "-q", "origin", f"{landing}:refs/heads/main")
+        return repo, remote, archive_name, ship_sha, landing
+
+    @contextlib.contextmanager
+    def github_with_auto_merge(
+        self, pull: dict, *, enabled: bool = True, actor: str = "User", queued: bool = False
+    ):
+        normal = self.github_api([pull], merge_actor=actor)
+
+        def run(*arguments: str) -> subprocess.CompletedProcess[str]:
+            result = normal(*arguments)
+            if self.is_github_api(arguments, "graphql"):
+                payload = json.loads(result.stdout)
+                timeline = payload["data"]["repository"]["pullRequest"]
+                if enabled:
+                    timeline["autoMerge"] = {"nodes": [{"__typename": "AutoMergeEnabledEvent"}]}
+                if queued:
+                    timeline["mergeQueue"] = {"nodes": [{"__typename": "AddedToMergeQueueEvent"}]}
+                result.stdout = json.dumps(payload)
+            return result
+
+        with (
+            mock.patch.object(integration, "github_repository", return_value="open-gsd/demo"),
+            mock.patch.object(integration, "run_command", side_effect=run),
+        ):
+            yield
+
+    def test_accept_auto_merge_refuses_other_integration_modes(self) -> None:
+        for enable in (None, self.enable_external_landing_integration):
+            with self.subTest(enable=enable), tempfile.TemporaryDirectory() as temporary_directory:
+                root = Path(temporary_directory)
+                repo = root / "primary"
+                repo.mkdir()
+                self.make_publishable_bound_repo(repo, root / "origin.git")
+                if enable is not None:
+                    enable(repo)
+                self.ship_canonical_bound(repo)
+                status, errors = self.accept_auto_merge(repo, "a" * 40)
+                self.assertEqual(status, 1)
+                self.assertIn("applies only to pull-request integration", errors)
+
+    def test_accept_auto_merge_refuses_duplicate_and_conflicting_targets_before_dispatch(self) -> None:
+        sha = "a" * 40
+        for command, target, other, conflicts in (
+            (["integrate", "--slug", "demo"], sha, "b" * 40,
+             [["--adopt-landed", sha], ["--adopt-published-bound", sha]]),
+            (["close-members"], "web=" + sha, "web=" + "b" * 40,
+             [["--adopt-landed-member", "web=" + sha]]),
+        ):
+            for extra in [*conflicts, ["--accept-auto-merge", target], ["--accept-auto-merge=" + other]]:
+                with self.subTest(extra=extra), mock.patch.object(integration, "integrate") as integrate, \
+                        mock.patch.object(integration, "close_members") as close, \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(archive_milestone.main(
+                        [*command, "--repo", ".", "--accept-auto-merge", target, *extra]), 2)
+                    integrate.assert_not_called()
+                    close.assert_not_called()
+
+    def test_accept_auto_merge_preserves_existing_abbreviations_and_repeated_adoption(self) -> None:
+        args = archive_milestone.parser().parse_args(["integrate", "--repo", ".", "--slug", "demo",
+                                                     "--ac", "file"])
+        self.assertEqual(args.accept_later, ["file"])
+        with mock.patch.object(integration, "close_members", return_value={}) as close, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(archive_milestone.main([
+                "close-members", "--repo", ".", "--a", "web=" + "a" * 40,
+                "--adopt-landed-member", "web=" + "b" * 40]), 0)
+            self.assertEqual(close.call_args.kwargs["adopt"], {"web": "b" * 40})
+
+    def test_accept_auto_merge_rejects_a_malformed_sha(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            status, errors = self.accept_auto_merge(Path(temporary_directory), "abc")
+        self.assertEqual(status, 2)
+        self.assertIn("40-hex SHA", errors)
+
+    def test_accept_auto_merge_keeps_the_human_merger_and_merge_queue_rules(self) -> None:
+        cases = {"merged by a human": ("Bot", False), "merge queue": ("User", True)}
+        for expected, (actor, queued) in cases.items():
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as temporary_directory:
+                repo, remote, _name, ship_sha, landing = self.auto_merged_pull_request(
+                    Path(temporary_directory)
+                )
+                pull = self.merged_pull_request(ship_sha, landing)
+                with self.github_with_auto_merge(pull, actor=actor, queued=queued):
+                    status, errors = self.accept_auto_merge(repo, landing.upper())
+                self.assertEqual(status, 1)
+                self.assertIn(expected, errors)
+                self.assert_no_milestone_tag(remote)
+
+    def test_forged_auto_merge_tag_is_refused(self) -> None:
+        for enabled, value, expected in (
+            (False, "accepted", "never enabled auto-merge"),
+            (True, "yes", "invalid auto-merge metadata"),
+        ):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as temporary_directory:
+                repo, _remote, archive_name, ship_sha, landing = self.auto_merged_pull_request(
+                    Path(temporary_directory)
+                )
+                pull = self.merged_pull_request(ship_sha, landing)
+                tag = f"milestone/{archive_name}"
+                message = integration.pull_request_tag_message(
+                    archive_name, pull["html_url"], ship_sha, landing
+                )
+                self.git(repo, "tag", "-a", "-m", f"{message}\nAuto-Merge: {value}", tag, landing)
+                self.git(repo, "push", "-q", "origin", f"refs/tags/{tag}")
+                with self.github_with_auto_merge(pull, enabled=enabled):
+                    with self.assertRaisesRegex(archive_milestone.ArchiveError, expected):
+                        integration.validate_integrated(repo, "demo")
+
+    def accept_auto_merge(self, repo: Path, landing: str) -> tuple[int, str]:
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()):
+            status = archive_milestone.main(
+                ["integrate", "--repo", str(repo), "--slug", "demo", "--accept-auto-merge", landing]
+            )
+        return status, errors.getvalue()
+
+    def assert_no_milestone_tag(self, remote: Path) -> None:
+        self.assertNotEqual(
+            self.git(remote, "show-ref", "--tags", "--quiet").returncode, 0
+        )
+
+    def test_accept_auto_merge_tags_the_landing_and_stays_valid(self) -> None:
+        # Issue #629: the auto-merge timeline event is permanent.
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            repo, remote, archive_name, ship_sha, landing = self.auto_merged_pull_request(
+                Path(temporary_directory)
+            )
+            pull = self.merged_pull_request(ship_sha, landing)
+            with self.github_with_auto_merge(pull):
+                with self.assertRaisesRegex(
+                    archive_milestone.ArchiveError,
+                    "integrate --accept-auto-merge <SHA>.*close-members --accept-auto-merge <member>=<SHA>",
+                ):
+                    integration.integrate(repo, "demo")
+                self.assert_no_milestone_tag(remote)
+
+                status, errors = self.accept_auto_merge(repo, landing)
+                self.assertEqual(status, 0, errors)
+                tag = f"refs/tags/milestone/{archive_name}"
+                original = self.git(remote, "rev-parse", tag).stdout.strip()
+                self.assertEqual(integration.integrate(repo, "demo")["landing"], landing)
+                self.assertEqual(self.accept_auto_merge(repo, landing), (0, ""))
+                self.assertEqual(self.git(remote, "rev-parse", tag).stdout.strip(), original)
+                validated = integration.validate_integrated(repo, "demo")
+
+            self.assertEqual(validated["landing"], landing)
+            landed = Path(temporary_directory) / "validation"
+            self.git(repo, "worktree", "add", "-b", "validate-landed", str(landed), landing)
+            with self.github_with_auto_merge(pull):
+                self.assertEqual(
+                    integration.validate_integrated(
+                        landed, "demo", refresh=False, historical=True
+                    )["landing"],
+                    landing,
+                )
+            contents = self.git(
+                remote, "for-each-ref", "--format=%(contents)", f"refs/tags/milestone/{archive_name}"
+            ).stdout
+            self.assertIn("Auto-Merge: accepted", contents.splitlines())
+            # bind-next reads the same tag through its own parser.
+            self.assertEqual(
+                pipeline_git._require_tag_integration_proof(
+                    repo, ship_sha, "origin/main", "gsd-path/M001"
+                ),
+                landing,
+            )
+
+            bound = pipeline_git.bind_next_milestone_branch(
+                repo, "gsd-path/M002", "gsd-path/M001", ship_sha, "origin/main", landing, landing)
+            self.assertEqual(bound["status"], "bound")
+
+    def test_accept_auto_merge_refuses_squash_and_existing_adoption(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            repo, remote, ship, landing = self.make_squash_landed_shipment(Path(root))
+            with self.github_with_auto_merge(self.merged_pull_request(ship, landing)):
+                status, errors = self.accept_auto_merge(repo, landing)
+                self.assertEqual(status, 1)
+                self.assertIn("two-parent", errors)
+                self.assert_no_milestone_tag(remote)
+            with mock.patch.object(integration, "github_repository", return_value="open-gsd/demo"), \
+                    mock.patch.object(integration, "run_command", side_effect=self.closed_pull_api(ship)):
+                integration.integrate(repo, "demo", adopt_landed=landing)
+                status, errors = self.accept_auto_merge(repo, landing)
+                self.assertEqual(status, 1)
+                self.assertIn("--accept-auto-merge", errors)
+
+    def test_accept_auto_merge_keeps_competing_pr_check(self) -> None:
+        ship, updated, landing = "a" * 40, "b" * 40, "c" * 40
+        original = self.merged_pull_request(ship, landing)
+        competing = self.merged_pull_request(updated, landing)
+        competing.update(number=8, html_url="https://github.com/open-gsd/demo/pull/8")
+        with mock.patch.object(integration, "github_api_json", return_value=[[original, competing]]), \
+                mock.patch.object(integration, "run_git", return_value=subprocess.CompletedProcess([], 0)), \
+                self.assertRaisesRegex(integration.ArchiveError, "multiple pull requests"):
+            integration.find_pull_request("open-gsd/demo", "gsd-path/M001", ship, project=Path("."), exact_head=True)
+
+    def test_accept_auto_merge_rechecks_landing_and_head(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            repo, remote, archive, ship, landing = self.auto_merged_pull_request(Path(root))
+            pull = self.merged_pull_request(ship, landing)
+            real = integration._common.run_git
+
+            def old_git(repo, *args, **kwargs):
+                if args[0] == "merge-tree":
+                    return subprocess.CompletedProcess(args, 129, "", "usage: git merge-tree")
+                return real(repo, *args, **kwargs)
+
+            with self.github_with_auto_merge(pull):
+                with mock.patch.object(integration._common, "run_git", side_effect=old_git):
+                    status, errors = self.accept_auto_merge(repo, landing)
+                    self.assertEqual(status, 1)
+                    self.assertIn("Git 2.38", errors)
+                self.assert_no_milestone_tag(remote)
+                # Even a head the normal updated-branch fallback would allow is ineligible.
+                pull["head"]["sha"] = landing
+                with mock.patch.object(integration._common, "updated_head_problem", return_value=None):
+                    self.assertEqual(self.accept_auto_merge(repo, landing)[0], 1)
+                self.assert_no_milestone_tag(remote)
+                pull["head"]["sha"] = ship
+                self.assertEqual(self.accept_auto_merge(repo, landing), (0, ""))
+                later = self.git(repo, "commit-tree", f"{ship}^{{tree}}", "-p", landing,
+                                 "-p", ship, "-m", "A different merge").stdout.strip()
+                self.assertEqual(self.git(repo, "push", "origin", f"{later}:main").returncode, 0)
+                pull["merge_commit_sha"] = later
+                with self.assertRaisesRegex(integration.ArchiveError, "landing"):
+                    integration.integrate(repo, "demo")
+                self.assertEqual(self.accept_auto_merge(repo, later)[0], 1)
+                with self.assertRaisesRegex(integration.ArchiveError, "landing"):
+                    integration.validate_integrated(repo, "demo")
+                self.assertEqual(self.git(remote, "rev-parse", f"milestone/{archive}^{{}}").stdout.strip(), landing)
+
+    def test_accept_auto_merge_rejects_updated_second_parent_at_bind_next(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            repo, _, archive, ship, landing = self.auto_merged_pull_request(Path(root))
+            updated = self.git(repo, "commit-tree", f"{ship}^{{tree}}", "-p", ship,
+                               "-p", landing, "-m", "Update branch").stdout.strip()
+            later = self.git(repo, "commit-tree", f"{ship}^{{tree}}", "-p", landing,
+                             "-p", updated, "-m", "Merge updated head").stdout.strip()
+            self.assertEqual(self.git(repo, "push", "origin", f"{later}:main").returncode, 0)
+            pull = self.merged_pull_request(ship, later)
+            with self.github_with_auto_merge(pull):
+                status, errors = self.accept_auto_merge(repo, later)
+                self.assertEqual(status, 1)
+                self.assertIn("second parent", errors)
+            tag = f"milestone/{archive}"
+            message = integration.pull_request_tag_message(archive, pull["html_url"], ship, later, True)
+            self.git(repo, "tag", "-a", tag, "-m", message, later)
+            self.git(repo, "push", "origin", f"refs/tags/{tag}")
+            with mock.patch.object(pipeline_git._common, "merge_landing_problem", return_value=None), \
+                    self.assertRaisesRegex(pipeline_git.PipelineGitError, "topology"):
+                pipeline_git.bind_next_milestone_branch(
+                    repo, "gsd-path/M002", "gsd-path/M001", ship, "origin/main", later, later)
+
+    def test_accept_auto_merge_refuses_another_landing_sha(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            repo, remote, _name, ship_sha, landing = self.auto_merged_pull_request(
+                Path(temporary_directory)
+            )
+            with self.github_with_auto_merge(self.merged_pull_request(ship_sha, landing)):
+                status, errors = self.accept_auto_merge(repo, ship_sha)
+            self.assertEqual(status, 1)
+            self.assertIn("must name the landing", errors)
+            self.assert_no_milestone_tag(remote)
+
+    def test_accept_auto_merge_refuses_a_rebase_landing(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            repo, remote, _name, ship_sha, landing = self.auto_merged_pull_request(
+                Path(temporary_directory), rebase=True
+            )
+            with self.github_with_auto_merge(self.merged_pull_request(ship_sha, landing)):
+                status, errors = self.accept_auto_merge(repo, landing)
+            self.assertEqual(status, 1)
+            self.assertIn("two-parent merge commit", errors)
+            self.assert_no_milestone_tag(remote)
+
+    def test_accept_auto_merge_refuses_a_pr_that_never_enabled_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            repo, remote, _name, ship_sha, landing = self.auto_merged_pull_request(
+                Path(temporary_directory)
+            )
+            pull = self.merged_pull_request(ship_sha, landing)
+            with self.github_with_auto_merge(pull, enabled=False):
+                status, errors = self.accept_auto_merge(repo, landing)
+            self.assertEqual(status, 1)
+            self.assertIn("never enabled auto-merge", errors)
+            self.assert_no_milestone_tag(remote)
+
+    def test_accept_auto_merge_refuses_an_unmerged_pr(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            repo, remote, _name, ship_sha, landing = self.auto_merged_pull_request(
+                Path(temporary_directory)
+            )
+            pull = self.merged_pull_request(ship_sha, landing)
+            # GitHub gives an open PR a speculative merge SHA too.
+            pull.update(state="open", merged_at=None)
+            with self.github_with_auto_merge(pull):
+                status, errors = self.accept_auto_merge(repo, landing)
+            self.assertEqual(status, 1)
+            self.assertIn("must name the landing", errors)
+            self.assert_no_milestone_tag(remote)
 
     def test_pull_request_integration_rejects_bot_merge_before_tag(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
