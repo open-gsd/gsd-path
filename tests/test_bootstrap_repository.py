@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from scripts import bootstrap_repository
+from scripts import _common, bootstrap_repository, isolation
 from tests._platform import requires_symlink
 
 
@@ -700,6 +700,117 @@ Primary worktree: <primary-worktree>
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("transaction directory", result.stderr)
             self.assertEqual(list(outside.iterdir()), [])
+
+
+class BootstrapPreflightTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        binary, self.remotes = BootstrapRepositoryTests().write_fake_gh(root)
+        environment = mock.patch.dict(os.environ, {
+            "PATH": f"{binary}{os.pathsep}{os.environ['PATH']}", "FAKE_GH_ROOT": str(self.remotes),
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.workspace, self.managed = root / "workspace", root / "managed"
+        self.workspace.mkdir()
+        self.managed.mkdir()
+        self.request = bootstrap_repository.BootstrapRequest(
+            str(self.workspace), "acme", "demo", "private", str(self.workspace / "demo"),
+            str(self.managed / "primary"), "gsd-path/M001", None)
+        self.commands = []
+        self.refuse = None
+        run = _common._run_exact
+
+        def record(arguments, **kwargs):
+            args = tuple(arguments)
+            self.commands.append(args)
+            if self.refuse in ("remove", "leave") and "worktree" in args and "remove" in args:
+                failure, self.refuse = self.refuse, None
+                if failure == "leave":
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                return subprocess.CompletedProcess(args, 1, "", "fatal: .git/worktrees: Permission denied")
+            if "worktree" in args and "add" in args and self.refuse in ("all", "real"):
+                if self.refuse == "all" or "--no-checkout" not in args:
+                    return subprocess.CompletedProcess(args, 1, "", "fatal: .git/worktrees: Permission denied")
+            return run(arguments, **kwargs)
+
+        for patch in (mock.patch.object(_common, "_run_exact", side_effect=record),
+                      mock.patch.object(isolation, "claude_code_version", return_value="2.1.325")):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def create(self):
+        return bootstrap_repository.create(self.request, STATE_TEMPLATE, STATE_TEMPLATE.with_name("repository.md"))
+
+    def test_first_refusal_precedes_journal_and_remote(self):
+        self.refuse = "all"
+        with self.assertRaises(bootstrap_repository.BootstrapError) as error:
+            self.create()
+        self.assertFalse(any(args[1:3] == ("repo", "create") for args in self.commands))
+        self.assertEqual(list(self.remotes.iterdir()), [])
+        self.assertEqual(list(self.workspace.iterdir()), [])
+        self.assertEqual(list(self.managed.iterdir()), [])
+        self.assertIn("worktree creation was refused", str(error.exception))
+        self.assertIn("pin Claude Code below 2.1.325", str(error.exception))
+        self.refuse = None
+        self.assertEqual(self.create()["status"], "complete")
+
+    def test_resume_probes_real_checkout_and_keeps_journal(self):
+        request = self.request
+        bootstrap_repository.write_journal(request)
+        bootstrap_repository.create_remote(request)
+        bootstrap_repository.clone_or_verify_checkout(request)
+        journal = request.journal_path.read_bytes()
+
+        def snapshot():
+            return [bootstrap_repository.git_output(request.checkout_path, *args) for args in
+                    (("for-each-ref",), ("worktree", "list", "--porcelain"), ("status", "--porcelain"))]
+
+        before = snapshot()
+        self.refuse = "all"
+        with self.assertRaisesRegex(bootstrap_repository.BootstrapError, "worktree creation was refused"):
+            self.create()
+        add, = [args for args in self.commands if "worktree" in args and "add" in args]
+        self.assertIn(request.default_checkout, add)
+        self.assertIn("--no-checkout", add)
+        self.assertEqual(request.journal_path.read_bytes(), journal)
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(list(self.managed.iterdir()), [])
+        for failure in ("remove", "leave"):
+            self.refuse = failure
+            with self.assertRaisesRegex(bootstrap_repository.BootstrapError, "worktree removal was refused"):
+                self.create()
+            self.assertEqual(snapshot(), before)
+            self.assertEqual(list(self.managed.iterdir()), [])
+        self.commands.clear()
+        self.refuse = "real"
+        with self.assertRaisesRegex(bootstrap_repository.BootstrapError, "approved terminal"):
+            self.create()
+        remove = next(i for i, args in enumerate(self.commands) if "worktree" in args and "remove" in args)
+        self.assertLessEqual(sum(Path(args[0]).stem == "git" for args in self.commands[:remove + 1]), 4)
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(request.journal_path.read_bytes(), journal)
+
+    def test_first_probe_uses_four_git_calls_and_cleans_up(self):
+        self.assertEqual(self.create()["status"], "complete")
+        create = next(i for i, args in enumerate(self.commands) if args[1:3] == ("repo", "create"))
+        probe = [args for args in self.commands[:create] if Path(args[0]).stem == "git"]
+        self.assertEqual(len(probe), 4, probe)
+        add, remove = probe[-2:]
+        self.assertIn("--detach", add)
+        self.assertIn("--no-checkout", add)
+        self.assertIn("remove", remove)
+        destination = Path(remove[-1])
+        self.assertIn(str(destination), add)
+        self.assertEqual(destination.parent, self.managed)
+        self.assertEqual(Path(add[2]).parent, self.workspace)
+        self.assertEqual(list(self.workspace.iterdir()), [self.request.checkout_path])
+        self.assertEqual(list(self.managed.iterdir()), [self.request.worktree_path])
+        self.commands.clear()
+        self.assertEqual(self.create()["status"], "complete")
+        self.assertFalse(any("worktree" in args and "add" in args for args in self.commands))
 
 
 if __name__ == "__main__":

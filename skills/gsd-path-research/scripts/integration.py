@@ -27,7 +27,7 @@ if __package__:
         ship_subject,
     )
     from .pipeline_state import PipelineState, transition_state
-    from .isolation import publication_base, _unlink_link_like, IsolationError
+    from .isolation import probe_worktree, publication_base, _unlink_link_like, IsolationError
     from . import _common
     from . import roadmap
     from . import worktree_paths
@@ -44,7 +44,7 @@ else:
             ship_subject,
         )
         from pipeline_state import PipelineState, transition_state
-        from isolation import publication_base, _unlink_link_like, IsolationError
+        from isolation import probe_worktree, publication_base, _unlink_link_like, IsolationError
         import _common
         import roadmap
         import worktree_paths
@@ -60,7 +60,7 @@ else:
             ship_subject,
         )
         from scripts.pipeline_state import PipelineState, transition_state
-        from scripts.isolation import publication_base, _unlink_link_like, IsolationError
+        from scripts.isolation import probe_worktree, publication_base, _unlink_link_like, IsolationError
         from scripts import _common
         from scripts import roadmap
         from scripts import worktree_paths
@@ -231,6 +231,15 @@ def refresh_origin(repo: Path) -> dict:
 def optional_ref(project: Path, ref: str) -> Optional[str]:
     result = run_git(project, "rev-parse", "--verify", "--quiet", ref)
     return result.stdout.strip() if result.returncode == 0 else None
+
+
+def require_worktree_access(checkout: Path, unchanged: str) -> None:
+    try:
+        result = probe_worktree(checkout, "integrate", unchanged=unchanged)
+    except (IsolationError, OSError) as error:
+        raise ArchiveError(str(error)) from error
+    if result["status"] != "ok":
+        raise ArchiveError(result["message"])
 
 
 def integration_names(project: Path, archive_name: str, *, pin: bool = False) -> tuple[str, Path]:
@@ -1542,8 +1551,14 @@ def integrate(
             bound_branch,
         )
     publishable_bound_branch(project, bound_branch, ship_commit, adopt_published)
-    integration_branch, worktree = integration_names(project, archive_name, pin=True)
+    contains_ship = run_git(
+        project, "merge-base", "--is-ancestor", ship_commit, remote_default
+    )
+    integration_branch, _ = integration_names(project, archive_name)
     interrupted_worktree = registered_worktree(project, integration_branch)
+    if contains_ship.returncode == 1 or interrupted_worktree is not None:
+        require_worktree_access(project, "Integration stopped. Nothing was merged or pushed.")
+    integration_branch, worktree = integration_names(project, archive_name, pin=True)
     if (
         interrupted_worktree is not None
         and optional_ref(interrupted_worktree, "MERGE_HEAD") is not None
@@ -1573,9 +1588,6 @@ def integrate(
     remove_registered_worktree(project, integration_branch, worktree)
     worktree_active = False
 
-    contains_ship = run_git(
-        project, "merge-base", "--is-ancestor", ship_commit, remote_default
-    )
     if contains_ship.returncode == 0:
         merge_commit = find_integrate_commit(
             project, remote_default, archive_name, ship_commit
@@ -2954,6 +2966,7 @@ def integrate_member(coordinator: Path, member: str, archive_path: str, reviewed
                 f"member {member} --adopt-landed-member was given, but its reviewed HEAD "
                 f"has not reached {origin_default}")
         if merge is None:
+            require_worktree_access(checkout, f"Member {member} stopped before merging or pushing.")
             merge = _create_member_merge(checkout, project, archive_path, subject, body, reviewed_head, origin_main)
     # Publish in order: bound branch, default branch, tag; a rerun publishes only what is missing.
     _publish_member_bound(checkout, project, member, bound, reviewed_head)
@@ -3167,6 +3180,7 @@ def retire_member(coordinator: Path, member: str, archive_path: str, reviewed_he
         )
         if status:
             raise ArchiveError(f"member {member} bound checkout is not clean: {holder}")
+        require_worktree_access(checkout, f"Member {member} stopped before deleting {bound}.")
     remote = live_remote_ref(checkout, bound_ref)
     if remote is not None:
         if remote != reviewed_head:
