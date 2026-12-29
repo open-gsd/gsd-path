@@ -829,8 +829,8 @@ and requires the remote default to be the recorded
   fails before the merge, `archive_milestone.py abandon-integration` closes
   the PR unmerged and routes the failure to patch planning for a re-ship. The [ship contract](https://github.com/open-gsd/gsd-path/blob/main/skills/gsd-path-ship/SKILL.md)
   owns the candidate, provenance, topology, publication, and recovery rules.
-  For requested changes or a PR closed without merging, use `abandon-integration --kind review
-  --finding "<one line>"` to return to patch planning and ship in a new PR.
+  If a reviewer requests changes or the PR closes before the milestone lands, get user approval
+  to run `abandon-integration --kind review --finding "<one line>"` for patch planning and a new PR.
 - `external-landing` is for an origin that is not GitHub.com, such as GitLab,
   Gitea, or GitHub Enterprise Server, where a merge request is the only route
   to `main`. It needs no forge CLI. Path publishes the bound branch at the

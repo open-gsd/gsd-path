@@ -2290,11 +2290,9 @@ def abandon_integration_rollback(
             "Check the landing and ask the owner to approve integrate --adopt-landed")
 
     if journal is not None:
-        # The reviewed parent is acceptable only when THIS transaction's remote
-        # steps already ran: it closed the pull request (the journal adopted
-        # the closed PR) and deleted the published ref. A manual rewind before
-        # them must restore the ship commit; the rollback never reached its
-        # rewind step, so the remote must not be touched from that state.
+        # Resume at the reviewed parent only with a closed PR and no published
+        # ref. Both conditions may predate a review rollback. An earlier manual
+        # rewind must be undone before the transaction can change the remote.
         remote_steps_done = pull["state"] != "open" and published[bound_ref] is None
         if head == ship_parent and not remote_steps_done:
             raise ArchiveError(
