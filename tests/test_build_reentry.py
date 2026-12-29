@@ -1143,6 +1143,7 @@ sys.exit(pipeline_state.main())
     def test_reused_milestone_name_gets_its_own_recovery(self):
         from scripts import build_recovery
         self.close_plan_repair()
+        records = build_recovery.records_root(self.repo)
         self.abandon_repaired_build()
         self.cli("transition", "--expect-phase", "roadmap", "--expect-status", "active",
                  "--expect-branch", "gsd-path/M001", "--expect-archive", "null",
@@ -1151,6 +1152,8 @@ sys.exit(pipeline_state.main())
         changed = self.cli("configure-integration", "--scope", "milestone", "--mode", "pull-request")
         self.assertEqual(changed["state"]["integration"], "pull-request")
         self.assertIsNone(build_recovery.context(self.repo))
+        # The attempts before the abandoned repair do not count for the replacement.
+        self.assertEqual(build_recovery.records_root(self.repo), records)
         # A later repair of the replacement build still owns its dispatch records.
         self.rewrite_state(phase="build", status="blocked")
         self.blocked_after_repairs("first", "second")
