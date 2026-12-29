@@ -726,6 +726,8 @@ class BootstrapPreflightTests(unittest.TestCase):
         def record(arguments, **kwargs):
             args = tuple(arguments)
             self.commands.append(args)
+            if self.refuse == "persistent" and "worktree" in args and "remove" in args:
+                return subprocess.CompletedProcess(args, 1, "", "fatal: cannot unlink .git: Permission denied")
             if self.refuse in ("remove", "leave") and "worktree" in args and "remove" in args:
                 failure, self.refuse = self.refuse, None
                 if failure == "leave":
@@ -756,6 +758,32 @@ class BootstrapPreflightTests(unittest.TestCase):
         self.assertIn("pin Claude Code below 2.1.325", str(error.exception))
         self.refuse = None
         self.assertEqual(self.create()["status"], "complete")
+
+    def test_persistent_removal_refusal_names_surviving_probes(self):
+        self.refuse = "persistent"
+        for resume in (False, True):
+            with self.subTest(resume=resume):
+                if resume:
+                    bootstrap_repository.write_journal(self.request)
+                    bootstrap_repository.create_remote(self.request)
+                    bootstrap_repository.clone_or_verify_checkout(self.request)
+                self.commands.clear()
+                with mock.patch.object(shutil, "rmtree", side_effect=PermissionError("cleanup denied")):
+                    with self.assertRaises(bootstrap_repository.BootstrapError) as error:
+                        self.create()
+                add, = [args for args in self.commands if "worktree" in args and "add" in args]
+                checkout, destination = Path(add[2]), Path(add[-2])
+                self.assertTrue((destination / ".git").is_file())
+                records = bootstrap_repository.git_output(checkout, "worktree", "list", "--porcelain")
+                self.assertIn(f"worktree {destination}", records.splitlines())
+                detail, _, leftovers = str(error.exception).partition("Left in place: ")
+                self.assertIn("worktree removal was refused: remove probe failed: fatal: cannot unlink .git", detail)
+                self.assertIn(f"folder {destination}", leftovers)
+                self.assertIn(str(checkout / ".git" / "worktrees" / destination.name), leftovers)
+                if not resume:
+                    self.assertIn(f"scratch checkout {checkout}", leftovers)
+                    self.assertFalse(self.request.journal_path.exists())
+                    self.assertEqual(list(self.remotes.iterdir()), [])
 
     def test_resume_probes_real_checkout_and_keeps_journal(self):
         request = self.request

@@ -475,22 +475,29 @@ def allowed_partial_project_status(worktree: Path) -> bool:
 
 
 def worktree_refusal(checkout: Path, stage: str, error: Exception,
-                     destination: Optional[str] = None) -> BootstrapError:
+                     destination: Optional[str] = None, scratch: bool = False) -> BootstrapError:
     if __package__:
         from . import isolation
     else:
         import isolation
     leftovers = []
-    # Git can leave a registration after the temporary folder is gone.
-    # Retire only that path, never prune other checkouts.
-    if destination and not os.path.lexists(destination):
+    registry = checkout / ".git" / "worktrees"
+    if scratch and os.path.lexists(checkout):
+        leftovers.append(f"scratch checkout {checkout}")
+    if destination:
+        present = os.path.lexists(destination)
+        if present:
+            leftovers.append(f"folder {destination}")
         try:
-            if Path(destination) in isolation._registered_worktrees(checkout):
-                isolation.git_output(checkout, "worktree", "remove", destination)
+            if (checkout / ".git").exists() and Path(destination) in isolation._registered_worktrees(checkout):
+                if present:
+                    leftovers.append(f"Git registration {registry / Path(destination).name} for {destination}")
+                else:
+                    isolation.git_output(checkout, "worktree", "remove", destination)
         except (isolation.IsolationError, OSError) as cleanup:
             leftovers.append(f"check the Git registration for {destination}: {cleanup}")
     return BootstrapError(isolation._worktree_refusal(
-        checkout, stage, str(error), leftovers, registry=checkout / ".git" / "worktrees"))
+        checkout, stage, str(error), leftovers, registry=registry))
 
 
 def require_worktree_access(request: BootstrapRequest) -> None:
@@ -505,18 +512,23 @@ def require_worktree_access(request: BootstrapRequest) -> None:
     prefix = f".gsd-path-probe-{os.getpid()}-"
     stage = "creation"
     destination = None
+
+    def cleanup(path):
+        with contextlib.suppress(OSError):
+            shutil.rmtree(path)
+
     try:
         with contextlib.ExitStack() as stack:
             if not resume:
-                checkout = Path(stack.enter_context(tempfile.TemporaryDirectory(
-                    prefix=prefix, dir=checkout.parent)))
+                checkout = Path(tempfile.mkdtemp(prefix=prefix, dir=checkout.parent))
+                stack.callback(cleanup, checkout)
                 require_success(_common.run_git(checkout, "init", "-q", "--template="), "init probe")
                 require_success(_common.run_git(
                     checkout, "-c", "user.name=Path", "-c", "user.email=probe@example.invalid",
                     "-c", f"core.hooksPath={os.devnull}", "commit", "--allow-empty", "--no-gpg-sign",
                     "-qm", "worktree probe"), "commit probe")
-            destination = stack.enter_context(tempfile.TemporaryDirectory(
-                prefix=prefix, dir=request.worktree_path.parent))
+            destination = tempfile.mkdtemp(prefix=prefix, dir=request.worktree_path.parent)
+            stack.callback(cleanup, destination)
             require_success(_common.run_git(
                 checkout, "worktree", "add", "--detach", "--no-checkout", destination, "HEAD"), "add probe")
             stage = "removal"
@@ -524,8 +536,10 @@ def require_worktree_access(request: BootstrapRequest) -> None:
                 checkout, "worktree", "remove", "--force", destination), "remove probe")
             if os.path.lexists(destination):
                 raise BootstrapError(f"git worktree remove left the probe behind: {destination}")
+        if not resume and os.path.lexists(checkout):
+            raise BootstrapError(f"could not remove scratch checkout {checkout}")
     except (OSError, BootstrapError) as error:
-        raise worktree_refusal(checkout, stage, error, destination if resume else None) from error
+        raise worktree_refusal(checkout, stage, error, destination, scratch=not resume) from error
 
 
 def create_or_verify_worktree(request: BootstrapRequest, base: str) -> None:
