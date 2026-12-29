@@ -474,6 +474,77 @@ def allowed_partial_project_status(worktree: Path) -> bool:
     return bool(paths) and paths <= allowed
 
 
+def worktree_refusal(checkout: Path, stage: str, error: Exception,
+                     destination: Optional[str] = None, scratch: bool = False) -> BootstrapError:
+    if __package__:
+        from . import isolation
+    else:
+        import isolation
+    leftovers = []
+    registry = checkout / ".git" / "worktrees"
+    if scratch and os.path.lexists(checkout):
+        leftovers.append(f"scratch checkout {checkout}")
+    if destination:
+        present = os.path.lexists(destination)
+        if present:
+            leftovers.append(f"folder {destination}")
+        try:
+            if (checkout / ".git").exists() and Path(destination) in isolation._registered_worktrees(checkout):
+                if not present:
+                    isolation.git_output(checkout, "worktree", "remove", destination)
+                elif (Path(destination) / ".git").is_file():
+                    gitdir = Path(isolation.git_output(Path(destination), "rev-parse", "--absolute-git-dir"))
+                    leftovers.append(f"Git registration {gitdir} for {destination}")
+                else:
+                    leftovers.append(f"Git registration for {destination}")
+        except (isolation.IsolationError, OSError) as cleanup:
+            leftovers.append(f"check the Git registration for {destination}: {cleanup}")
+    return BootstrapError(isolation._worktree_refusal(
+        checkout, stage, str(error), leftovers, registry=registry))
+
+
+def require_worktree_access(request: BootstrapRequest) -> None:
+    """Try both writable locations before recording or starting a new transaction."""
+    checkout = request.checkout_path
+    resume = checkout.exists()
+    if resume:
+        require_real_directory(checkout, "default checkout")
+        if not (checkout / ".git").exists():
+            raise BootstrapError(f"default checkout is not its Git root: {checkout}")
+        verify_origin(request)
+    prefix = f".gsd-path-probe-{os.getpid()}-"
+    stage = "creation"
+    destination = None
+
+    def cleanup(path):
+        with contextlib.suppress(OSError):
+            _common.rmtree_force(Path(path))
+
+    try:
+        with contextlib.ExitStack() as stack:
+            if not resume:
+                checkout = Path(tempfile.mkdtemp(prefix=prefix, dir=checkout.parent))
+                stack.callback(cleanup, checkout)
+                require_success(_common.run_git(checkout, "init", "-q", "--template="), "init probe")
+                require_success(_common.run_git(
+                    checkout, "-c", "user.name=Path", "-c", "user.email=probe@example.invalid",
+                    "-c", f"core.hooksPath={os.devnull}", "commit", "--allow-empty", "--no-gpg-sign",
+                    "-qm", "worktree probe"), "commit probe")
+            destination = tempfile.mkdtemp(prefix=prefix, dir=request.worktree_path.parent)
+            stack.callback(cleanup, destination)
+            require_success(_common.run_git(
+                checkout, "worktree", "add", "--detach", "--no-checkout", destination, "HEAD"), "add probe")
+            stage = "removal"
+            require_success(_common.run_git(
+                checkout, "worktree", "remove", "--force", destination), "remove probe")
+            if os.path.lexists(destination):
+                raise BootstrapError(f"git worktree remove left the probe behind: {destination}")
+        if not resume and os.path.lexists(checkout):
+            raise BootstrapError(f"could not remove scratch checkout {checkout}")
+    except (OSError, BootstrapError) as error:
+        raise worktree_refusal(checkout, stage, error, destination, scratch=not resume) from error
+
+
 def create_or_verify_worktree(request: BootstrapRequest, base: str) -> None:
     checkout = request.checkout_path
     worktree = request.worktree_path
@@ -506,7 +577,10 @@ def create_or_verify_worktree(request: BootstrapRequest, base: str) -> None:
                 str(worktree),
                 base,
             )
-        require_success(run(*command), "create linked GSD Path worktree")
+        try:
+            require_success(run(*command), "create linked GSD Path worktree")
+        except BootstrapError as error:
+            raise worktree_refusal(checkout, "creation", error) from error
 
     verify_worktree(request, base)
 
@@ -688,6 +762,9 @@ def create(
         preview_result = preview(request)
         if preview_result["mode"] != "create":
             raise BootstrapError("repository transaction is not ready to create")
+    if not request.worktree_path.exists() or reusable_empty_worktree(request):
+        require_worktree_access(request)
+    if journal is None:
         write_journal(request)
 
     if not remote_exists(request):

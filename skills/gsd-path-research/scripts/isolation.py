@@ -854,8 +854,9 @@ def _worktree_leftovers(primary: Path, destination: Optional[Path] = None) -> Li
     return leftovers
 
 
-def _worktree_refusal(primary: Path, stage: str, detail: str, leftovers: Sequence[str]) -> str:
-    registry = common_git_dir(primary) / "worktrees"
+def _worktree_refusal(primary: Path, stage: str, detail: str, leftovers: Sequence[str],
+                      registry: Optional[Path] = None) -> str:
+    registry = registry or common_git_dir(primary) / "worktrees"
     lines = [f"worktree {stage} was refused: {detail}", f"Repository: {primary}. Git records checkouts in {registry}."]
     normalized = detail.replace("\\", "/").lower()
     full = "no space left" in normalized or "disk full" in normalized or "[errno 28]" in normalized
@@ -880,7 +881,8 @@ def _worktree_refusal(primary: Path, stage: str, detail: str, leftovers: Sequenc
     return "\n".join(lines)
 
 
-def probe_worktree(primary: Path, kind: str = "verify", coordinator: Optional[Path] = None) -> Dict[str, object]:
+def probe_worktree(primary: Path, kind: str = "verify", coordinator: Optional[Path] = None, *,
+                   unchanged: str = "The build is unchanged. No task was dispatched.") -> Dict[str, object]:
     """Exercise Git's real registry and managed root without checking out product files or pinning placement."""
     primary = require_directory(primary, "primary worktree")
     if worktree_root(primary) != primary:
@@ -913,7 +915,7 @@ def probe_worktree(primary: Path, kind: str = "verify", coordinator: Optional[Pa
         leftovers = _worktree_leftovers(primary, destination)
         message = _worktree_refusal(primary, stage, str(error), leftovers)
         return {"status": "refused", "stage": stage, "detail": str(error), "leftovers": leftovers,
-                "message": f"The build is unchanged. No task was dispatched.\n{message}"}
+                "message": f"{unchanged}\n{message}"}
     finally:
         for directory in created_parents:
             with contextlib.suppress(OSError):

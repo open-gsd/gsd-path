@@ -33,6 +33,7 @@ test-only changes are not listed; the Git history has them.
 - Tell the planner, before it names `files`, to search for the kinds of files that pin or consume a changed behaviour: tests of the old value, mocks and factories, non-code readers, closed vocabularies and build manifests, and shared test seeding helpers.
 
 ### Fixed
+- Check Git worktree access before direct integration, member checkout removal and GitHub repository creation. If the host refuses access, Path stops and explains how to retry (#580).
 - Accept a milestone pull request that was updated with the default branch after the ship ("Update branch"), open or merged. Path makes each merge again, refuses hand-made resolutions and other later commits by name, and requires the same proof that the milestone's work landed (#605).
 - Stop after two repairs of the same build fault across waves, or four returns from a blocked build to Plan or Define since the last owner ruling. Corrections during planning do not count.
 - Accept a closed recovery during a verified next-milestone handoff after a pull request rebase merge.
