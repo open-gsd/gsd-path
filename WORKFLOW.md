@@ -207,8 +207,13 @@ empty invocation folder may be the linked worktree with approved
 outside that folder. Preserve nonempty folders and choose another target;
 never delete the invocation folder or its state to pass a preview.
 
-After approval, the bundled bootstrap helper writes an exact transaction
-journal under the approved workspace before mutation. Its `create` command
+After approval, the bootstrap helper tests worktree creation and removal
+before writing the journal or creating the GitHub repository. It uses a
+scratch repository beside the requested checkout or, on resume, the existing
+clone. It skips this check when the linked worktree already exists.
+
+The helper writes an exact transaction journal under the approved workspace.
+Its `create` command
 creates or verifies the GitHub repository and bootstrap README, clones the
 default branch, resolves its exact SHA, creates or adopts the approved GSD Path
 branch and linked worktree at that SHA, then publishes STATE.md and a
@@ -787,7 +792,9 @@ Ship fetches origin, refreshes `origin/HEAD`, mirrors published milestone tags,
 and requires the remote default to be the recorded
 [default branch](#default-branch). It then follows the locked mode:
 
-- `direct` creates a temporary named worktree (`gsd-path-integrate/M00N`) at
+- `direct` checks worktree access before a new merge or cleanup of an
+  interrupted checkout. A refusal stops that repository before any push.
+  For a new merge, Path creates a named worktree (`gsd-path-integrate/M00N`) at
   the fetched remote-default SHA and merges the ship commit with `--no-ff`
   under subject `integrate: M00N — merge gsd-path/M00N into main`. A clean
   merge is pushed to `main`; a conflict is aborted and surfaced to the user.
