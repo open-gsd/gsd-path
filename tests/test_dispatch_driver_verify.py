@@ -386,6 +386,7 @@ class DispatchDriverVerifyTests(DispatchDriverCase):
                 # still using the temporary checkout. Wait for a terminal result.
                 ran = subprocess.run(
                     [sys.executable, "-B", str(driver), "round", "--repo", str(root), "--wave", "1", "--wait", "inf",
+                     "--child-timeout", "600",
                      "--child-command", shlex.join([sys.executable, str(coder)]), *resources],
                     capture_output=True, encoding="utf-8", stdin=subprocess.DEVNULL,
                     env=dict(os.environ, VERIFY_OUT=str(out), VERIFY_SHELL=BASH,

@@ -7,7 +7,7 @@ import os
 import secrets
 import threading
 import urllib.parse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -1344,19 +1344,6 @@ class _Handler(BaseHTTPRequestHandler):
         return DASHBOARD_PAGE.replace("__DAEMON_JSON__", json.dumps(daemon)).replace("__RECORDS_CSS__", RECORDS_CSS).replace("__RECORDS_JS__", RECORDS_JS).replace("__LAYOUT_CSS__", LAYOUT_CSS).replace("__LAYOUT_JS__", LAYOUT_JS)
 
 
-class ThreadingHTTPServer(_ThreadingHTTPServer):
-    watcher_thread: Optional[threading.Thread] = None
-
-    def server_close(self) -> None:
-        # A failed bind also calls server_close, before the watcher starts.
-        if self.watcher_thread is not None:
-            self.watcher_stop.set()
-            if self.watcher_thread.is_alive():
-                # An active scan can still have a Git process in the project.
-                self.watcher_thread.join()
-        super().server_close()
-
-
 class _StopEvent(threading.Event):
     """Ends the poll loop; setting it also wakes a loop that waits for its next poll."""
 
@@ -1404,6 +1391,7 @@ def serve(watcher: Watcher, port: int = DEFAULT_PORT,
             wake.wait(watcher.config.poll_seconds)
             wake.clear()
 
+    # Closing does not wait for a scan, so a stop is immediate; join this to wait for one.
     server.watcher_thread = threading.Thread(target=poll_loop, daemon=True)
     server.watcher_thread.start()
     return server
