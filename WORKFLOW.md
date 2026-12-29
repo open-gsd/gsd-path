@@ -98,6 +98,11 @@ updated code. A single-milestone project can start a program at this new
 boundary through charter approval, research and decisions. Existing archives
 keep their numbers.
 
+For a finished program, `program-extension` only reports eligibility. At
+`define/active` with no milestone, define records any required owner ruling
+verbatim under CHARTER.md Corrections. Your `--kind roadmap` approval commits
+the ruling and activates the first proposed entry.
+
 Use tracker briefs as input. The roadmapper translates them to the
 [roadmap format](https://github.com/open-gsd/gsd-path/blob/main/skills/gsd-path/templates/roadmap.md) and retains tracker
 IDs in scope. Supply one or more consecutive Markdown entries starting at
@@ -1037,15 +1042,6 @@ is available, blockers, and whether the verified-pr stop is satisfied
 mode is enabled. Factory mode keeps integration, isolation, and verify
 contracts unchanged; it only replaces interactive ship/merge prompts with an
 orchestrator handoff at `awaiting-merge`.
-
-### Program extension after a terminal roadmap
-
-When every roadmap entry is `shipped` or `abandoned` and STATE is
-`shipped/done`, `program-extension` reports `extendable: true`. The router
-then follows the program-extension flow in the bundled router skill: bind the
-next `gsd-path/M00N` branch, transition to `inspect/active`, and approve a
-roadmap extension re-slice that appends the new milestone as the only `active`
-entry without mutating settled rows (#562).
 
 ## Error handling
 
