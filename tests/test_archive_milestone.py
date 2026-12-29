@@ -4735,6 +4735,29 @@ Carried forward: 1 DOCS-AUDIT ruling(s)
             result = integration.abandon_integration(repo, "demo", original, kind="review")
             self.assertEqual(result["status"], "abandoned")
 
+    def test_abandon_review_waiting_for_lock_cannot_replace_another_finding(self):
+        with self.published_review() as (repo, remote, ship, pull, gh):
+            lock = archive_milestone.discussion_lock
+            journal = integration.abandon_integration_journal_path(repo)
+
+            @contextlib.contextmanager
+            def after_competing_close(root):
+                # The other owner acquires the lock first and stops after closing.
+                with mock.patch.object(archive_milestone, "discussion_lock", lock), mock.patch.object(
+                    integration, "close_pull_request", side_effect=OSError("interrupted"),
+                ), self.assertRaises(OSError):
+                    integration.abandon_integration(repo, "demo", "First", kind="review")
+                pull["state"] = "closed"
+                with lock(root):
+                    yield
+
+            with mock.patch.object(archive_milestone, "discussion_lock", after_competing_close):
+                with self.assertRaisesRegex(archive_milestone.ArchiveError, "journal"):
+                    integration.abandon_integration(repo, "demo", "Second", kind="review")
+            self.assertEqual(json.loads(journal.read_bytes())["finding"], "First")
+            self.assertEqual(self.git(remote, "rev-parse", "gsd-path/M001").stdout.strip(), ship)
+            self.assertEqual(self.git(repo, "rev-parse", "HEAD").stdout.strip(), ship)
+
     def test_abandon_review_preserves_existing_refusals(self):
         with self.published_review() as (repo, remote, ship, pull, gh):
             def refuses(message, slug="demo"):

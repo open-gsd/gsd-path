@@ -1732,8 +1732,6 @@ def read_abandon_integration_journal(path: Path) -> dict:
     }
     if not isinstance(payload, dict) or set(payload) - {"kind"} != fields:
         raise ArchiveError("abandon-integration journal has invalid fields")
-    if payload.setdefault("kind", "check") not in ("check", "review"):
-        raise ArchiveError("abandon-integration journal has invalid kind")
     if payload["schema"] != ABANDON_INTEGRATION_SCHEMA or any(
         not isinstance(payload[field], str) or not payload[field]
         for field in fields - {"schema", "pr_number"}
@@ -2092,8 +2090,10 @@ def abandon_integration(repo: Path, slug: str, finding: str, kind: str = "check"
             f"abandon-integration journal must be a real file: {journal_path}"
         )
     if journal is not None:
-        expected = {"repo": str(project), "slug": requested_slug, "finding": cleaned, "kind": kind}
+        expected = {"repo": str(project), "slug": requested_slug, "finding": cleaned}
         mismatches = [key for key, value in expected.items() if journal[key] != value]
+        if journal.get("kind", "check") != kind:
+            mismatches.append("kind")
         if mismatches:
             raise ArchiveError(
                 "abandon-integration request differs from journal fields: "
@@ -2105,6 +2105,8 @@ def abandon_integration(repo: Path, slug: str, finding: str, kind: str = "check"
         if resolved.returncode != 0 or resolved.stdout.strip() != journal["expected_head"]:
             raise ArchiveError("abandon-integration journal expected HEAD no longer resolves")
     with archive_milestone.discussion_lock(active_root):
+        if kind == "review" and journal is None and journal_path.exists():
+            raise ArchiveError("abandon-integration journal appeared while waiting. Retry the original command.")
         context = abandon_integration_rollback(
             project, active_root, requested_slug, cleaned, journal_path, journal, kind
         )
@@ -2290,9 +2292,6 @@ def abandon_integration_rollback(
             "Check the landing and ask the owner to approve integrate --adopt-landed")
 
     if journal is not None:
-        # Resume at the reviewed parent only with a closed PR and no published
-        # ref. Both conditions may predate a review rollback. An earlier manual
-        # rewind must be undone before the transaction can change the remote.
         remote_steps_done = pull["state"] != "open" and published[bound_ref] is None
         if head == ship_parent and not remote_steps_done:
             raise ArchiveError(
@@ -2316,9 +2315,8 @@ def abandon_integration_rollback(
             "pr_number": pull["number"],
             "expected_head": ship_commit,
             "abandoned_on": date.today().isoformat(),
+            **({"kind": kind} if kind == "review" else {}),
         }
-        if kind == "review":
-            journal["kind"] = kind
         write_abandon_integration_journal(journal_path, journal)
 
     # --- Journaled mutations; every step is idempotent across a rerun.
