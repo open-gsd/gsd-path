@@ -98,13 +98,13 @@ def _closed_recovery_belongs_to_abandoned_milestone(recovery, before, current, t
     if recovery.get("active"):
         return False
     milestone = before.milestone
-    if milestone is None or milestone == current.milestone:
+    if before.branch != current.branch:
         return False
-    event = f"milestone abandoned: {milestone};"
-    for line in text.splitlines():
-        if " — " not in line:
-            continue
-        if line.split(" — ", 2)[-1].startswith(event):
+    event = f"milestone abandoned: {milestone};" if milestone else "milestone abandoned: "
+    for phase, entry in reversed(list(_events(text))):
+        if entry.startswith(MARKER):
+            return False
+        if phase == "roadmap" and entry.startswith(event):
             return True
     return False
 
@@ -334,7 +334,8 @@ def _renew(repo: Path, base: str, branch: str, expected_head: str, ruling: str) 
         raise state.PipelineStateError("blocked commit changed, show the new evidence and ask the owner again")
 
 
-def context(repo: Path, text: str | None = None, *, next_branch: str | None = None) -> dict | None:
+def context(repo: Path, text: str | None = None, *, next_branch: str | None = None,
+            records: bool = False) -> dict | None:
     state = runtime()
     try:
         current, loaded, _ = state.load_state(repo)
@@ -386,7 +387,8 @@ def context(repo: Path, text: str | None = None, *, next_branch: str | None = No
             raise state.PipelineStateError("build recovery base has no STATE.md")
         before = state._state_from_text(base_text)
         if _closed_recovery_belongs_to_abandoned_milestone(recovery, before, current, text):
-            return None
+            # Keep the recovery directory so attempts in its parent do not count.
+            return recovery if records and before.milestone in (None, current.milestone) else None
         if not _recovery_base_proves_milestone(
             before, current, recovery.get("source", "build"), recovery["active"]
         ):
@@ -626,7 +628,7 @@ def records_root(repo: Path) -> Path:
     else:
         import isolation
     root = isolation.common_git_dir(repo) / "gsd-path/dispatch" / isolation.require_bound(repo).replace("/", "-")
-    recovery = context(repo)
+    recovery = context(repo, records=True)
     return root / recovery["base"] if recovery else root
 
 

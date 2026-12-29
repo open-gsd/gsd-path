@@ -539,6 +539,11 @@ with the reviewed commit and the owner's exact words. This records one
 additional repair in the log and handoff. It counts as the first of four
 and does not erase the fault history. Unattended runs stop at the question.
 
+Abandon leaves closed recoveries in the log. They do not lock integration
+settings for the next milestone, even if it uses the same name or the old
+recovery predates the milestone name. In those two cases the next milestone
+keeps the record directory of that recovery, so earlier attempts do not count.
+
 After a PR rebase merge, the next milestone transition can prove a closed
 recovery against the original ship commit only at the journaled target base.
 It checks the published tag, the ordered replay and the shipped state.
