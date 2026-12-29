@@ -2154,9 +2154,10 @@ def project_prepare(plan: str) -> str:
     if len(lines) != 1:
         raise HandoffError("Project prepare must appear only once")
     command = lines[0].strip()
-    wrapped = re.fullmatch(r"(`+)(?!`)(.+?)(?<!`)\1", command)
-    if wrapped:
-        command = wrapped[2].strip()
+    span = re.fullmatch(r"(`+)( .+ )\1", command) or CODE_SPAN_PATTERN.match(command)
+    if span and span.end() == len(command):
+        width = len(span[1])
+        command = command[width:-width].strip()
     if command.startswith("#"):
         raise HandoffError("Project prepare requires a command")
     _non_placeholder(command, "Project prepare")

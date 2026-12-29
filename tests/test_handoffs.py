@@ -1344,7 +1344,7 @@ The task implements the demo.
 
     def test_project_prepare_preserves_shell_substitutions(self) -> None:
         for command in ("mkdir -p cache/`uname -s`", "`which python3` scripts/prepare.py",
-                        "bash scripts/prepare.sh"):
+                        "`which mkdir` -p cache/`uname -s`", "bash scripts/prepare.sh"):
             for value in (command, f"` {command} `", f"`` {command} ``"):
                 with self.subTest(value=value):
                     self.assertEqual(check_handoffs.project_prepare(f"Project prepare: {value}"), command)
