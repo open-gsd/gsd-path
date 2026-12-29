@@ -230,6 +230,18 @@ class StartedReviewTests(StartedCase):
         self.passed(cycle=2)
         self.assert_completes([2])
 
+    def test_incomplete_deep_cycle_still_dispatches_both_lenses_with_opt_in(self):
+        self.fixture(self.root)
+        self.edit(".project/plan/PLAN.md", ("Review depth: full", "Review depth: deep"),
+                  ("## Config", "## Config\n- fix_review_depth: full"))
+        self.commit("plan: allow full fix review")
+        self.land()
+        self.assertIn("exactly one `Lens:` line", self.reason(self.odd_review("adversarial")))
+        self.commit("record the surviving contract review")
+        second = self.review(self.root, "--wait", "60", cycle=2, verdict="blocked")
+        self.assertEqual(set(second["lenses"]), {"contract", "adversarial"}, second)
+        self.assertEqual(second["findings"].get("depth"), "deep", second["findings"])
+
     def wrong_code(self) -> str:
         (self.root / "src/app.py").write_bytes(b"print('wrong')\n")
         self.commit("change the code")

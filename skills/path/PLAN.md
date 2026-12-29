@@ -160,6 +160,11 @@ as stated in Lookahead mode.
      this includes quick-lane single waves. Use `full` unless INTENT.md
      records an explicit user request for adversarial review; risk alone
      does not authorize `deep`.
+   - Keep PLAN.md Config `fix_review_depth: deep` unless the owner explicitly
+     requests `full`. Never use `full` with pre-approval. With `full`, once
+     both lenses and a fix task exist for the same earlier cycle of a deep
+     wave, one full review can pass it. Fix work on an irreversible wave
+     then gets no adversarial lens.
    - When INTENT.md `Surfaces:` is not `none`, require a PLAN.md
      `## Surface contract` block per named surface with its Criteria, Entry,
      States, Walkthrough, and the task that delivers it. Those criteria must be

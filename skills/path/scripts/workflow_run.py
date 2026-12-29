@@ -14,10 +14,11 @@ import tempfile
 from pathlib import Path
 
 try:
-    from scripts import _common, isolation
+    from scripts import _common, isolation, review_findings
 except ImportError:  # bundled copy inside a skill's scripts directory
     import _common
     import isolation
+    import review_findings
 
 
 class StepFailed(RuntimeError):
@@ -316,7 +317,11 @@ def run_workflow(repo: Path, action: str, project_dir: str, expected_head: str =
             if kind == "plan":
                 if gate_plan()["mode"] != "off":
                     raise StepFailed("pre-approval requires review_panel off")
-                plan = re.sub(r"(?s)<!--.*?-->", "", (track / "plan/PLAN.md").read_text(encoding="utf-8"))
+                plan = (track / "plan/PLAN.md").read_text(encoding="utf-8")
+                # A pinned plan gate can predate this key.
+                if "fix_review_depth" in plan and review_findings.parse_config(plan).get("fix_review_depth", "deep") != "deep":
+                    raise StepFailed("pre-approval requires fix_review_depth deep")
+                plan = re.sub(r"(?s)<!--.*?-->", "", plan)
                 config = _common.section_body(plan, "Config") or ""
                 skeptics = re.search(r"(?m)^[ \t]*-[ \t]*finding_skeptics:[ \t]*(\S+)", config)
                 if skeptics and skeptics.group(1) != "off":
@@ -331,7 +336,7 @@ def run_workflow(repo: Path, action: str, project_dir: str, expected_head: str =
             if action == "approve-plan":
                 step("pipeline_state.py", "approve", *common, "--kind", "plan",
                      "--expected-head", expected_head)
-    except (StepFailed, isolation.IsolationError, OSError, subprocess.CalledProcessError,
+    except (StepFailed, isolation.IsolationError, review_findings.ReviewFindingsError, OSError, subprocess.CalledProcessError,
             ValueError, KeyError, TypeError) as error:
         return {"status": "blocked", "reason": str(error), "steps": steps,
                 "next": next_step}

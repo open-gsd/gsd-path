@@ -2249,6 +2249,12 @@ def validate_plan(
                 + ", ".join(unowned)
             )
     project_prepare(plan)
+    if "fix_review_depth" in plan:
+        findings = _sibling("review_findings")
+        try:
+            findings.parse_config(plan)
+        except findings.ReviewFindingsError as error:
+            raise HandoffError(str(error)) from error
     project_verify = _normalize_ws(_line_value(plan, "Project verify:"))
     for task_id, text in tasks.items():
         command = _verify_command(text)
@@ -2850,7 +2856,8 @@ def wave_review(root: Path, project_dir: str, wave: int, *, cycle: Optional[int]
     judged by its own bytes and by the head that its final review names,
     because later milestones may change the same files.
     """
-    _numbers, depths = plan_wave_depths(_read(root, f"{project_dir}/plan/PLAN.md"))
+    plan = _read(root, f"{project_dir}/plan/PLAN.md")
+    _numbers, depths = plan_wave_depths(plan)
     if wave not in depths:
         raise HandoffError(f"PLAN.md has no Wave {wave}")
     depth = depths[wave]
@@ -2918,6 +2925,12 @@ def wave_review(root: Path, project_dir: str, wave: int, *, cycle: Optional[int]
         return {"wave": wave, "cycle": cycle, "owned": [], "superseded": True,
                 "verdict": "pass" if passed else "blocked"}
 
+    if "fix_review_depth" in plan:
+        findings = _sibling("review_findings")
+        try:
+            depth = findings.cycle_depth(root / project_dir, plan, wave, last, depth=depth)
+        except findings.ReviewFindingsError as error:
+            raise HandoffError(str(error)) from error
     if last not in written:
         raise HandoffError(f"wave {wave} cycle {last} was started and has no accepted review; "
                            + _new_cycle(root, project_dir, wave, last, depth))

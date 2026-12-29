@@ -190,6 +190,49 @@ class CompletionCase(DispatchDriverCase):
         return backup
 
 
+class FixReviewDepthTests(CompletionCase):
+    def test_full_review_can_pass_after_deep_fix_and_archive(self):
+        self.fixture(self.root)
+        self.edit(".project/plan/PLAN.md", ("Review depth: full", "Review depth: deep"),
+                  ("## Config", "## Config\n- fix_review_depth: full"))
+        self.commit("plan: allow full fix review")
+        self.land()
+        premature = self.write_review(1)
+        self.assertIn("requires contract and adversarial", self.gate(premature).stderr)
+        (self.root / premature).unlink()
+        first = self.review(self.root, "--wait", "60", verdict="blocked")
+        self.assertEqual(set(first["lenses"]), {"contract", "adversarial"}, first)
+        self.assertEqual(first["status"], "blocked")
+        repair = self.driver(self.root, "fix-tasks", "--wave", "1", "--cycle", "1")
+        self.assertEqual(repair["status"], "created", repair)
+        self.land(2)
+        second = self.review(self.root, "--wait", "60", cycle=2)
+        self.assertEqual(second["status"], "pass", second)
+        self.assertEqual(list(second["lenses"]), ["canonical"])
+        review = ".project/review/wave-1.cycle2.md"
+        self.pass_gate(review)
+        for missing in (".project/review/wave-1.cycle1.contract.md", ".project/review/wave-1.cycle1.adversarial.md",
+                        repair["created"][0]["path"], ".project/plan/PLAN.md"):
+            with self.subTest(missing=missing):
+                path = self.root / missing
+                original = path.read_bytes()
+                if path.name == "PLAN.md":
+                    path.write_bytes(original.replace(b"- fix_review_depth: full\n", b""))
+                else:
+                    path.unlink()
+                try:
+                    self.assertIn("requires contract and adversarial", self.gate(review).stderr)
+                finally:
+                    path.write_bytes(original)
+        states = dispatch_driver.latest_states(dispatch_driver.records_root(self.root) / "reviews")
+        brief = next(Path(s["_path"]).with_name("brief.md") for s in states if s["cycle"] == 2)
+        for lens in ("contract", "adversarial"):
+            self.assertIn(f"wave-1.cycle1.{lens}.md", brief.read_text(encoding="utf-8"))
+        panel = self.panel(self.root, "--cycle", "2")
+        self.assertEqual((panel["depth"], panel["status"]), ("full", "off"), panel)
+        self.assert_completes([2])
+
+
 class CompletionDeadEndTests(CompletionCase):
     def test_landed_title_with_angle_bracket_text_completes(self) -> None:
         # Issue #603: the title of a landed task cannot change any more.

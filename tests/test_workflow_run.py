@@ -271,6 +271,33 @@ class WorkflowRunTests(unittest.TestCase):
             self.assertIn("E1 disposition", receipt["steps"][-1]["stderr"])
             self.assertFalse(state.read_text(encoding="utf-8").endswith("pre-authorized approval: intent\n"))
 
+    def test_fix_review_depth_at_plan_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fixture(root)
+            self.edit(root, "plan/PLAN.md", "## Config", "## Config\n- fix_review_depth: light")
+            script = SCRIPT.parents[1] / "skills/gsd-path-plan/scripts/workflow_run.py"
+            result = self.run_cli(root, "gate-plan", script=script)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("fix_review_depth", result.stderr)
+            self.edit(root, "plan/PLAN.md", "fix_review_depth: light", "fix_review_depth: full")
+            valid = self.run_cli(root, "gate-plan", script=script)
+            self.assertEqual(valid.returncode, 0, valid.stderr)
+
+    def test_preauthorize_refuses_full_fix_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.quick_fixture(root)
+            self.edit(root, "plan/PLAN.md", "## Config", "## Config\n- fix_review_depth: full")
+            state = root / ".project/STATE.md"
+            before = state.read_bytes()
+            code, receipt = self.preauthorize(root)
+            self.assertEqual(code, 1)
+            self.assertIn("fix_review_depth", receipt["reason"])
+            self.assertEqual(state.read_bytes(), before)
+            self.edit(root, "plan/PLAN.md", "fix_review_depth: full", "fix_review_depth: deep")
+            self.assertEqual(self.preauthorize(root)[0], 0)
+
     def test_preauthorize_blocks_outside_its_grant(self):
         cases = {
             "no pre-approval grant": dict(log=APPROVED),
