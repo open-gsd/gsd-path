@@ -306,10 +306,20 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
         baseline.write_bytes(terminal.encode("utf-8"))
         return roadmap, baseline, terminal, extension
 
-    def test_extension_reslice_commits_the_new_active_entry(self):
+    def test_one_extension_route(self):
+        bundle = Path(__file__).resolve().parents[1] / "skills/path"
+        router = (bundle / "SKILL.md").read_text(encoding="utf-8")
+        self.assertEqual(" ".join(router.split()).count("explicit extension request"), 1)
+        contract = (bundle / "ROADMAP.md").read_text(encoding="utf-8")
+        self.assertIn("program propose", contract)
+        self.assertNotIn("program-extension re-slice", contract)
+
+    def test_reslice_requires_an_existing_active_entry(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo, head = self._extension_repo(tmp)
             roadmap, baseline, _, extension = self._extended_roadmap(repo)
+            self.assertIn("program propose", self._extend(repo, head).stderr)
+            baseline.write_bytes(extension.encode("utf-8"))
             completed = self._extend(repo, head)
             self.assertEqual(completed.returncode, 0, completed.stderr)
             result = json.loads(completed.stdout)

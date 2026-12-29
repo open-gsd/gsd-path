@@ -33,7 +33,7 @@ If STATE.md exists, require `pipeline_state.py validate --repo <absolute root>
 [--project-dir .project/next]` to pass; otherwise return to `$gsd-path` for
 ownership checking. Legal existing-state
 entry is `inspect/done` (transition to `define/active`; milestone mode when
-ROADMAP.md exists), `roadmap/done`
+ROADMAP.md exists, except for the extension below), `roadmap/done`
 (transition to `define/active`, milestone mode), or
 `define/active|blocked`. When ROADMAP.md exists, a later milestone or
 lookahead track at `define/active|blocked` also requires both current-track
@@ -134,6 +134,14 @@ done`; require milestone to remain null. Report that research (program
 scope) is next. Research, decide, and the roadmap phase slice the program;
 per-milestone INTENT.md files come later, in milestone mode. Do not write
 INTENT.md in program mode.
+
+On an explicit extension request after fresh inspection, at `define/active`
+with milestone null and every roadmap entry shipped or abandoned, confirm
+the first new slug with the user. If the vision, scope or vetoes change,
+require the owner's explicit ruling first. Append it verbatim under
+`## Corrections` in .project/CHARTER.md using the charter template. Keep all
+prior text. Link the charter and return to the router. Roadmap approval
+commits the correction. Do not change state or draft INTENT.md here.
 
 ## Milestone mode
 

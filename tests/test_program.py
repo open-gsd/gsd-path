@@ -175,7 +175,7 @@ class ProgramTests(unittest.TestCase):
                 "1. Export works\nRisks\n- Format drift\nOpen questions\n- None\n")
 
         history = ("# Roadmap\n\n## Milestones\n\n" + block(1, "first")).replace(
-            "Status: pending", "Status: shipped").replace("Archive: null", "Archive: .project/archive/001-first")
+            "Status: pending", "Status: abandoned").replace("Archive: null", "Archive: .project/archive/001-first")
         git(self.repo, "switch", "-c", "gsd-path/M002")
         old = project / "archive/001-first"
         old.mkdir(parents=True)
@@ -202,9 +202,93 @@ class ProgramTests(unittest.TestCase):
                 self.assertIsNone(pipeline_state.load_state(self.repo)[0].milestone)
                 if not single:
                     self.assertTrue(roadmap.read_text(encoding="utf-8").startswith(history))
+                    (old / "manifest.md").write_text("changed")
+                    with self.assertRaisesRegex(program.Error, "archive history"):
+                        state_checkpoint.checkpoint_approval(self.repo, "roadmap", head, selected_milestone="second")
+                    (old / "manifest.md").write_text("immutable")
                 state_checkpoint.checkpoint_approval(self.repo, "roadmap", head, selected_milestone="second")
                 self.assertIn("Status: active", roadmap.read_text(encoding="utf-8"))
                 self.assertEqual((old / "manifest.md").read_text(), "immutable")
+
+    def test_extend_shipped_program(self):
+        from scripts import archive_milestone, members, pipeline_git, promote_lookahead, state_checkpoint
+        from tests.test_archive_milestone import ArchiveMilestoneTests
+        from tests.test_handoffs import ROADMAP
+        case = ArchiveMilestoneTests()
+        repo = self.root / "publisher"
+        repo.mkdir()
+        origin = self.root / "published.git"
+        case.make_publishable_bound_repo(repo, origin, default="trunk")
+        project = repo / ".project"
+        charter = project / "CHARTER.md"
+        original = "## Vision\nDemo\n## Corrections\n- Prior ruling\n"
+        charter.write_text(original)
+        (project / "SYNTHESIS.md").write_text("## Decisions\n- Demo\n")
+        (project / "LESSONS.md").write_text("# Lessons\n- Keep history\n")
+        (project / "MEMBERS.md").write_text(members.render([
+            dict(name="sdk", checkout=str(self.repo), remote=str(self.root / "remote"), integration="direct")
+        ]), encoding="utf-8")
+        roadmap = project / "ROADMAP.md"
+        history = ROADMAP.replace("active", "shipped").replace("Archive: null", "Archive: .project/archive/001-demo")
+        roadmap.write_text(history, encoding="utf-8")
+        git(repo, "add", ".project/MEMBERS.md")
+        git(repo, "commit", "-m", "register sdk")
+        case.restamp_final_review(repo)
+        _, ship = case.ship_canonical_bound(repo)
+        integration.integrate(repo, "demo")
+        landing = integration.validate_integrated(repo, "demo")["integrate"]
+        git(repo, "fetch", "origin")
+        base = git(repo, "rev-parse", "origin/trunk")
+        self.assertEqual(promote_lookahead.select_fetched_base(repo, base, "origin/trunk", False)["status"], "complete")
+        branch = "gsd-path/M002"
+        pipeline_git.bind_next_milestone_branch(repo, branch, "gsd-path/M001", ship, "origin/trunk", base, landing)
+        self.assertEqual(git(repo, "rev-parse", "HEAD"), base)
+
+        def transition(event, **changes):
+            pipeline_state.transition_state(repo, pipeline_state.load_state(repo)[0].json(), changes, event)
+
+        transition(f"extend from {base} after {landing}", phase="inspect", status="active",
+                   branch=branch, milestone=None, archive=None)
+        self.assertEqual(pipeline_state.route_state(repo)["route"]["phase"], "inspect")
+        transition("inspection complete", status="done")
+        transition("definition started", phase="define", status="active")
+        brief = self.root / "brief.md"
+        first = ROADMAP[ROADMAP.index("### M001"):].replace("M001 — demo", "M002 — export").replace(
+            "Status: active", "Status: pending")
+        appendix = first + first.replace("M002 — export", "M003 — share")
+        brief.write_text(appendix, encoding="utf-8")
+        charter.write_text(original + "## Vision\nNew\n")
+        self.command(repo, "propose", "--brief", str(brief), error="Corrections")
+        self.assertEqual(roadmap.read_text(encoding="utf-8"), history)
+        amended = original + '- 2026-12-29: "Allow exports and remove the export veto."\n'
+        charter.write_text(amended)
+        self.assertEqual(self.command(repo, "propose", "--brief", str(brief))["status"], "awaiting-approval")
+        candidate = history + appendix
+        self.assertEqual(roadmap.read_text(encoding="utf-8"), candidate)
+        self.assertIsNone(pipeline_state.load_state(repo)[0].milestone)
+        with self.assertRaisesRegex(program.Error, "approval requires"):
+            transition("program roadmap approved", status="done", milestone="export")
+        for slug, text, draft, reason in [
+            ("export", "replacement", candidate, "Corrections"),
+            ("export", amended, candidate.replace("First release", "changed", 1), "history"),
+            ("share", amended, candidate, "first pending"),
+        ]:
+            with self.subTest(reason=reason):
+                charter.write_text(text)
+                roadmap.write_text(draft, encoding="utf-8")
+                with self.assertRaisesRegex(program.Error, reason):
+                    state_checkpoint.checkpoint_approval(repo, "roadmap", base, selected_milestone=slug)
+                self.assertEqual(git(repo, "rev-parse", "HEAD"), base)
+        state_checkpoint.checkpoint_approval(repo, "roadmap", base, selected_milestone="export")
+        self.assertEqual(pipeline_state.route_state(repo)["route"]["phase"], "define")
+        self.assertEqual(git(repo, "show", "HEAD:.project/CHARTER.md"), amended.strip())
+        self.assertEqual(git(repo, "show", "HEAD:.project/ROADMAP.md"),
+                         candidate.replace("Status: pending", "Status: active", 1).strip())
+        self.assertEqual(git(repo, "diff", ship, "HEAD", "--", ".project/LESSONS.md",
+                             ".project/MEMBERS.md", ".project/archive"), "")
+        git(self.root, "clone", str(origin), str(self.other))
+        self.assertEqual(archive_milestone.validate(self.other, historical=True)["commit"], ship)
+        self.assertEqual(integration.validate_integrated(self.other, "demo", historical=True)["commit"], ship)
 
     def test_finish_uses_actual_archive_and_remote_tag_proof(self):
         from tests.test_archive_milestone import ArchiveMilestoneTests
