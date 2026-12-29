@@ -416,9 +416,11 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
             raise Error("only pending entries with null archive and integration may be proposed")
     roadmap.strict_sections(candidate)
     try:
-        check_handoffs.validate_roadmap(repo, candidate=candidate)
+        validated = check_handoffs.validate_roadmap(repo, candidate=candidate)["milestones"]
     except check_handoffs.HandoffError as error:
         raise Error(str(error)) from error
+    if validated != [block["id"] for block in roadmap.roadmap_blocks(candidate)]:
+        raise Error("all milestones must be validated in one Milestones section")
     if roadmap.select_lookahead(candidate).get("branch") != state.branch:
         raise Error("first pending milestone must be dependency-ready")
     return original, candidate, entries

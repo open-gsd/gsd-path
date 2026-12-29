@@ -98,8 +98,7 @@ updated code. A single-milestone project can start a program at this new
 boundary through charter approval, research and decisions. Existing archives
 keep their numbers.
 
-For a complete program, `program-extension` is read-only. Stop if the request
-requires a charter change.
+`program-extension` is read-only. Stop if the charter must change.
 
 Use tracker briefs as input. The roadmapper translates them to the
 [roadmap format](https://github.com/open-gsd/gsd-path/blob/main/skills/gsd-path/templates/roadmap.md) and retains tracker
@@ -579,7 +578,7 @@ reads the canonical file; no build agent receives this section.
 
 Program lookahead starts at inspect under `.project/next/`, then runs define
 in milestone + brownfield mode. `roadmap/done` always routes to define in
-milestone mode; only the first roadmap approval produces that state. Later
+milestone mode for the first milestone of a program or approved extension. Other
 non-lookahead milestones enter inspect directly — through the router's
 next-milestone transition after ship, or the post-abandon re-slice transition
 — and never pass through `roadmap/done`.

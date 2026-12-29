@@ -92,14 +92,14 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
         roadmap = roadmap_text().replace("Status: pending", "Status: active")
         if phase == "roadmap":
             roadmap = roadmap_text().replace("Status: shipped", "Status: abandoned").replace("Depends on: [M001]", "Depends on: []")
-            history = roadmap.partition("### M002")[0]
+            draft, roadmap = roadmap, roadmap.partition("### M002")[0]
             with (project / "STATE.md").open("a", encoding="utf-8") as log:
                 log.write("- 2026-12-29 — roadmap — milestone abandoned: first; archive: .project/archive/001-first; ruling: stop\n")
-        (project / "ROADMAP.md").write_bytes((history if phase == "roadmap" else roadmap).encode("utf-8"))
+        (project / "ROADMAP.md").write_bytes(roadmap.encode("utf-8"))
         run_git(repo, "add", ".project")
         run_git(repo, "commit", "-m", "fixture")
         if phase == "roadmap":
-            (project / "ROADMAP.md").write_text(roadmap, encoding="utf-8")
+            (project / "ROADMAP.md").write_text(draft, encoding="utf-8")
             for status in ("blocked", "active"):
                 pipeline_state.transition_state(repo, pipeline_state.load_state(repo)[0].json(), {"status": status}, "gate " + status)
         return repo, run_git(repo, "rev-parse", "HEAD").stdout.strip()
