@@ -453,6 +453,12 @@ Order work by risk and dependency:
 2. Wave two delivers the thinnest running end-to-end slice.
 3. Later waves add features, then polish.
 
+For shared setup, put one optional `Project prepare:` command below
+`Project verify:` in PLAN.md. Each non-member task sidecar runs it once before
+the task Verify and any inherited Verifies. Copy dependencies, never link.
+A setup failure stops verification and appears in the receipt. Members use
+MEMBERS.md Prepare. Project verify still installs its own dependencies at ship.
+
 Tasks are deliverable-sized: each is the largest coherent vertical slice —
 feature plus its tests and wiring — one agent run can complete, split only
 when file scopes, dependencies, or capacity force it. Every task contains
