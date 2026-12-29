@@ -1330,6 +1330,25 @@ The task implements the demo.
             project_dir=project_dir,
         )
 
+    def test_project_prepare_requires_one_real_command_when_present(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_plan_handoff(root)
+            plan = root / ".project/plan/PLAN.md"
+            text = plan.read_text(encoding="utf-8")
+            for value in ("", "`<command>`", "none", "install\nProject prepare: more",
+                          "# TODO", "` # TODO `", "``# TODO``"):
+                with self.subTest(value=value), self.assertRaisesRegex(check_handoffs.HandoffError, "Project prepare"):
+                    plan.write_text(text.replace("## Config", f"Project prepare: {value}\n## Config"), encoding="utf-8")
+                    check_handoffs.validate_plan(root)
+
+    def test_project_prepare_preserves_shell_substitutions(self) -> None:
+        for command in ("mkdir -p cache/`uname -s`", "`which python3` scripts/prepare.py",
+                        "`which mkdir` -p cache/`uname -s`", "bash scripts/prepare.sh"):
+            for value in (command, f"` {command} `", f"`` {command} ``"):
+                with self.subTest(value=value):
+                    self.assertEqual(check_handoffs.project_prepare(f"Project prepare: {value}"), command)
+
     def test_build_plan_gate_preserves_progress_and_checks_contracts(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

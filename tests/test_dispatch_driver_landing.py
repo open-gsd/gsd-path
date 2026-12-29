@@ -20,6 +20,68 @@ from tests.test_dispatch_driver import PROJECT_ROOT, DispatchDriverCase
 
 
 class DispatchDriverEarlierVerifyTests(DispatchDriverCase):
+    def add_prepare(self, command: str) -> None:
+        plan = self.root / ".project/plan/PLAN.md"
+        plan.write_bytes(plan.read_bytes().replace(b"## Config", f"Project prepare: `{command}`\n\n## Config".encode()))
+        run_git(self.root, "commit", "-qam", "plan: prepare Verify sidecars")
+
+    def test_project_prepare_once_before_own_and_inherited_verify(self) -> None:
+        root = self.root
+        self.fixture(root, wave_t002=2, files_t002="src/app.py",
+                     verify_t001="test -f ready && python3 src/app.py",
+                     verify_t002="test -f ready && test -f src/app.py")
+        command = "mkdir once && touch ready && echo prepared"
+        self.add_prepare(command)
+        for wave in (1, 2):
+            receipt = self.round(root, "--wait", "60", wave=wave)
+            self.assertEqual(receipt["status"], "done", receipt["blocked"])
+            landed = receipt["landed"][0]
+            self.assertEqual(landed["verify"]["prepare"], {
+                "command": command, "exit_code": 0, "stdout": "prepared\n", "stderr": ""})
+            self.assertFalse((root / "ready").exists())
+        self.assertEqual([(r["tasks"], r["exit_code"]) for r in landed["regressions"]], [(["T001"], 0)])
+
+    def test_project_prepare_failure_stops_before_verify(self) -> None:
+        root = self.root
+        trace = root.parent / "ran"
+        self.fixture(root, wave_t002=2, verify_t001=f"cat src/app.py > {shlex.quote(trace.as_posix())}")
+        self.add_prepare("echo offline >&2 && exit 1")
+        self.hand_dispatch_serial(root, "print('hello')\n")
+        for action in ("verify", "finish"):
+            receipt = self.driver(root, action, "--task-id", "T001")
+            self.assertFalse(trace.exists())
+            self.assertRegex(receipt["reason"], r"^Project prepare failed in .+: offline$")
+        saved = next(dispatch_driver.records_root(root).glob("T001/*/verify.json"))
+        evidence = json.loads(saved.read_text(encoding="utf-8"))
+        self.assertEqual(evidence["regressions"], [])
+        self.assertEqual(evidence["prepare"], {
+            "command": "echo offline >&2 && exit 1", "exit_code": 1, "stdout": "", "stderr": "offline\n"})
+
+    def test_parallel_project_prepare_is_optional(self) -> None:
+        root = self.root
+        self.fixture(root)
+        landed = self.round(root, "--wait", "60")["landed"]
+        self.assertEqual(len(landed), 2)
+        for item in landed:
+            self.assertEqual(set(item["verify"]), {
+                "exit_code", "stdout", "stderr", "base", "location", "worktree", "cwd", "evidence"})
+
+    def test_parallel_project_prepare_runs_for_both_landings(self) -> None:
+        self.fixture(self.root, verify_t001="test -f ready && test -f src/app.py")
+        self.add_prepare("touch ready")
+        receipt = self.round(self.root, "--wait", "60")
+        self.assertEqual(receipt["status"], "done", receipt["blocked"])
+        self.assertEqual([item["verify"]["prepare"]["exit_code"] for item in receipt["landed"]], [0, 0])
+
+    @unittest.skipIf(os.name == "nt", "symlink creation requires privileges")
+    def test_project_prepare_refuses_links(self) -> None:
+        self.fixture(self.root, wave_t002=2)
+        self.add_prepare("ln -s src linked")
+        receipt = self.round(self.root, "--wait", "60")
+        self.assertEqual(receipt["status"], "blocked")
+        self.assertIn("link-like", receipt["blocked"][0]["reason"])
+        self.assertEqual(receipt["blocked"][0]["execution"]["prepare"]["exit_code"], 0)
+
     def share_app_contract(self, root: Path) -> None:
         """Both tasks name `src/app.py`, which only T001 creates, in their Interface contract."""
         for name in ("T001-demo.md", "T002-demo.md"):
