@@ -4621,7 +4621,7 @@ Carried forward: 1 DOCS-AUDIT ruling(s)
 
     def test_abandon_review_records_the_review_and_routes_to_patch_planning(self):
         with self.published_review() as (repo, remote, ship, pull, gh):
-            finding = "Reviewer asks for a test of the empty list."
+            finding = "Replace <div> with <button>."
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 code = archive_milestone.main([
@@ -4633,6 +4633,8 @@ Carried forward: 1 DOCS-AUDIT ruling(s)
             self.assertEqual((result["kind"], result["ship_commit"]), ("review", ship))
             self.assertEqual(result["pr_closed"], pull["html_url"])
             self.assertEqual(sum("state=closed" in call.args for call in gh.call_args_list), 1)
+            route = pipeline_state.route_state(repo)["route"]
+            self.assertEqual((route["phase"], route["mode"]), ("plan", "patch"))
             summary = check_handoffs.validate_patch_findings(repo)
             self.assertEqual(summary["findings"], ["P001"])
             gap = (repo / summary["sources"][0]).read_text(encoding="utf-8")
@@ -4644,8 +4646,6 @@ Carried forward: 1 DOCS-AUDIT ruling(s)
                 self.assertNotIn("failing-check", text)
             self.assertIn(pull["html_url"], gap)
             self.assertIn(ship, gap)
-            route = pipeline_state.route_state(repo)["route"]
-            self.assertEqual((route["phase"], route["mode"]), ("plan", "patch"))
 
     def check_closed_review(self, *, deleted):
         with self.published_review(closed=True) as (repo, remote, ship, pull, gh):
@@ -4748,6 +4748,7 @@ Carried forward: 1 DOCS-AUDIT ruling(s)
     def test_abandon_review_resumes_after_writing_findings(self):
         with self.published_review(closed=True) as (repo, remote, ship, pull, gh):
             write = integration.write_abandon_integration_findings
+            finding = "`title` needs <span> inside ``example``"
 
             def stop_after_write(*args, **kwargs):
                 write(*args, **kwargs)
@@ -4755,11 +4756,15 @@ Carried forward: 1 DOCS-AUDIT ruling(s)
 
             with mock.patch.object(integration, "write_abandon_integration_findings", stop_after_write):
                 with self.assertRaisesRegex(OSError, "stopped"):
-                    integration.abandon_integration(repo, "demo", "Change", kind="review")
+                    integration.abandon_integration(repo, "demo", finding, kind="review")
             review = repo / ".project/review"
+            journal = integration.abandon_integration_journal_path(repo)
+            self.assertEqual(json.loads(journal.read_text(encoding="utf-8"))["finding"], finding)
             findings = (review / "PATCH-FINDINGS.md").read_bytes()
-            result = integration.abandon_integration(repo, "demo", "Change", kind="review")
+            result = integration.abandon_integration(repo, "demo", finding, kind="review")
             self.assertEqual(result["status"], "abandoned")
+            self.assertEqual(check_handoffs.validate_patch_findings(repo)["findings"], ["P001"])
+            self.assertIn(finding.encode(), findings)
             self.assertEqual((review / "PATCH-FINDINGS.md").read_bytes(), findings)
             self.assertFalse((review / "final-gap-3.md").exists())
 

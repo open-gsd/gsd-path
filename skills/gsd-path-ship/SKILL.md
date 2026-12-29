@@ -464,14 +464,12 @@ The persisted `STATE.archive` field is the transaction identity.
      `python3 <absolute archive_milestone.py> abandon-integration --repo <root> --slug <STATE.milestone> --finding "<one verbatim line of the failing check output>"`.
      For requested changes or an unmerged closure, get user approval and run
      `python3 <absolute archive_milestone.py> abandon-integration --repo <root> --slug <STATE.milestone> --kind review --finding "<one line of requested changes or the reason for closing>"`.
-     The result and gap review record the PR URL and ship SHA. If the default
-     branch holds this archive's MANIFEST.md, review recovery refuses and
-     points to `integrate --adopt-landed`. On the first run, only review
-     recovery of a closed PR allows a missing remote branch.
+     The result and gap record the PR URL and ship SHA. A landed MANIFEST.md
+     blocks review recovery and points to `integrate --adopt-landed`.
      Both routes require an unmerged PR at the ship commit, no milestone tag
      on origin and no ship commit on the remote default. The helper journals
-     the transaction, closes an open PR, deletes the published bound branch
-     if present under a lease at the ship commit, rewinds the local
+     the transaction, closes an open PR, deletes the bound branch under lease
+     (it may already be gone for a closed review PR), rewinds the local
      bound branch to the reviewed pre-ship commit, restores the archived
      milestone to its active `.project/` paths, and moves STATE
      `shipped/done` to `ship/blocked` with event `published integration
@@ -480,8 +478,8 @@ The persisted `STATE.archive` field is the transaction identity.
      `.project/review/PATCH-FINDINGS.md` from the `--finding` text, leaving
      the rollback uncommitted for the patch-plan checkpoint exactly like
      final-review outputs. The router then routes `ship/blocked` to plan
-     patch mode. Fix the issue, re-run the final gate and ship in a new PR.
-     Keep any pushed fixes on a separate branch first. A merged PR, an
+     patch mode. Save moved heads first. Fix, re-run the final gate and ship
+     in a new PR. A merged PR, an
      existing milestone tag, a moved PR head, a moved bound branch, a ship
      commit already on the remote default, or a published ref that vanished
      while the pull request is still open blocks with no mutation, as does a

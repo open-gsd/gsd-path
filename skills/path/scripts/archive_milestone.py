@@ -2387,10 +2387,7 @@ def parser() -> argparse.ArgumentParser:
     )
     abandon_integration_parser.add_argument("--repo", required=True, type=Path)
     abandon_integration_parser.add_argument("--slug", required=True)
-    abandon_integration_parser.add_argument(
-        "--kind", choices=("check", "review"), default="check",
-        help="check for a failing forge check, review for requested changes or a closed pull request",
-    )
+    abandon_integration_parser.add_argument("--kind", choices=("check", "review"), default="check")
     abandon_integration_parser.add_argument(
         "--finding",
         required=True,
