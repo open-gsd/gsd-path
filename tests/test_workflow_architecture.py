@@ -80,6 +80,8 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
 
     def repo(self, directory, phase="inspect", milestone="second", branch="gsd-path/M002"):
         repo = Path(directory).resolve()
+        if phase == "roadmap":
+            branch = "gsd-path/M001"
         run_git(repo, "init", "-b", branch)
         run_git(repo, "config", "user.name", "Test")
         run_git(repo, "config", "user.email", "test@example.com")
@@ -91,13 +93,15 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
         if phase == "roadmap":
             roadmap = roadmap_text().replace("Status: shipped", "Status: abandoned").replace("Depends on: [M001]", "Depends on: []")
             history = roadmap.partition("### M002")[0]
-            with (project / "STATE.md").open("a") as log:
+            with (project / "STATE.md").open("a", encoding="utf-8") as log:
                 log.write("- 2026-12-29 — roadmap — milestone abandoned: first; archive: .project/archive/001-first; ruling: stop\n")
         (project / "ROADMAP.md").write_bytes((history if phase == "roadmap" else roadmap).encode("utf-8"))
         run_git(repo, "add", ".project")
         run_git(repo, "commit", "-m", "fixture")
         if phase == "roadmap":
-            (project / "ROADMAP.md").write_text(roadmap)
+            (project / "ROADMAP.md").write_text(roadmap, encoding="utf-8")
+            for status in ("blocked", "active"):
+                pipeline_state.transition_state(repo, pipeline_state.load_state(repo)[0].json(), {"status": status}, "gate " + status)
         return repo, run_git(repo, "rev-parse", "HEAD").stdout.strip()
 
     def test_status_explains_route_and_caller_without_advancing(self):
@@ -279,6 +283,13 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
             (project / "REPOSITORY.md").write_bytes("Kind: new-github\n".encode("utf-8"))
             baseline = project / "ROADMAP.before-reslice.md"
             baseline.write_bytes((project / "ROADMAP.md").read_bytes())
+            state = project / "STATE.md"
+            before = state.read_bytes()
+            later = "roadmap re-slice started\n- 2026-12-30 — roadmap — gate blocked".encode("utf-8")
+            state.write_bytes(before.replace(b"gate blocked", later))
+            with self.assertRaisesRegex(pipeline_state.PipelineStateError, "program propose"):
+                self.approve(repo, head)
+            state.write_bytes(before)
             result = state_checkpoint.defer_approval(repo, "roadmap-reslice", selected_milestone="second")
             self.assertTrue(result["deferred"])
             self.assertFalse(baseline.exists())
@@ -313,20 +324,23 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
 
     def test_one_extension_route(self):
         bundle = Path(__file__).resolve().parents[1] / "skills/path"
-        router = (bundle / "SKILL.md").read_text(encoding="utf-8")
-        self.assertEqual(" ".join(router.split()).count("explicit extension request"), 1)
-        contract = (bundle / "ROADMAP.md").read_text(encoding="utf-8")
-        self.assertIn("program propose", contract)
-        self.assertNotIn("program-extension re-slice", contract)
+        router = " ".join((bundle / "SKILL.md").read_text(encoding="utf-8").split())
+        self.assertEqual(router.count("explicit extension request"), 1)
+        instruction = router.split("explicit extension request")[1].split("For conversion")[0]
+        self.assertRegex(instruction, r"inspect.*milestone null.*define/active.*`program propose`.*`approve --kind roadmap`")
+        self.assertNotIn("roadmap-reslice", router)
+        self.assertEqual(router.count("program propose"), 1)
+        self.assertEqual(router.count("approve --kind roadmap"), 1)
+        self.assertNotIn("program-extension re-slice", (bundle / "ROADMAP.md").read_text(encoding="utf-8"))
 
     def test_reslice_requires_an_existing_active_entry(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo, head = self._extension_repo(tmp)
             roadmap, baseline, terminal, extension = self._extended_roadmap(repo)
-            roadmap.write_text(terminal)
+            roadmap.write_text(terminal, encoding="utf-8")
             run_git(repo, "commit", "-am", "finished program")
-            roadmap.write_text(extension)
-            baseline.write_text(extension)
+            roadmap.write_text(extension, encoding="utf-8")
+            baseline.write_text(extension, encoding="utf-8")
             self.assertIn("program propose", self._extend(repo, run_git(repo, "rev-parse", "HEAD").stdout.strip()).stderr)
             run_git(repo, "commit", "-am", "ordinary active milestone")
             head = run_git(repo, "rev-parse", "HEAD").stdout.strip()

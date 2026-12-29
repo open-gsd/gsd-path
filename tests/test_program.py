@@ -191,6 +191,7 @@ class ProgramTests(unittest.TestCase):
                     roadmap.unlink()
                 else:
                     roadmap.write_text(history, encoding="utf-8")
+                    (project / "CHARTER.md").write_text("## Corrections\n", encoding="utf-8")
                 (project / "STATE.md").write_text(state_text(
                     milestone="null", phase="roadmap" if single else "define", status="active",
                     branch=branch, default_branch="trunk"), encoding="utf-8")
@@ -200,8 +201,13 @@ class ProgramTests(unittest.TestCase):
                 self.command(self.repo, "propose", "--brief", str(brief), error="pending")
                 self.assertEqual(git(self.repo, "status", "--porcelain"), "")
                 if not single:
-                    brief.write_text(draft.replace("Depends on: []", "Depends on: [M001]"))
+                    brief.write_text(draft.replace("Depends on: []", "Depends on: [M001]"), encoding="utf-8")
                     self.command(self.repo, "propose", "--brief", str(brief), error="dependency-ready")
+                    charter = project / "CHARTER.md"
+                    brief.write_text(draft, encoding="utf-8")
+                    charter.write_text('## Corrections\n- 2026-12-29: "Allow exports."\n', encoding="utf-8")
+                    self.command(self.repo, "propose", "--brief", str(brief), error="CHARTER.md")
+                    git(self.repo, "restore", str(charter))
                 brief.write_text(draft, encoding="utf-8")
                 result = self.command(self.repo, "propose", "--brief", str(brief))
                 self.assertEqual(result["status"], "awaiting-approval")
@@ -233,8 +239,8 @@ class ProgramTests(unittest.TestCase):
         case.make_publishable_bound_repo(repo, origin, default="trunk")
         project = repo / ".project"
         charter = project / "CHARTER.md"
-        original = "## Vision\nDemo\n## Corrections\n- Prior ruling\n"
-        charter.write_text(original)
+        original = "## Vision\nDemo\n## Corrections\n"
+        charter.write_text(original, encoding="utf-8")
         (project / "SYNTHESIS.md").write_text("## Decisions\n- Demo\n")
         (project / "LESSONS.md").write_text("# Lessons\n- Keep history\n")
         (project / "MEMBERS.md").write_text(members.render([
@@ -268,42 +274,48 @@ class ProgramTests(unittest.TestCase):
             "Status: active", "Status: pending")
         appendix = first + first.replace("M002 — export", "M003 — share")
         brief.write_text(appendix, encoding="utf-8")
-        for invalid in ("## Vision\nNew\n", "New vision\n----------\nReplace the goal\n", "- No date\n"):
-            charter.write_text(original + invalid)
-            self.command(repo, "propose", "--brief", str(brief), error="Corrections")
-            self.assertEqual(roadmap.read_text(encoding="utf-8"), history)
-        amended = original + '- 2026-12-29: "Allow exports and remove the export veto."\n'
-        charter.write_text(amended)
-        self.assertEqual(self.command(repo, "propose", "--brief", str(brief))["status"], "awaiting-approval")
+        amended = original + '- 2026-12-29: "Allow exports."\n'
+        self.command(repo, "propose", "--brief", str(brief))
         candidate = history + appendix
         self.assertEqual(roadmap.read_text(encoding="utf-8"), candidate)
         self.assertIsNone(pipeline_state.load_state(repo)[0].milestone)
         with self.assertRaisesRegex(program.Error, "approval requires"):
             transition("program roadmap approved", status="done", milestone="export")
-        late = amended + '- 2026-12-30: "Allow sharing."\n'
-        for path in (project / "LESSONS.md", project / "MEMBERS.md"):
+        (project / "research").mkdir(exist_ok=True)
+        for path in (project / "LESSONS.md", project / "MEMBERS.md", project / "archive/001-demo/MANIFEST.md"):
+            moved = project / "research" / path.name
+            git(repo, "mv", str(path), str(moved))
+            with self.assertRaisesRegex(program.Error, "history"):
+                state_checkpoint.checkpoint_approval(repo, "roadmap", base, selected_milestone="export")
+            git(repo, "mv", str(moved), str(path))
             for change in (path.unlink, lambda: path.write_bytes(b"edited")):
                 change()
                 with self.assertRaisesRegex(program.Error, "history"):
                     state_checkpoint.checkpoint_approval(repo, "roadmap", base, selected_milestone="export")
                 git(repo, "restore", str(path))
+        extra = project / "archive/001-demo/extra.md"
+        extra.write_bytes(b"unreviewed")
+        with self.assertRaisesRegex(program.Error, "history"):
+            state_checkpoint.checkpoint_approval(repo, "roadmap", base, selected_milestone="export")
+        extra.unlink()
+        transition("review blocked", status="blocked")
+        transition("review resumed", status="active")
+        self.assertEqual(self.command(repo, "propose", "--brief", str(brief))["status"], "awaiting-approval")
         for slug, text, draft, reason in [
-            ("export", late, candidate, "Corrections"),
-            ("export", "replacement", candidate, "Corrections"),
-            ("export", amended, candidate.replace("First release", "changed", 1), "history"),
-            ("share", amended, candidate, "first pending"),
+            ("export", amended, candidate, "CHARTER.md"),
+            ("export", "replacement", candidate, "CHARTER.md"),
+            ("export", original, candidate.replace("First release", "changed", 1), "history"),
+            ("share", original, candidate, "first pending"),
         ]:
             with self.subTest(reason=reason):
-                charter.write_text(text)
-                if text == late:
-                    self.command(repo, "propose", "--brief", str(brief), error="Corrections")
+                charter.write_text(text, encoding="utf-8")
                 roadmap.write_text(draft, encoding="utf-8")
                 with self.assertRaisesRegex(program.Error, reason):
                     state_checkpoint.checkpoint_approval(repo, "roadmap", base, selected_milestone=slug)
                 self.assertEqual(git(repo, "rev-parse", "HEAD"), base)
         state_checkpoint.checkpoint_approval(repo, "roadmap", base, selected_milestone="export")
         self.assertEqual(pipeline_state.route_state(repo)["route"]["phase"], "define")
-        self.assertEqual(git(repo, "show", "HEAD:.project/CHARTER.md"), amended.strip())
+        self.assertEqual(git(repo, "show", "HEAD:.project/CHARTER.md"), original.strip())
         self.assertEqual(git(repo, "show", "HEAD:.project/ROADMAP.md"),
                          candidate.replace("Status: pending", "Status: active", 1).strip())
         self.assertEqual(git(repo, "diff", ship, "HEAD", "--", ".project/LESSONS.md",

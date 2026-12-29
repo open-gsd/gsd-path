@@ -597,10 +597,10 @@ When the helper returns `status: complete`, normally report program completion a
 this means every roadmap entry is terminal (`shipped` or `abandoned`).
 On an explicit extension request only, use the verified base and the next
 unused number above both the last roadmap ID and the largest archive prefix.
-Run the normal bind-next below, then the null-milestone inspect transition
-used by single-milestone restart. At define/active before intent approval,
-keep milestone null. Have [define](DEFINE.md) record any charter ruling,
-then route to [roadmap](ROADMAP.md) for `program propose` and explicit
+Run the normal bind-next below, then enter inspect with milestone null.
+Keep milestone null through define/active. Charter correction is not part of
+an extension yet. Stop if the request exceeds the approved charter. Otherwise
+route to [roadmap](ROADMAP.md) for `program propose` and explicit
 `approve --kind roadmap` approval. For conversion from a
 single milestone, finish integration first, restart normally and request
 program mode at define. Never convert a live ship transaction. Otherwise

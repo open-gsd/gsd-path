@@ -2,12 +2,9 @@
 """Local coordination for independent Path builds sharing one origin."""
 from __future__ import annotations
 
-import hashlib
 import os
-import re
 import sys
 import tempfile
-from datetime import date
 from pathlib import Path
 
 # Runtime helpers must not modify their immutable installation.
@@ -21,7 +18,6 @@ else:
     import roadmap
 
 Error = ps.PipelineStateError
-PROPOSAL = "roadmap re-slice started"
 QUEUE = "gsd-path-program.json"
 LINK = "gsd-path-program-owner.json"
 
@@ -352,30 +348,6 @@ def synchronize(repo, queue, row, state):
     return {"status": "synchronized", "head": merge, "base": latest}
 
 
-def charter_record(repo, state):
-    content = ps._plain_bytes(repo / ".project/CHARTER.md", "CHARTER.md")
-    current = content.decode().replace("\r\n", "\n")
-    before = ps._run_git(repo, "show", "HEAD:.project/CHARTER.md").stdout
-    if current != before:
-        headings = re.findall(r"(?m)^ {0,3}#{1,6}(?:[ \t].*)?$", before)
-        added = current[len(before):]
-        rulings = [line for line in added.splitlines() if line.strip()]
-        if (not current.startswith(before) or headings[-1:] != ["## Corrections"] or not rulings
-                or headings.count("## Corrections") != 1 or not (before.endswith("\n") or added.startswith("\n"))):
-            raise Error("only append owner rulings under CHARTER.md ## Corrections")
-        for line in rulings:
-            if not re.fullmatch(r'- [0-9]{4}-[0-9]{2}-[0-9]{2}: " *[^\s"].*" *', line):
-                raise Error('CHARTER.md Corrections require - YYYY-MM-DD: "ruling"')
-            try:
-                date.fromisoformat(line[2:12])
-            except ValueError as error:
-                raise Error("invalid date in CHARTER.md Corrections") from error
-    record = f"{PROPOSAL} {state.branch} {hashlib.sha256(content).hexdigest()}"
-    if state.phase == "roadmap" and ps._log_events(ps.load_state(repo)[1])[-1:] != [record]:
-        raise Error("CHARTER.md Corrections differ from the proposal")
-    return record
-
-
 def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None, reslice=False):
     if __package__:
         from . import check_handoffs
@@ -390,9 +362,21 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
         return
     if reslice:
         committed = git(repo, "show", "HEAD:.project/STATE.md")
-        if (state.phase != "roadmap" or ps._state_from_text(committed).phase != "roadmap"
-                or ps._log_events(ps.load_state(repo)[1])[-1:] != ps._log_events(committed)[-1:]
-                or not re.search(r" — roadmap — milestone abandoned: [^\n]+\Z", committed)):
+        prior = ps._state_from_text(committed)
+        block = next((row for row in roadmap.roadmap_blocks(original) if "gsd-path/" + row["id"] == state.branch), None)
+
+        def abandonment(text):
+            for phase, event in reversed(list(ps._build_recovery()._events(text))):
+                if phase != "roadmap" or event in {"roadmap re-slice started", "roadmap started"}:
+                    return None
+                if event.startswith("milestone abandoned: "):
+                    return event
+
+        event = abandonment(committed)
+        if (state.phase != "roadmap" or prior.phase != "roadmap" or prior.branch != state.branch
+                or state.branch != ps._current_branch(repo) or not block or block["fields"]["Status"][1] != "abandoned"
+                or not event or event != abandonment(ps.load_state(repo)[1])
+                or not event.startswith(f"milestone abandoned: {roadmap.normalized_slug(block['title'])}; archive: ")):
             raise Error("extend a finished program with program propose")
         return
     if (state.phase not in {"define", "roadmap"} or state.status != "active"
@@ -407,7 +391,8 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
     if original:
         if not terminal:
             raise Error("program still has work, request a boundary re-slice")
-        record = charter_record(repo, state)
+        if git(repo, "status", "--porcelain", "--no-renames", "--", ".project/CHARTER.md"):
+            raise Error("extension requires unchanged CHARTER.md")
     elif state.phase != "roadmap":
         raise Error("approve a charter, research and decisions before a first roadmap")
     if candidate is None:
@@ -415,9 +400,9 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
         prefix = original or "# Roadmap\n\n## Milestones\n\n"
         candidate = prefix + ("" if prefix.endswith("\n") else "\n") + appendix
     else:
-        protected = {".project/LESSONS.md", ".project/MEMBERS.md"}
-        if not candidate.startswith(original) or any(
-                p in protected or p.startswith(".project/archive/") for p in ps._worktree_changes(repo)):
+        if not candidate.startswith(original) or git(
+                repo, "status", "--porcelain", "--no-renames", "--untracked-files=all", "--",
+                ".project/archive", ".project/LESSONS.md", ".project/MEMBERS.md"):
             raise Error("program extension must preserve roadmap and archive history")
         appendix = candidate[len(original):].lstrip("\n")
     entries = roadmap.roadmap_blocks(appendix)
@@ -436,23 +421,17 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
         raise Error(str(error)) from error
     if roadmap.select_lookahead(candidate).get("branch") != state.branch:
         raise Error("first pending milestone must be dependency-ready")
-    return original, candidate, entries, record if original else None
+    return original, candidate, entries
 
 
 def propose(repo, brief):
-    state, text, path = ps.load_state(repo)
+    state = ps.load_state(repo)[0]
     target = repo / ".project/ROADMAP.md"
-    original, candidate, entries, record = validate_proposal(repo, state, brief=brief)
+    original, candidate, entries = validate_proposal(repo, state, brief=brief)
     if target.exists() and ps._read_real_file(target, "ROADMAP.md") not in (original, candidate):
         raise Error("preserve the existing roadmap draft before proposing another")
     if state.phase == "define":
-        changes = {"phase": "roadmap"}
-        _, _, expected = ps._render_transition(state, text, state.json(), changes, PROPOSAL, ".project")
-        ps.transition_state(repo, state.json(), changes, PROPOSAL)
-        with ps._state_lock(target.parent):
-            if ps.load_state(repo)[1] != expected:
-                raise Error("STATE changed during proposal")
-            ps._atomic_write(path, expected.removesuffix(PROPOSAL + "\n") + record + "\n")
+        ps.transition_state(repo, state.json(), {"phase": "roadmap"}, "roadmap re-slice started")
     ps._atomic_write(target, candidate)
     return {"status": "awaiting-approval", "path": str(target),
             "milestones": [block["id"] for block in entries]}
