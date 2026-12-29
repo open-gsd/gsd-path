@@ -2145,6 +2145,17 @@ def _integrated_members(root: Path, state: Dict[str, str]) -> Set[str]:
     return {row["name"] for row in rows if row.get("status") == "integrated"}
 
 
+def project_prepare(plan: str) -> str:
+    """Read the optional command only from the plan header."""
+    header = re.split(r"(?m)^##\s", _common.strip_html_comments(plan), maxsplit=1)[0]
+    lines = re.findall(r"(?m)^Project prepare:(.*)$", header)
+    if not lines:
+        return ""
+    if len(lines) != 1:
+        raise HandoffError("Project prepare must appear only once")
+    return _non_placeholder(lines[0].strip().strip("`").strip(), "Project prepare")
+
+
 def validate_plan(
     root: Path, project_dir: str = DEFAULT_PROJECT_DIR
 ) -> Dict[str, object]:
@@ -2229,6 +2240,7 @@ def validate_plan(
                 f"{surface} surface criteria are not owned by {task_id}: "
                 + ", ".join(unowned)
             )
+    project_prepare(plan)
     project_verify = _normalize_ws(_line_value(plan, "Project verify:"))
     for task_id, text in tasks.items():
         command = _verify_command(text)

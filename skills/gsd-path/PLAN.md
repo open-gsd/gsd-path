@@ -177,11 +177,12 @@ as stated in Lookahead mode.
      SCn. Put each `judgment` prohibition in its owning task's Approach.
    - Prove every intent constraint and synthesis decision is covered, that no
      scope-out veto appears in a task, and that `Project verify` is a real,
-     non-placeholder command in PLAN.md. Every Verify — task and project —
-     runs in a fresh sidecar worktree with nothing installed, so a command
-     that needs dependencies must install them first
-     (`pnpm install --frozen-lockfile && ...`); a bare `pnpm typecheck` fails
-     there.
+     non-placeholder command in PLAN.md. Project verify must install its own
+     dependencies at ship. For task dependencies, optionally add one header
+     line below it, e.g. `Project prepare: pnpm install --frozen-lockfile`.
+     Each fresh non-member Verify sidecar runs it once before the task Verify
+     and any inherited Verifies. Copy inputs, never link. Member tasks use
+     `Prepare:` in MEMBERS.md. Without setup, each Verify installs what it needs.
    - For a Git-backed plan, run `python3 <absolute workflow_run.py>
      gate-plan --repo <absolute repo root>` and `--project-dir .project/next`
      for lookahead. Retain its JSON receipt with the plan gate evidence. It

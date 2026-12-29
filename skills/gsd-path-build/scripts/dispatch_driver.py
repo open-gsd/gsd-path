@@ -740,7 +740,7 @@ def verify_task(primary: Path, task_id: str, *, with_regressions: bool = False) 
         raise DriverStop("task has no Verify command", task=task_id)
     regressions = build_state.regression_verifies(primary, task_id, command) if with_regressions else []
     with ended_by_signals(), coder_sidecar(primary, state) as cwd:
-        execution, reruns = landing_verify(command, regressions, cwd)
+        execution, reruns = landing_verify(command, regressions, cwd, sidecar_prepare(cwd))
     failed = bool(execution["exit_code"]) or any(item["exit_code"] for item in reruns)
     result: Dict[str, object] = {
         "status": "fail" if failed else "pass",
@@ -752,6 +752,9 @@ def verify_task(primary: Path, task_id: str, *, with_regressions: bool = False) 
         "stdout": execution["stdout"],
         "stderr": execution["stderr"],
     }
+    for key in ("prepare", "reason"):
+        if key in execution:
+            result[key] = execution[key]
     if with_regressions:
         result["regressions"] = reruns
     return result
@@ -772,10 +775,30 @@ def ended_by_signals() -> Iterator[None]:
             signal.signal(number, handler)
 
 
+def sidecar_prepare(cwd: Path) -> str:
+    # Use the plan at dispatch, never a command added by the task patch.
+    parse = gate_function("project_prepare")
+    return parse(isolation.git_output(cwd, "show", "HEAD:.project/plan/PLAN.md")) if parse else ""
+
+
 def landing_verify(command: str, regressions: List[Dict[str, object]],
-                   cwd: Path) -> Tuple[Dict[str, object], List[Dict[str, object]]]:
-    """The task's own Verify, then every regression Verify when the own one passes."""
+                   cwd: Path, prepare: str = "") -> Tuple[Dict[str, object], List[Dict[str, object]]]:
+    """Prepare once, then run the task's Verify and its inherited checks."""
+    if prepare:
+        setup = run_verify(prepare, cwd)
+        receipt = {"command": prepare, **setup}
+        if setup["exit_code"]:
+            output = setup["stderr"].strip() or setup["stdout"].strip() or setup["exit_code"]
+            return {**setup, "prepare": receipt, "reason": f"Project prepare failed in {cwd}: {output}"}, []
+        try:
+            isolation._refuse_link_like(cwd)
+        except isolation.IsolationError as error:
+            detail = str(error).removeprefix("member Prepare ")
+            return {**setup, "exit_code": 1, "prepare": receipt,
+                    "reason": f"Project prepare failed in {cwd}: {detail}"}, []
     execution = run_verify(command, cwd)
+    if prepare:
+        execution["prepare"] = receipt
     if execution["exit_code"]:
         return execution, []
     return execution, [{**item, **run_verify(str(item["command"]), cwd)} for item in regressions]
@@ -883,7 +906,7 @@ def land_task(primary: Path, state: Dict[str, object]) -> Dict[str, object]:
         ensured = isolation.ensure_verify_sidecar(primary, base, str(sidecar["branch"]))
         sidecar_path = Path(str(ensured["worktree"]))
         fill_verify_sidecar(sidecar_path, primary, task_id)
-        execution, reruns = landing_verify(command, regressions, sidecar_path)
+        execution, reruns = landing_verify(command, regressions, sidecar_path, sidecar_prepare(sidecar_path))
         # The serial Verify runs in the sidecar, not the task checkout; `cwd` names the
         # directory the command saw, `worktree` the task checkout it will land on.
         execution_dir = sidecar_path
@@ -910,7 +933,7 @@ def land_task(primary: Path, state: Dict[str, object]) -> Dict[str, object]:
             isolation.git_output(sidecar_path, "restore", "--source=HEAD", "--staged", "--worktree", "--", ".")
             isolation.git_output(sidecar_path, "clean", "-fdx", "--", ".")
             fill_verify_sidecar(sidecar_path, worktree, task_id)
-            execution, reruns = landing_verify(command, regressions, sidecar_path)
+            execution, reruns = landing_verify(command, regressions, sidecar_path, sidecar_prepare(sidecar_path))
             if isolation.current_sha(sidecar_path) != base:
                 # The serial cleanup refuses a moved HEAD for the same reason:
                 # the recorded pass would not describe the reproduced tree.
@@ -939,7 +962,8 @@ def land_task(primary: Path, state: Dict[str, object]) -> Dict[str, object]:
                                     indent=2, sort_keys=True) + "\n")
     execution["evidence"] = str(evidence_dir / "verify.json")
     # The Verify of a superseding task runs in the place of the retired Verify: the label names both.
-    for label, run in [("Verify", execution),
+    own_label = "Project prepare" if "reason" in execution else "Verify"
+    for label, run in [(own_label, execution),
                        *((f"regression Verify of {', '.join(item['tasks'])}"
                           + (f" (supersedes {', '.join(item['supersedes'])})" if item.get("supersedes") else ""),
                           item) for item in reruns)]:
@@ -966,7 +990,7 @@ def land_task(primary: Path, state: Dict[str, object]) -> Dict[str, object]:
             names = ", ".join(name for item in broken for name in item["tasks"])
             raise DriverStop(f"regression Verify of {names} failed in the isolate", task=task_id,
                              execution=execution, regressions=broken)
-        raise DriverStop("Verify failed in the isolate", task=task_id, execution=execution)
+        raise DriverStop(execution.get("reason", "Verify failed in the isolate"), task=task_id, execution=execution)
     if state["mode"] == "member":
         member = str(state["member"])
         landed = isolation.land_member(primary, member, task_id, str(state["title"]),
