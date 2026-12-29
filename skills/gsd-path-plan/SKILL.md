@@ -179,10 +179,11 @@ as stated in Lookahead mode.
      scope-out veto appears in a task, and that `Project verify` is a real,
      non-placeholder command in PLAN.md. Project verify must install its own
      dependencies at ship. For task dependencies, optionally add one header
-     line below it, e.g. `Project prepare: pnpm install --frozen-lockfile`.
+     line below it, e.g. `Project prepare: bash scripts/prepare.sh`.
      Each fresh non-member Verify sidecar runs it once before the task Verify
-     and any inherited Verifies. Copy inputs, never link. Member tasks use
-     `Prepare:` in MEMBERS.md. Without setup, each Verify installs what it needs.
+     and any inherited Verifies. Have the script copy dependencies without
+     creating links. Member tasks use `Prepare:` in MEMBERS.md. Without setup,
+     each Verify installs what it needs.
    - For a Git-backed plan, run `python3 <absolute workflow_run.py>
      gate-plan --repo <absolute repo root>` and `--project-dir .project/next`
      for lookahead. Retain its JSON receipt with the plan gate evidence. It

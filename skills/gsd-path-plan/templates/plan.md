@@ -10,8 +10,9 @@ Project verify: `<command that installs dependencies, builds + tests the whole p
      not copy this command unless an owned INTENT success criterion names it.
      Otherwise the task Verify names a path from that task's files. -->
 
-<!-- Optional header line for non-member task Verify sidecars. Copy inputs, never link.
-     Project prepare: `pnpm install --frozen-lockfile` -->
+<!-- Optional header line for non-member task Verify sidecars.
+     The script must copy dependencies without creating links.
+     Project prepare: `bash scripts/prepare.sh` -->
 
 ## Config
 
