@@ -38,7 +38,9 @@ ROADMAP.md exists), `roadmap/done`
 `define/active|blocked`. When ROADMAP.md exists, a later milestone or
 lookahead track at `define/active|blocked` also requires both current-track
 inspection artifacts and a Log entry proving `inspect/done` for the same
-milestone after its latest activation; otherwise route to inspect.
+milestone after its latest activation. For the first milestone of an extension
+only, accept inspection on the bound branch with milestone null before extension approval.
+Route to inspect if either the artifacts or the required Log evidence is missing.
 For an intent correction from Plan, a blocked build, or a blocked ship, use the
 [build recovery contract](references/build-recovery.md). Follow its preparation
 and corrections procedure when the runtime returns mode `corrections`; keep
@@ -137,7 +139,7 @@ INTENT.md in program mode.
 
 ## Milestone mode
 
-Legal entry: `roadmap/done` only for the first milestone after initial roadmap
+Legal entry: `roadmap/done` only for the first milestone after initial or extension roadmap
 approval, or `inspect/done` when `.project/ROADMAP.md` exists. Recovery from
 `define/active|blocked` follows the current inspection-evidence requirement in
 State ownership. There is no re-interview of charter or roadmap scope:

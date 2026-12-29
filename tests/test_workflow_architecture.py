@@ -333,6 +333,9 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
         self.assertEqual(router.count("program propose"), 1)
         self.assertEqual(router.count("approve --kind roadmap"), 1)
         self.assertNotIn("program-extension re-slice", (bundle / "ROADMAP.md").read_text(encoding="utf-8"))
+        define = " ".join((bundle / "DEFINE.md").read_text(encoding="utf-8").split())
+        self.assertRegex(define, r"inspect/done.*bound branch with milestone null before extension approval"
+                         r".*roadmap/done.*first milestone after initial or extension roadmap approval")
 
     def test_reslice_requires_an_existing_active_entry(self):
         with tempfile.TemporaryDirectory() as tmp:

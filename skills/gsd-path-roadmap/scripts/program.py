@@ -393,6 +393,9 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
             raise Error("program still has work, request a boundary re-slice")
         if git(repo, "status", "--porcelain", "--no-renames", "--", ".project/CHARTER.md"):
             raise Error("extension requires unchanged CHARTER.md")
+        if git(repo, "status", "--porcelain", "--no-renames", "--untracked-files=all", "--",
+               ".project/archive", ".project/LESSONS.md", ".project/MEMBERS.md", ".project/SYNTHESIS.md"):
+            raise Error("program extension must preserve settled decisions and project history")
     elif state.phase != "roadmap":
         raise Error("approve a charter, research and decisions before a first roadmap")
     if candidate is None:
@@ -400,9 +403,7 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
         prefix = original or "# Roadmap\n\n## Milestones\n\n"
         candidate = prefix + ("" if prefix.endswith("\n") else "\n") + appendix
     else:
-        if not candidate.startswith(original) or git(
-                repo, "status", "--porcelain", "--no-renames", "--untracked-files=all", "--",
-                ".project/archive", ".project/LESSONS.md", ".project/MEMBERS.md"):
+        if not candidate.startswith(original):
             raise Error("program extension must preserve roadmap and archive history")
         appendix = candidate[len(original):].lstrip("\n")
     entries = roadmap.roadmap_blocks(appendix)

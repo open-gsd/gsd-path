@@ -286,6 +286,21 @@ class ProgramTests(unittest.TestCase):
         hidden = first + "## Milestones\n\n" + appendix[len(first):].replace("Depends on: []", "Depends on: [M999]")
         brief.write_text(appendix, encoding="utf-8")
         amended = original + '- 2026-12-29: "Allow exports."\n'
+
+        def drafts():
+            return (project / "STATE.md").read_bytes(), roadmap.read_bytes()
+
+        synthesis = project / "SYNTHESIS.md"
+        for path in (synthesis, project / "LESSONS.md"):
+            with self.subTest(propose=path.name):
+                before = drafts()
+                path.write_bytes(b"changed")
+                result = subprocess.run([sys.executable, "-B", str(PIPELINE_STATE_SCRIPT), "program",
+                                         "propose", "--repo", str(repo), "--brief", str(brief)], capture_output=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(b"history", result.stderr)
+                self.assertEqual(drafts(), before)
+            git(repo, "restore", str(path))
         self.command(repo, "propose", "--brief", str(brief))
         candidate = history + appendix
         self.assertIsNone(pipeline_state.load_state(repo)[0].milestone)
@@ -297,6 +312,19 @@ class ProgramTests(unittest.TestCase):
                 state_checkpoint.checkpoint_approval(repo, "roadmap", base, selected_milestone=slug)
             self.assertEqual(git(repo, "rev-parse", "HEAD"), base)
 
+        before = drafts()
+        synthesis.write_bytes(b"changed")
+        with self.subTest(approval="regular"):
+            refuse("history")
+            self.assertEqual(drafts(), before)
+        binding = project / "REPOSITORY.md"
+        binding.write_text("Kind: new-github\n", encoding="utf-8")
+        with self.subTest(approval="deferred"):
+            with self.assertRaisesRegex(program.Error, "history"):
+                state_checkpoint.defer_approval(repo, "roadmap", selected_milestone="export")
+            self.assertEqual(drafts(), before)
+        binding.unlink()
+        git(repo, "restore", str(synthesis))
         (project / "research").mkdir(exist_ok=True)
         for path in (project / "LESSONS.md", project / "MEMBERS.md", project / "archive/001-demo/MANIFEST.md"):
             moved = project / "research" / path.name
