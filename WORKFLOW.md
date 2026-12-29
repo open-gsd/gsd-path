@@ -506,13 +506,9 @@ approval. Quick lane stays `off`. Config may also set
 read-only skeptic per failed criterion group from a blocking `deep` review
 before fix tasks are opened; a refuted group spawns no fix task unless the
 user explicitly overrides all refutations for that cycle.
-
-Deep waves keep both lenses by default (`fix_review_depth: deep`). Only an
-explicit owner ruling can set `fix_review_depth: full` in PLAN.md Config.
-Pre-approval forbids this option. Once an earlier cycle of the same wave
-has both lens files and a fix task, one full review can pass the wave.
-With this option, fix work on an irreversible wave gets no adversarial lens.
-
+Deep waves default to `fix_review_depth: deep`. Only an explicit owner ruling
+outside pre-approval allows `full` after both lenses and a fix task from the
+same earlier cycle of that wave. Fixes on irreversible waves then skip the adversarial lens.
 Same-wave tasks may depend on each other only when their file scopes do not
 overlap; the build executes those tasks in dependency layers. No two tasks
 that can run concurrently may share a file.

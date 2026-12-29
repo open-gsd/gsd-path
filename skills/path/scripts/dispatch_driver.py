@@ -1857,7 +1857,7 @@ class Review:
         earlier = {}
         if self.cycle > 1:
             project = self.primary / self.project_dir
-            prior_depth = review_findings.cycle_depth(project, plan_text, self.wave, self.cycle - 1)
+            prior_depth = review_findings.cycle_depth(self.primary, project, plan_text, self.wave, self.cycle - 1)
             earlier = review_findings.review_paths(project, self.wave, self.cycle - 1, prior_depth)
         present = {key: previous for key, previous in earlier.items() if previous.is_file()}
         # An incomplete cycle must not stop the next one, which is the way out of it.
@@ -2002,7 +2002,7 @@ class Review:
         try:
             project = self.primary / self.project_dir
             plan_text = (project / "plan/PLAN.md").read_text(encoding="utf-8")
-            depth = review_findings.cycle_depth(project, plan_text, self.wave, self.cycle)
+            depth = review_findings.cycle_depth(self.primary, project, plan_text, self.wave, self.cycle)
             self.receipt["depth"] = depth
             if depth == "verify-only":
                 # ponytail: verify-only files are orchestrator-written judgment; the parent owns them.
@@ -2218,7 +2218,7 @@ class Panel(Children):
         try:
             project = self.primary / self.project_dir
             plan_text = (project / "plan/PLAN.md").read_text(encoding="utf-8")
-            depth = review_findings.cycle_depth(project, plan_text, self.wave, self.cycle)
+            depth = review_findings.cycle_depth(self.primary, project, plan_text, self.wave, self.cycle)
             self.receipt["depth"] = depth
             if depth == "verify-only":
                 raise DriverStop("never spawn a review panel at verify-only")
@@ -2478,23 +2478,6 @@ def next_task_id(tasks_dir: Path) -> str:
     return f"T{max(numbers, default=0) + 1:03d}"
 
 
-def replaced_review_base(primary: Path, project_dir: str, wave: int, cycle: int) -> Optional[str]:
-    """The recovery base when this cycle's review replaces the one a build recovery set aside, else None."""
-    recovery = pipeline_state._build_recovery().context(primary)
-    if not recovery:
-        return None
-    relative = f"{project_dir}/review/wave-{wave}.cycle{cycle}.md"
-    before = isolation.run_git(primary, "show", f"{recovery['base']}:{relative}")
-    current = primary / relative
-    # Plan approval restores the review of an unchanged wave before its checkpoint, so no commit
-    # since the base touches that file. A set-aside review is deleted by that checkpoint.
-    rewritten = isolation.run_git(primary, "log", "-1", "--format=%H", f"{recovery['base']}..HEAD", "--", relative)
-    if (not rewritten.stdout.strip() and before.returncode == 0 and current.is_file()
-            and current.read_text(encoding="utf-8") == before.stdout):
-        return None  # the restored review keeps its repairs
-    return recovery["base"]
-
-
 def fix_tasks(primary: Path, options: argparse.Namespace) -> Dict[str, object]:
     """Step 7: one fix task per findings batch, carrying failed criteria and observations verbatim."""
     receipt: Dict[str, object] = {"status": None, "wave": options.wave, "cycle": options.cycle,
@@ -2513,18 +2496,10 @@ def fix_tasks(primary: Path, options: argparse.Namespace) -> Dict[str, object]:
             if fields["status"] != "done":
                 pending.append(repairs[-1])
         suffix = f"-fix-wave-{options.wave}-cycle-{options.cycle}.md"
-        # A build recovery restarts a changed wave at cycle 1, so the repairs and the PLAN heading
-        # of the review it set aside carry the same names. They belong to that review, not this one.
-        replaced = replaced_review_base(primary, options.project_dir, options.wave, options.cycle)
-
-        def of_replaced_review(relative: str) -> bool:
-            if not replaced or isolation.run_git(primary, "show", f"{replaced}:{relative}").returncode != 0:
-                return False
-            return not isolation.run_git(primary, "log", "--diff-filter=AD", "--format=%H",
-                                         f"{replaced}..HEAD", "--", relative).stdout.strip()
-
-        stale = [item for item in repairs if item["path"].endswith(suffix) and of_replaced_review(item["path"])]
-        existing = [item for item in repairs if item["path"].endswith(suffix) and item not in stale]
+        matching = [item for item in repairs if item["path"].endswith(suffix)]
+        old = review_findings.stale_repairs(primary, project, options.wave, options.cycle, [item["path"] for item in matching])
+        stale = [item for item in matching if item["path"] in old]
+        existing = [item for item in matching if item["path"] not in old]
         # A landed repair no longer carries its finding: a repeat proves that fix failed and needs the next one.
         # Two repos can carry the same locator, so a repair carries a finding only in its own repo.
         carried = {(item.get("repo"), locator) for item in pending if not item["path"].endswith(suffix)

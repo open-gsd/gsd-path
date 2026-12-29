@@ -27,9 +27,10 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
 try:
-    from . import _common
+    from . import _common, build_recovery
 except ImportError:  # installed standalone helper
     import _common
+    import build_recovery
 
 DEFAULT_PROJECT_DIR = ".project"
 DEFAULT_MAX_REVIEW_CYCLES = 3
@@ -113,9 +114,7 @@ def parse_config(plan_text: str) -> Dict[str, object]:
         )
     fix_depth = seen.get("fix_review_depth", "deep")
     if fix_depth not in {"deep", "full"}:
-        raise ReviewFindingsError(
-            f"PLAN.md Config `fix_review_depth` must be `deep` or `full`, got `{fix_depth}`"
-        )
+        raise ReviewFindingsError(f"PLAN.md Config `fix_review_depth` must be `deep` or `full`, got `{fix_depth}`")
     budget = seen.get("wave_budget", "none")
     if not budget:
         raise ReviewFindingsError("PLAN.md Config `wave_budget` must be `none` or a resource cap")
@@ -140,19 +139,36 @@ def wave_depth(plan_text: str, wave: int) -> str:
     raise ReviewFindingsError(f"PLAN.md has no Wave {wave}")
 
 
-def cycle_depth(project: Path, plan_text: str, wave: int, cycle: int, *, depth: Optional[str] = None) -> str:
-    """A later cycle can judge fixes at full depth only after both lenses led to a fix."""
+def stale_repairs(repo: Path, project: Path, wave: int, cycle: int, repairs: Sequence[str]) -> set[str]:
+    """Ignore retained tasks when recovery replaced this cycle's reports, even with identical text."""
+    if not repairs or not (recovery := build_recovery.context(repo)):
+        return set()
+    base = recovery["base"]
+    reports = [path for depth in ("full", "deep") for path in review_paths(project, wave, cycle, depth).values()]
+    paths = [path.relative_to(repo).as_posix() for path in reports if path.is_file()]
+
+    def changed(paths, *flags):
+        return _common.run_git(repo, "log", "-1", *flags, "--format=%H", f"{base}..HEAD", "--", *paths).stdout.strip()
+
+    before = build_recovery.checkpoint_runtime()._git_text_at
+    if paths and not changed(paths) and all(
+            before(repo, base, path) == _read(repo / path, path) for path in paths):
+        return set()
+    return {path for path in repairs if _common.run_git(repo, "cat-file", "-e", f"{base}:{path}").returncode == 0
+            and not changed([path], "--diff-filter=AD")}
+
+
+def cycle_depth(repo: Path, project: Path, plan_text: str, wave: int, cycle: int, *, depth: Optional[str] = None) -> str:
     depth = depth or wave_depth(plan_text, wave)
-    if depth != "deep" or cycle <= 1 or "fix_review_depth" not in plan_text:
-        return depth
-    if parse_config(plan_text).get("fix_review_depth", "deep") != "full":
-        return depth
-    for earlier in range(1, cycle):
-        lenses = review_paths(project, wave, earlier, "deep")
-        fixes = (project / "tasks").glob(f"T[0-9][0-9][0-9]-fix-wave-{wave}-cycle-{earlier}.md")
-        if (all(path.is_file() and not path.is_symlink() for path in lenses.values())
-                and any(path.is_file() and not path.is_symlink() for path in fixes)):
-            return "full"
+    if (depth == "deep" and cycle > 1 and "fix_review_depth" in plan_text
+            and parse_config(plan_text).get("fix_review_depth") == "full"):
+        for earlier in range(1, cycle):
+            lenses = review_paths(project, wave, earlier, "deep")
+            if all(path.is_file() and not path.is_symlink() for path in lenses.values()):
+                fixes = (project / "tasks").glob(f"T[0-9][0-9][0-9]-fix-wave-{wave}-cycle-{earlier}.md")
+                paths = [path.relative_to(repo).as_posix() for path in fixes if path.is_file() and not path.is_symlink()]
+                if set(paths) - stale_repairs(repo, project, wave, earlier, paths):
+                    return "full"
     return depth
 
 
@@ -463,10 +479,10 @@ def group_findings(findings: Sequence[dict]) -> List[dict]:
     return [groups[key] for key in sorted(groups)]
 
 
-def _earlier_lens_locators(project: Path, wave: int, cycle: int, plan_text: str, tasks: Dict[str, dict]) -> Dict[str, int]:
+def _earlier_lens_locators(repo: Path, project: Path, wave: int, cycle: int, plan_text: str, tasks: Dict[str, dict]) -> Dict[str, int]:
     first_seen: Dict[str, int] = {}
     for earlier in range(1, cycle):
-        depth = cycle_depth(project, plan_text, wave, earlier)
+        depth = cycle_depth(repo, project, plan_text, wave, earlier)
         for lens, path in review_paths(project, wave, earlier, depth).items():
             if not path.is_file():
                 continue
@@ -515,7 +531,7 @@ def compute(
     plan_path = project / "plan" / "PLAN.md"
     plan_text = _read(plan_path, "PLAN.md")
     config = parse_config(plan_text)
-    depth = cycle_depth(project, plan_text, wave, cycle)
+    depth = cycle_depth(repo, project, plan_text, wave, cycle)
     tasks = load_wave_tasks(project, wave)
     structural: List[dict] = [
         {"kind": "helper-failure", "path": None, "detail": item} for item in helper_failures
@@ -552,7 +568,7 @@ def compute(
             panel = {"path": str(panel_path), "actionable": int(actionable.group(1))}
 
     skeptics_active = config["finding_skeptics"] == "on" and depth == "deep"
-    first_seen = _earlier_lens_locators(project, wave, cycle, plan_text, tasks)
+    first_seen = _earlier_lens_locators(repo, project, wave, cycle, plan_text, tasks)
     earlier_refuted: Dict[str, dict] = {}
     for earlier in sorted(skeptics_by_cycle):
         if earlier >= cycle:
@@ -632,9 +648,8 @@ def emit(payload: dict) -> int:
 def repair_evidence(repo: Path, project_dir: str, wave: int, cycle: int, task_id: str) -> dict:
     """Bind a carried finding batch to a proven, independently verified repair."""
     try:
-        from . import _common, build_state, isolation
+        from . import build_state, isolation
     except ImportError:  # installed standalone helper
-        import _common
         import build_state
         import isolation
 

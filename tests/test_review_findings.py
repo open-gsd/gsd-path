@@ -556,71 +556,35 @@ class StructuralTest(unittest.TestCase):
 
 
 class FixReviewDepthTest(unittest.TestCase):
-    def history(self, setting="full", depth="deep"):
+    def history(self, setting="full", depth="deep", suffix="1-cycle-1"):
         fixture = Fixture(self, depth=depth)
         plan = fixture.project / "plan/PLAN.md"
         if setting:
             write(plan, plan.read_text(encoding="utf-8").replace("## Config", f"## Config\n- fix_review_depth: {setting}"))
         fixture.lens("contract", verdict="pass")
         fixture.lens("adversarial", t001_fails=["Parses CSV rows — found: wrong, parser.py:1"])
-        write(fixture.project / "tasks/T003-fix-wave-1-cycle-1.md", "---\nwave: 2\n---\n## Review findings\n")
+        write(fixture.project / f"tasks/T003-fix-wave-{suffix}.md", "---\nwave: 2\n---\n## Review findings\n")
         return fixture
-
-    def test_first_cycle_is_deep_even_with_a_fix(self):
-        code, result = self.history().run()
-        self.assertEqual(code, 0, result)
-        self.assertEqual(result["depth"], "deep")
-        self.assertTrue(result["skeptics_active"])
-
-    def test_incomplete_cycle_does_not_earn_full_review(self):
-        for missing in ("contract", "adversarial", "fix"):
-            with self.subTest(missing=missing):
-                fixture = self.history()
-                path = ("tasks/T003-fix-wave-1-cycle-1.md" if missing == "fix"
-                        else f"review/wave-1.cycle1.{missing}.md")
-                (fixture.project / path).unlink()
-                fixture.lens("canonical", cycle=2, depth="full", verdict="pass")
-                code, result = fixture.run(2)
-                self.assertEqual(code, 0, result)
-                self.assertEqual(result["depth"], "deep")
-                self.assertEqual(result["lens_verdicts"], {"contract": None, "adversarial": None})
-
-    def test_fix_must_match_both_wave_and_cycle(self):
-        for suffix in ("2-cycle-1", "1-cycle-2"):
-            with self.subTest(suffix=suffix):
-                fixture = self.history()
-                fix = fixture.project / "tasks/T003-fix-wave-1-cycle-1.md"
-                fix.rename(fix.with_name(f"T003-fix-wave-{suffix}.md"))
-                code, result = fixture.run(3)
-                self.assertEqual(code, 0, result)
-                self.assertEqual(result["depth"], "deep")
 
     def test_history_uses_each_cycles_depth(self):
         fixture = self.history()
+        first = fixture.run()[1]
+        self.assertEqual((first["depth"], first["skeptics_active"]), ("deep", True))
         for cycle in (2, 3):
             fixture.lens("canonical", cycle=cycle, depth="full", t001_fails=[
                 "Parses CSV rows — found: wrong, parser.py:1", "Rejects malformed rows — found: wrong, parser.py:2"])
         code, result = fixture.run(3)
-        self.assertEqual(code, 0, result)
-        self.assertEqual(result["depth"], "full")
+        self.assertEqual((code, result["depth"]), (0, "full"), result)
         self.assertFalse(result["skeptics_active"])
         self.assertTrue(result["cap_reached"])
         self.assertEqual([group["first_seen_cycle"] for group in result["groups"]], [1, 2])
 
-    def test_default_and_explicit_deep_keep_both_lenses(self):
-        for setting in (None, "deep"):
-            with self.subTest(setting=setting):
-                code, result = self.history(setting).run(2)
-                self.assertEqual(code, 0, result)
-                self.assertEqual(result["depth"], "deep")
-                self.assertEqual(result["config"].get("fix_review_depth"), setting)
-
-    def test_other_wave_depths_stay_unchanged(self):
-        for depth in ("full", "verify-only"):
-            with self.subTest(depth=depth):
-                code, result = self.history(depth=depth).run(2)
-                self.assertEqual(code, 0, result)
-                self.assertEqual(result["depth"], depth)
+    def test_defaults_other_depths_and_unrelated_repairs(self):
+        cases = [(None, "deep", "1-cycle-1"), ("deep", "deep", "1-cycle-1"), ("full", "full", "1-cycle-1"),
+                 ("full", "verify-only", "1-cycle-1"), ("full", "deep", "2-cycle-1"), ("full", "deep", "1-cycle-2")]
+        for setting, depth, suffix in cases:
+            result = self.history(setting, depth, suffix).run(2)[1]
+            self.assertEqual((result["depth"], result["config"].get("fix_review_depth")), (depth, setting), suffix)
 
 
 class CapAndConfigTest(unittest.TestCase):

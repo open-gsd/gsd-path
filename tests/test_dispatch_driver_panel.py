@@ -256,8 +256,19 @@ class DispatchDriverRecoveryTests(DispatchDriverCase):
             "--set-phase", phase, "--set-status", status, "--event", event)
 
     def test_fix_tasks_after_recovery_ignores_repairs_of_the_replaced_review(self) -> None:
+        self.replaced_review(False)
+
+    def test_deep_fix_depth_after_recovery(self):
+        self.replaced_review(True)
+
+    def replaced_review(self, deep):
         root = self.root
         self.fixture(root)
+        if deep:
+            plan = root / ".project/plan/PLAN.md"
+            plan.write_text(plan.read_text(encoding="utf-8").replace("Review depth: full", "Review depth: deep")
+                            .replace("## Config", "## Config\n- fix_review_depth: full"), encoding="utf-8")
+            run_git(root, "commit", "-qam", "plan: allow full fix review")
         self.assertEqual(self.round(root, "--wait", "60")["status"], "done")
         self.assertEqual(self.review(root, "--wait", "60", verdict="blocked")["status"], "blocked")
         self.assertEqual(self.driver(root, "fix-tasks", "--wave", "1", "--cycle", "1")["created"][0]["task"], "T003")
@@ -272,14 +283,16 @@ class DispatchDriverRecoveryTests(DispatchDriverCase):
         self.state_cli(root, "approve", "--kind", "plan", "--expected-head", self.head(root))
         self.move(root, "build", "active", "build started")
         run_git(root, "commit", "-qam", "build: resume after plan repair")
-        review = root / ".project/review/wave-1.cycle1.md"
+        review = root / (".project/review/wave-1.cycle1.contract.md" if deep else ".project/review/wave-1.cycle1.md")
         self.assertFalse(review.exists())
         reviewed = self.review(root, "--wait", "60", verdict="blocked")
         self.assertIn("Wave verdict: blocked", review.read_text(encoding="utf-8") if review.exists() else str(reviewed))
+        self.assertEqual(dispatch_driver.review_findings.compute(root, ".project", 1, 2)["depth"], "deep" if deep else "full")
         receipt = self.driver(root, "fix-tasks", "--wave", "1", "--cycle", "1")
         self.assertEqual(receipt["status"], "created", receipt)
         self.assertEqual(receipt["existing"], [])
         self.assertEqual([(item["task"], item["wave"]) for item in receipt["created"]], [("T004", 3)])
+        self.assertEqual(dispatch_driver.review_findings.compute(root, ".project", 1, 2)["depth"], "full")
         text = plan.read_text(encoding="utf-8")
         self.assertIn("## Wave 2 — fix wave 1 cycle 1 review findings", text)
         self.assertIn("## Wave 3 — fix wave 1 cycle 1 review findings", text)

@@ -274,27 +274,14 @@ class WorkflowRunTests(unittest.TestCase):
     def test_fix_review_depth_at_plan_gate(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self.fixture(root)
-            self.edit(root, "plan/PLAN.md", "## Config", "## Config\n- fix_review_depth: light")
-            script = SCRIPT.parents[1] / "skills/gsd-path-plan/scripts/workflow_run.py"
-            result = self.run_cli(root, "gate-plan", script=script)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("fix_review_depth", result.stderr)
-            self.edit(root, "plan/PLAN.md", "fix_review_depth: light", "fix_review_depth: full")
-            valid = self.run_cli(root, "gate-plan", script=script)
-            self.assertEqual(valid.returncode, 0, valid.stderr)
-
-    def test_preauthorize_refuses_full_fix_review(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
             self.quick_fixture(root)
-            self.edit(root, "plan/PLAN.md", "## Config", "## Config\n- fix_review_depth: full")
-            state = root / ".project/STATE.md"
-            before = state.read_bytes()
-            code, receipt = self.preauthorize(root)
-            self.assertEqual(code, 1)
-            self.assertIn("fix_review_depth", receipt["reason"])
-            self.assertEqual(state.read_bytes(), before)
+            script = SCRIPT.parents[1] / "skills/gsd-path-plan/scripts/workflow_run.py"
+            self.edit(root, "plan/PLAN.md", "## Config", "## Config\n- fix_review_depth: light")
+            invalid = self.run_cli(root, "gate-plan", script=script)
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn("fix_review_depth", invalid.stderr)
+            self.edit(root, "plan/PLAN.md", "fix_review_depth: light", "fix_review_depth: full")
+            self.assertEqual(self.run_cli(root, "gate-plan", script=script).returncode, 0)
             self.edit(root, "plan/PLAN.md", "fix_review_depth: full", "fix_review_depth: deep")
             self.assertEqual(self.preauthorize(root)[0], 0)
 
@@ -326,6 +313,8 @@ class WorkflowRunTests(unittest.TestCase):
                 "| Queue # | Ruling | User's words | Planned |\n|---|---|---|---|\n" + ruling).encode("utf-8"))
 
         edits = {
+            "fix_review_depth": lambda root: self.edit(
+                root, "plan/PLAN.md", "## Config", "## Config\n- fix_review_depth: full"),
             "finding_skeptics off": lambda root: self.edit(
                 root, "plan/PLAN.md", "- review_panel: off", "- review_panel: off\n- finding_skeptics: on"),
             "finding_skeptics": lambda root: self.edit(
