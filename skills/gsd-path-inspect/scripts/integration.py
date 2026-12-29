@@ -1173,8 +1173,8 @@ def integrate_pull_request(
     elif pull["merged_at"] is None:
         if pull["state"] != "open":
             raise ArchiveError(
-                "GitHub pull request was closed without merging. Reopen it on GitHub, then rerun ship "
-                "to merge it or abandon-integration to change it. If the work is already on the default "
+                "GitHub pull request was closed without merging. Use abandon-integration --kind review "
+                "to change it. Reopen it only to merge it. If the work is already on the default "
                 "branch, the user may approve integrate --adopt-landed with the commit that holds it")
         pull = update_pull_request_body(
             repository,
@@ -1693,8 +1693,12 @@ def integrate(
 
 ABANDON_INTEGRATION_SCHEMA = "gsd-path/abandon-integration/v1"
 ABANDON_INTEGRATION_JOURNAL_NAME = "gsd-path-abandon-integration.json"
-ABANDON_INTEGRATION_RISK = "published integration checks"
-ABANDON_INTEGRATION_FIX_DIRECTION = "Fix the failing forge check; re-run the final gate."
+ABANDON_FINDINGS = {
+    "check": ("published integration checks", "the published pull request's required forge checks",
+              "Fix the failing forge check; re-run the final gate."),
+    "review": ("pull request review", "the published pull request's review or closure",
+               "Address the review or reason for closure and re-run the final gate."),
+}
 
 
 def abandon_integration_journal_path(project: Path) -> Path:
@@ -1726,8 +1730,10 @@ def read_abandon_integration_journal(path: Path) -> dict:
         "expected_head",
         "abandoned_on",
     }
-    if not isinstance(payload, dict) or set(payload) != fields:
+    if not isinstance(payload, dict) or set(payload) - {"kind"} != fields:
         raise ArchiveError("abandon-integration journal has invalid fields")
+    if payload.setdefault("kind", "check") not in ("check", "review"):
+        raise ArchiveError("abandon-integration journal has invalid kind")
     if payload["schema"] != ABANDON_INTEGRATION_SCHEMA or any(
         not isinstance(payload[field], str) or not payload[field]
         for field in fields - {"schema", "pr_number"}
@@ -1759,14 +1765,15 @@ def write_abandon_integration_journal(path: Path, payload: Mapping[str, object])
     )
 
 
-def require_open_unmerged_pull(
+def require_unmerged_pull(
     repository: str,
     branch: str,
     ship_commit: str,
     base: str,
     journal: Optional[dict] = None,
+    kind: str = "check",
 ) -> dict:
-    pull = find_pull_request(repository, branch, ship_commit, base)
+    pull = find_pull_request(repository, branch, ship_commit, base, any_head=kind == "review")
     if pull is None:
         raise ArchiveError(
             "published integration abandon requires the milestone pull request to exist"
@@ -1775,7 +1782,9 @@ def require_open_unmerged_pull(
         raise ArchiveError(
             "published integration abandon refuses a merged pull request"
         )
-    if pull["state"] != "open":
+    if kind == "review" and journal and pull["number"] != journal["pr_number"]:
+        raise ArchiveError("pull request differs from the abandon-integration journal")
+    if kind == "check" and pull["state"] != "open":
         if journal is None or pull["number"] != journal["pr_number"]:
             raise ArchiveError(
                 "GitHub pull request was closed without merging; "
@@ -1862,34 +1871,36 @@ def restore_abandoned_roadmap(active_root: Path, slug: str, configured: str) -> 
     )
 
 
-def abandon_gap_review_text(reviewed_head: str, finding: str, number: int) -> str:
-    risk_line = f"Risk: {ABANDON_INTEGRATION_RISK}"
+def abandon_gap_review_text(reviewed_head: str, finding: str, number: int,
+                            kind: str = "check", reference: str = "the milestone pull request") -> str:
+    risk, check, fix = ABANDON_FINDINGS[kind]
+    report = "failing-check" if kind == "check" else "review"
     return (
-        f"# Gap Review — {number}: {ABANDON_INTEGRATION_RISK}\n"
+        f"# Gap Review — {number}: {risk}\n"
         "\n"
         "<!-- Written by archive_milestone.py abandon-integration from the owner's\n"
-        "     verbatim failing-check report (#457). -->\n"
+        f"     verbatim {report} report (#457). -->\n"
         "\n"
         f"Reviewed HEAD: {reviewed_head}\n"
         "Gap verdict: blocked\n"
-        f"{risk_line}\n"
+        f"Risk: {risk}\n"
         "Waves checked: all\n"
         "\n"
         "## Checked evidence\n"
         "\n"
-        "- **Check**: the published pull request's required forge checks\n"
+        f"- **Check**: {check}\n"
         f"- **Observed**: {finding}\n"
-        "- **Reference**: the milestone pull request\n"
+        f"- **Reference**: {reference}\n"
         "\n"
         "## Finding\n"
         "\n"
         f"- **Found**: {finding}\n"
-        f"- **Fix direction**: {ABANDON_INTEGRATION_FIX_DIRECTION}\n"
+        f"- **Fix direction**: {fix}\n"
     )
 
 
-def abandon_patch_findings_text(reviewed_head: str, finding: str, source: str) -> str:
-    risk_line = f"Risk: {ABANDON_INTEGRATION_RISK}"
+def abandon_patch_findings_text(reviewed_head: str, finding: str, source: str, kind: str = "check") -> str:
+    risk, _, fix = ABANDON_FINDINGS[kind]
     return (
         "# Patch Findings\n"
         "\n"
@@ -1901,16 +1912,16 @@ def abandon_patch_findings_text(reviewed_head: str, finding: str, source: str) -
         "\n"
         "## Findings\n"
         "\n"
-        f"### P001 — {ABANDON_INTEGRATION_RISK}\n"
+        f"### P001 — {risk}\n"
         "\n"
         f"- **Source**: `{source}`\n"
-        f"- **Locator**: {risk_line}\n"
+        f"- **Locator**: Risk: {risk}\n"
         f"- **Evidence**: {finding}\n"
-        f"- **Fix direction**: {ABANDON_INTEGRATION_FIX_DIRECTION}\n"
+        f"- **Fix direction**: {fix}\n"
     )
 
 
-def abandon_findings_conflict(review: Path, finding: str) -> bool:
+def abandon_findings_conflict(review: Path, finding: str, kind: str = "check") -> bool:
     """A PATCH-FINDINGS.md in ``review`` conflicts when this transaction
     cannot recognize its own deterministic bytes in it: a human revision or
     an earlier cycle's file. Checked in the proof phase — before any
@@ -1954,14 +1965,14 @@ def abandon_findings_conflict(review: Path, finding: str) -> bool:
             referenced.add(int(number.group(1)))
     return text not in {
         abandon_patch_findings_text(
-            reviewed.group(1), finding, f".project/review/final-gap-{candidate}.md"
+            reviewed.group(1), finding, f".project/review/final-gap-{candidate}.md", kind
         )
         for candidate in sorted(referenced)
     }
 
 
 def write_abandon_integration_findings(
-    active_root: Path, finding: str
+    active_root: Path, finding: str, kind: str = "check", reference: str = "the milestone pull request"
 ) -> str:
     review = active_root / "review"
     final = review / "FINAL.md"
@@ -1974,10 +1985,10 @@ def write_abandon_integration_findings(
         raise ArchiveError("restored FINAL.md has no valid Reviewed HEAD")
 
     def gap_text_for(number: int) -> str:
-        return abandon_gap_review_text(reviewed.group(1), finding, number)
+        return abandon_gap_review_text(reviewed.group(1), finding, number, kind, reference)
 
     def findings_text_for(source: str) -> str:
-        return abandon_patch_findings_text(reviewed.group(1), finding, source)
+        return abandon_patch_findings_text(reviewed.group(1), finding, source, kind)
 
     def gap_relative(number: int) -> str:
         return f".project/review/final-gap-{number}.md"
@@ -2057,15 +2068,16 @@ def write_abandon_integration_findings(
     return source
 
 
-def abandon_integration(repo: Path, slug: str, finding: str) -> dict:
+def abandon_integration(repo: Path, slug: str, finding: str, kind: str = "check") -> dict:
+    if kind not in ABANDON_FINDINGS:
+        raise ArchiveError("abandon-integration requires --kind check or review")
     project = repo.resolve()
     active_root = archive_milestone.require_project_layout(project)
     requested_slug = archive_milestone.normalized_slug(slug)
     cleaned = finding.strip()
     if not cleaned or "\n" in cleaned or "\r" in cleaned:
-        raise ArchiveError(
-            "abandon-integration requires a single-line --finding of the failing check output"
-        )
+        detail = "of the failing check output" if kind == "check" else "for the review"
+        raise ArchiveError(f"abandon-integration requires a single-line --finding {detail}")
     journal_path = abandon_integration_journal_path(project)
     if journal_path.is_symlink():
         raise ArchiveError(
@@ -2079,7 +2091,7 @@ def abandon_integration(repo: Path, slug: str, finding: str) -> dict:
             f"abandon-integration journal must be a real file: {journal_path}"
         )
     if journal is not None:
-        expected = {"repo": str(project), "slug": requested_slug, "finding": cleaned}
+        expected = {"repo": str(project), "slug": requested_slug, "finding": cleaned, "kind": kind}
         mismatches = [key for key, value in expected.items() if journal[key] != value]
         if mismatches:
             raise ArchiveError(
@@ -2093,7 +2105,7 @@ def abandon_integration(repo: Path, slug: str, finding: str) -> dict:
             raise ArchiveError("abandon-integration journal expected HEAD no longer resolves")
     with archive_milestone.discussion_lock(active_root):
         context = abandon_integration_rollback(
-            project, active_root, requested_slug, cleaned, journal_path, journal
+            project, active_root, requested_slug, cleaned, journal_path, journal, kind
         )
     # STATE's own transition takes the .project/ directory lock; run it outside
     # the discussion lock like the build abandon transaction does.
@@ -2109,6 +2121,7 @@ def abandon_integration_rollback(
     finding: str,
     journal_path: Path,
     journal: Optional[dict],
+    kind: str,
 ) -> dict:
     state, _, loaded_state_path = archive_milestone.strict_state(project)
     if loaded_state_path.resolve() != (active_root / "STATE.md").resolve():
@@ -2187,7 +2200,7 @@ def abandon_integration_rollback(
     # root's once the rollback restored it — must carry no foreign
     # PATCH-FINDINGS.md bytes before the pull request is touched.
     for live_review in (active_root / "review", archive / "review"):
-        if abandon_findings_conflict(live_review, finding):
+        if abandon_findings_conflict(live_review, finding, kind):
             raise ArchiveError(
                 "a PATCH-FINDINGS.md already exists with different content; "
                 "resolve it before abandoning"
@@ -2222,8 +2235,8 @@ def abandon_integration_rollback(
         )
     require_github_authentication()
     repository = github_repository(project)
-    pull = require_open_unmerged_pull(
-        repository, branch, ship_commit, state.default_branch, journal
+    pull = require_unmerged_pull(
+        repository, branch, ship_commit, state.default_branch, journal, kind
     )
     tag_ref = f"refs/tags/milestone/{archive_name}"
     published = live_remote_refs(project, [bound_ref, tag_ref])
@@ -2232,8 +2245,14 @@ def abandon_integration_rollback(
             f"milestone tag {tag_ref} already exists on origin; "
             "a tagged milestone is integrated and cannot be abandoned"
         )
+    if kind == "review":
+        for tip in (published[bound_ref], pull["head"]["sha"]):
+            if tip is not None and tip != ship_commit:
+                raise ArchiveError(
+                    f"Keep the moved head with git push origin {tip}:refs/heads/kept-{branch.split('/')[-1]} "
+                    f"then restore it with git push origin {ship_commit}:{bound_ref} --force-with-lease={bound_ref}:{tip}")
     if published[bound_ref] is None:
-        if journal is None:
+        if journal is None and (kind == "check" or pull["state"] == "open"):
             raise ArchiveError(f"origin/{branch} is absent; nothing published to abandon")
         if pull["state"] == "open":
             # This transaction deletes the published ref only after closing
@@ -2261,6 +2280,13 @@ def abandon_integration_rollback(
         archive_milestone.require_git_success(
             merged, "inspect ship ancestry on the remote default"
         )
+    if kind == "review" and archive_milestone.require_git_success(
+        run_git(project, "ls-tree", remote_default, "--", f"{configured}/MANIFEST.md"),
+        "inspect the milestone archive on the remote default",
+    ):
+        raise ArchiveError(
+            f"{remote_default} already holds {configured}/MANIFEST.md. "
+            "Check the landing and ask the owner to approve integrate --adopt-landed")
 
     if journal is not None:
         # The reviewed parent is acceptable only when THIS transaction's remote
@@ -2292,6 +2318,8 @@ def abandon_integration_rollback(
             "expected_head": ship_commit,
             "abandoned_on": date.today().isoformat(),
         }
+        if kind == "review":
+            journal["kind"] = kind
         write_abandon_integration_journal(journal_path, journal)
 
     # --- Journaled mutations; every step is idempotent across a rerun.
@@ -2347,6 +2375,7 @@ def abandon_integration_rollback(
         "bound_ref": bound_ref,
         "configured": configured,
         "pr_url": pull["html_url"],
+        "kind": kind,
     }
 
 
@@ -2380,7 +2409,9 @@ def abandon_integration_finalize(
             "abandon-integration transaction has an invalid finalized STATE.md"
         )
 
-    write_abandon_integration_findings(active_root, finding)
+    kind = context["kind"]
+    reference = f"{context['pr_url']} at {context['ship_commit']}" if kind == "review" else "the milestone pull request"
+    write_abandon_integration_findings(active_root, finding, kind, reference)
     journal_path.unlink()
     return {
         "status": "abandoned",
@@ -2388,6 +2419,7 @@ def abandon_integration_finalize(
         "bound_deleted": True,
         "state": "ship/blocked",
         "finding_recorded": True,
+        **({"kind": kind, "ship_commit": context["ship_commit"]} if kind == "review" else {}),
     }
 
 

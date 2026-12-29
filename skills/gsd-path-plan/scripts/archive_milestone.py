@@ -2382,15 +2382,19 @@ def parser() -> argparse.ArgumentParser:
         "abandon-integration",
         help=(
             "close an unmerged published pull request, rewind the bound branch, "
-            "and route the failing forge check to patch planning"
+            "and route the failing forge check or review to patch planning"
         ),
     )
     abandon_integration_parser.add_argument("--repo", required=True, type=Path)
     abandon_integration_parser.add_argument("--slug", required=True)
     abandon_integration_parser.add_argument(
+        "--kind", choices=("check", "review"), default="check",
+        help="check for a failing forge check, review for requested changes or a closed pull request",
+    )
+    abandon_integration_parser.add_argument(
         "--finding",
         required=True,
-        help="one verbatim line of the failing required check's output",
+        help="one line of check output, requested changes, or the reason for closing",
     )
     return argument_parser
 
@@ -2439,7 +2443,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             result = abandon(arguments.repo, arguments.slug, arguments.reason)
         elif arguments.command == "abandon-integration":
             result = integration.abandon_integration(
-                arguments.repo, arguments.slug, arguments.finding
+                arguments.repo, arguments.slug, arguments.finding, kind=arguments.kind
             )
         elif arguments.command == "validate-integrated":
             result = integration.validate_integrated(
