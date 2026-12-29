@@ -453,11 +453,17 @@ Order work by risk and dependency:
 2. Wave two delivers the thinnest running end-to-end slice.
 3. Later waves add features, then polish.
 
-For shared setup, put one optional `Project prepare:` command below
-`Project verify:` in PLAN.md. Each non-member task sidecar runs it once before
-the task Verify and any inherited Verifies. Copy dependencies, never link.
-A setup failure stops verification and appears in the receipt. Members use
-MEMBERS.md Prepare. Project verify still installs its own dependencies at ship.
+For shared setup, add a single `Project prepare:` line below `Project verify:`
+in the PLAN.md header. The plan gate rejects empty commands, placeholders
+and comment-only values. Use a command that copies dependencies without
+creating links. For non-member tasks, the driver reads the command from the
+plan at the dispatch commit. It runs once per Verify sidecar during coder
+verification and serial or parallel landing, before the task Verify and any
+inherited checks.
+The receipt records the command, exit code and output under `prepare`.
+If setup fails or creates links, verification stops with `Project prepare failed`.
+Member tasks use `Prepare:` in MEMBERS.md. At ship, `Project verify:` must
+install any dependencies it needs.
 
 Tasks are deliverable-sized: each is the largest coherent vertical slice —
 feature plus its tests and wiring — one agent run can complete, split only

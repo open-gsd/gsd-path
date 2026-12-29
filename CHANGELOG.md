@@ -14,7 +14,7 @@ test-only changes are not listed; the Git history has them.
 ## [Unreleased]
 
 ### Added
-- Set `Project prepare:` in PLAN.md to install dependencies once per task Verify sidecar, including for inherited checks. The receipt records setup failures separately (#573).
+- Share setup across task checks with [`Project prepare:`](WORKFLOW.md#phase-4--plan-gsd-path-plan) (#573).
 - Ship shows required GitHub checks before archive. With your approval for the reviewed commit, it can open a temporary draft PR to run missing checks. A failure can go straight to patch planning. Projects without required checks keep the usual approval (#457).
 - `integrate --adopt-landed <SHA>`: on the user's ruling, record a `pull-request` milestone whose work reached the default branch in another way, such as split squash merges with the milestone PR closed, so the next milestone can bind. Git must prove that the work is there, at adoption and at each later use: merging the ship commit once more changes nothing but files that the milestone shipped without touching them. A refusal names the files that are not in the landing and the files that changed later. `--accept-later <PATH>` records that the user wants such a file as it is, for that content only (#617).
 - Bring a member's default branch into its bound branch during build with `isolation.py merge-member-upstream`. Earlier task landings and coordinator records stay intact (#599).
