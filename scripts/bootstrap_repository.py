@@ -490,10 +490,13 @@ def worktree_refusal(checkout: Path, stage: str, error: Exception,
             leftovers.append(f"folder {destination}")
         try:
             if (checkout / ".git").exists() and Path(destination) in isolation._registered_worktrees(checkout):
-                if present:
-                    leftovers.append(f"Git registration {registry / Path(destination).name} for {destination}")
-                else:
+                if not present:
                     isolation.git_output(checkout, "worktree", "remove", destination)
+                elif (Path(destination) / ".git").is_file():
+                    gitdir = Path(isolation.git_output(Path(destination), "rev-parse", "--absolute-git-dir"))
+                    leftovers.append(f"Git registration {gitdir} for {destination}")
+                else:
+                    leftovers.append(f"Git registration for {destination}")
         except (isolation.IsolationError, OSError) as cleanup:
             leftovers.append(f"check the Git registration for {destination}: {cleanup}")
     return BootstrapError(isolation._worktree_refusal(
@@ -515,7 +518,7 @@ def require_worktree_access(request: BootstrapRequest) -> None:
 
     def cleanup(path):
         with contextlib.suppress(OSError):
-            shutil.rmtree(path)
+            _common.rmtree_force(Path(path))
 
     try:
         with contextlib.ExitStack() as stack:

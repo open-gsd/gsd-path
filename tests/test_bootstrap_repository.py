@@ -773,13 +773,16 @@ class BootstrapPreflightTests(unittest.TestCase):
                         self.create()
                 add, = [args for args in self.commands if "worktree" in args and "add" in args]
                 checkout, destination = Path(add[2]), Path(add[-2])
-                self.assertTrue((destination / ".git").is_file())
+                pointer = (destination / ".git").read_text(encoding="utf-8").strip()
+                registration = Path(pointer.removeprefix("gitdir: "))
+                self.assertTrue(registration.is_dir())
                 records = bootstrap_repository.git_output(checkout, "worktree", "list", "--porcelain")
-                self.assertIn(f"worktree {destination}", records.splitlines())
+                self.assertIn(destination, [Path(line.removeprefix("worktree ")) for line in records.splitlines()
+                                            if line.startswith("worktree ")])
                 detail, _, leftovers = str(error.exception).partition("Left in place: ")
                 self.assertIn("worktree removal was refused: remove probe failed: fatal: cannot unlink .git", detail)
                 self.assertIn(f"folder {destination}", leftovers)
-                self.assertIn(str(checkout / ".git" / "worktrees" / destination.name), leftovers)
+                self.assertIn(f"Git registration {registration} for {destination}", leftovers)
                 if not resume:
                     self.assertIn(f"scratch checkout {checkout}", leftovers)
                     self.assertFalse(self.request.journal_path.exists())
@@ -822,7 +825,21 @@ class BootstrapPreflightTests(unittest.TestCase):
         self.assertEqual(request.journal_path.read_bytes(), journal)
 
     def test_first_probe_uses_four_git_calls_and_cleans_up(self):
-        self.assertEqual(self.create()["status"], "complete")
+        remove_tree = shutil.rmtree
+
+        def remove_with_readonly_object(path, **kwargs):
+            objects = Path(path) / ".git" / "objects"
+            if objects.is_dir():
+                target = Path(path) / "readonly"
+                target.touch(mode=0o400)
+                retry = kwargs.get("onexc") or kwargs.get("onerror")
+                if not retry:
+                    raise PermissionError("read-only Git object")
+                retry(os.unlink, target, PermissionError("read-only Git object"))
+            remove_tree(path, **kwargs)
+
+        with mock.patch.object(shutil, "rmtree", side_effect=remove_with_readonly_object):
+            self.assertEqual(self.create()["status"], "complete")
         create = next(i for i, args in enumerate(self.commands) if args[1:3] == ("repo", "create"))
         probe = [args for args in self.commands[:create] if Path(args[0]).stem == "git"]
         self.assertEqual(len(probe), 4, probe)
