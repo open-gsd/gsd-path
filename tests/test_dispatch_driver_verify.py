@@ -382,8 +382,10 @@ class DispatchDriverVerifyTests(DispatchDriverCase):
                 run_git(root, "commit", "--no-verify", "-qm", "fixture: hooks")
                 out = home / f"{kind} {mode} out"
                 out.mkdir()
+                # A finite polling deadline can return in-flight with a coder
+                # still using the temporary checkout. Wait for a terminal result.
                 ran = subprocess.run(
-                    [sys.executable, "-B", str(driver), "round", "--repo", str(root), "--wave", "1", "--wait", "90",
+                    [sys.executable, "-B", str(driver), "round", "--repo", str(root), "--wave", "1", "--wait", "inf",
                      "--child-command", shlex.join([sys.executable, str(coder)]), *resources],
                     capture_output=True, encoding="utf-8", stdin=subprocess.DEVNULL,
                     env=dict(os.environ, VERIFY_OUT=str(out), VERIFY_SHELL=BASH,
