@@ -98,7 +98,8 @@ updated code. A single-milestone project can start a program at this new
 boundary through charter approval, research and decisions. Existing archives
 keep their numbers.
 
-`program-extension` is read-only. Stop if the charter must change.
+`program-extension` is read-only. Stop if the charter must change. The first
+new entry can depend only on shipped milestones.
 
 Use tracker briefs as input. The roadmapper translates them to the
 [roadmap format](https://github.com/open-gsd/gsd-path/blob/main/skills/gsd-path/templates/roadmap.md) and retains tracker
