@@ -2074,8 +2074,9 @@ def abandon_integration(repo: Path, slug: str, finding: str, kind: str = "check"
     project = repo.resolve()
     active_root = archive_milestone.require_project_layout(project)
     requested_slug = archive_milestone.normalized_slug(slug)
-    cleaned = finding.strip()
-    if not cleaned or "\n" in cleaned or "\r" in cleaned or (kind == "review" and len(cleaned.splitlines()) > 1):
+    cleaned = finding.strip() if kind == "check" else finding
+    multiline = cleaned.splitlines() != [cleaned] if kind == "review" else "\n" in cleaned or "\r" in cleaned
+    if not cleaned.strip() or multiline:
         detail = "of the failing check output" if kind == "check" else "for the review"
         raise ArchiveError(f"abandon-integration requires a single-line --finding {detail}")
     journal_path = abandon_integration_journal_path(project)

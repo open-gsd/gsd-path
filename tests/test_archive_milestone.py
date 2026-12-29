@@ -4714,17 +4714,25 @@ Carried forward: 1 DOCS-AUDIT ruling(s)
 
     def test_abandon_review_resume_binds_kind_and_finding(self):
         with self.published_review() as (repo, remote, ship, pull, gh):
+            original = "Change"
+            for invalid in ("", "  ", "Change\n", "\rChange", "Change\u2028", "A\x85B"):
+                with self.assertRaisesRegex(archive_milestone.ArchiveError, "single-line"):
+                    integration.abandon_integration(repo, "demo", invalid, kind="review")
             with mock.patch.object(integration, "close_pull_request", side_effect=OSError("stopped")):
                 with self.assertRaisesRegex(OSError, "stopped"):
-                    integration.abandon_integration(repo, "demo", "Change", kind="review")
+                    integration.abandon_integration(repo, "demo", original, kind="review")
             before = self.abandon_snapshot(repo, remote)
-            for kind, finding, field in (("check", "Change", "kind"), ("review", "Other", "finding")):
+            self.assertEqual(json.loads(before[-1])["finding"], original)
+            for kind, finding, field in (
+                ("check", "Change", "kind"), ("review", "Other", "finding"),
+                ("review", "Change ", "finding"), ("review", " Change", "finding"),
+            ):
                 with self.assertRaisesRegex(archive_milestone.ArchiveError,
                                             "differs from journal fields: " + field):
                     integration.abandon_integration(repo, "demo", finding, kind=kind)
                 self.assertEqual(self.abandon_snapshot(repo, remote), before)
             self.assertFalse(any("PATCH" in call.args for call in gh.call_args_list))
-            result = integration.abandon_integration(repo, "demo", "Change", kind="review")
+            result = integration.abandon_integration(repo, "demo", original, kind="review")
             self.assertEqual(result["status"], "abandoned")
 
     def test_abandon_review_preserves_existing_refusals(self):
@@ -4748,7 +4756,7 @@ Carried forward: 1 DOCS-AUDIT ruling(s)
     def test_abandon_review_resumes_after_writing_findings(self):
         with self.published_review(closed=True) as (repo, remote, ship, pull, gh):
             write = integration.write_abandon_integration_findings
-            finding = "`title` needs <span> inside ``example``"
+            finding = "  `title` needs <span> inside ``example``  "
 
             def stop_after_write(*args, **kwargs):
                 write(*args, **kwargs)
@@ -4767,6 +4775,23 @@ Carried forward: 1 DOCS-AUDIT ruling(s)
             self.assertIn(finding.encode(), findings)
             self.assertEqual((review / "PATCH-FINDINGS.md").read_bytes(), findings)
             self.assertFalse((review / "final-gap-3.md").exists())
+
+    def test_abandon_integration_check_keeps_legacy_help_and_usage(self):
+        def capture(args, status):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                with self.assertRaises(SystemExit) as exit_status:
+                    archive_milestone.parser().parse_args(args)
+            self.assertEqual(exit_status.exception.code, status)
+            return " ".join(output.getvalue().split())
+
+        self.assertIn("route the failing forge check to patch planning", capture(["--help"], 0))
+        for options in ([], ["--kind", "check"]):
+            command = ["abandon-integration", "--repo", ".", "--slug", "demo", *options]
+            help_text = capture(command + ["--help"], 0)
+            self.assertIn("one verbatim line of the failing required check's output", help_text)
+            self.assertNotIn("--kind", help_text)
+            self.assertNotIn("--kind", capture(command, 2))
 
     def test_abandon_integration_check_keeps_legacy_bytes_and_refusals(self):
         # These two generated files are byte contracts for recovery and forge_checks.
