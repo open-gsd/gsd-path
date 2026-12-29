@@ -327,7 +327,8 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
         router = " ".join((bundle / "SKILL.md").read_text(encoding="utf-8").split())
         self.assertEqual(router.count("explicit extension request"), 1)
         instruction = router.split("explicit extension request")[1].split("For conversion")[0]
-        self.assertRegex(instruction, r"inspect.*milestone null.*define/active.*`program propose`.*`approve --kind roadmap`")
+        self.assertRegex(instruction, r"inspect/done.*run-phase define/brownfield.*instead of dispatching Define.*definition started"
+                         r".*define/active.*milestone null.*bypass milestone lookup.*ROADMAP.md.*`program propose`.*`approve --kind roadmap`")
         self.assertNotIn("roadmap-reslice", router)
         self.assertEqual(router.count("program propose"), 1)
         self.assertEqual(router.count("approve --kind roadmap"), 1)

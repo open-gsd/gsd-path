@@ -3,6 +3,7 @@ from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -266,7 +267,18 @@ class ProgramTests(unittest.TestCase):
                    branch=branch, milestone=None, archive=None)
         self.assertEqual(pipeline_state.route_state(repo)["route"]["phase"], "inspect")
         transition("inspection complete", status="done")
-        transition("definition started", phase="define", status="active")
+        route = pipeline_state.route_state(repo)["route"]
+        self.assertEqual((route["action"], route["phase"], route["mode"]), ("run-phase", "define", "brownfield"))
+        bundle = Path(__file__).resolve().parents[1] / "skills/path"
+        router = (bundle / "SKILL.md").read_text(encoding="utf-8").split("explicit extension request")[1]
+        script, *args = shlex.split(router.split("```text")[1].split("```")[0])
+        self.assertEqual(script, "pipeline_state.py")
+        bindings = {"<root>": str(repo), "<branch>": branch}
+        subprocess.run([sys.executable, "-B", str(bundle / "scripts/pipeline_state.py"),
+                        *(bindings.get(arg, arg) for arg in args)], check=True, capture_output=True)
+        state = pipeline_state.load_state(repo)[0]
+        self.assertEqual((state.phase, state.status, state.branch, state.milestone, state.archive),
+                         ("define", "active", branch, None, None))
         brief = self.root / "brief.md"
         first = ROADMAP[ROADMAP.index("### M001"):].replace("M001 — demo", "M002 — export").replace(
             "Status: active", "Status: pending")
@@ -314,6 +326,7 @@ class ProgramTests(unittest.TestCase):
                 refuse(reason, slug)
         state_checkpoint.checkpoint_approval(repo, "roadmap", base, selected_milestone="export")
         self.assertEqual(pipeline_state.route_state(repo)["route"]["phase"], "define")
+        self.assertEqual(pipeline_state.load_state(repo)[0].milestone, "export")
         self.assertEqual(git(repo, "show", "HEAD:.project/ROADMAP.md"),
                          candidate.replace("Status: pending", "Status: active", 1).strip())
         self.assertEqual(git(repo, "diff", ship, "HEAD", "--", ".project/CHARTER.md", ".project/LESSONS.md",

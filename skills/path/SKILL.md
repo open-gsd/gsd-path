@@ -426,6 +426,7 @@ python3 <absolute-bundled-pipeline-state.py> route \
   --project-dir <.project or .project/next>
 ```
 
+Only the explicit finished-program extension below overrides Define dispatch.
 Follow its `route.action`, `phase`, and `mode` fields exactly. `run-phase`
 selects the matching bundled phase contract, `validate-integrated` enters the
 shipped validator, `wait` leaves an approved lookahead track ready for
@@ -598,7 +599,17 @@ this means every roadmap entry is terminal (`shipped` or `abandoned`).
 On an explicit extension request only, use the verified base and the next
 unused number above both the last roadmap ID and the largest archive prefix.
 Run the normal bind-next below, then enter inspect with milestone null.
-Keep milestone null through define/active. Charter correction is not part of
+At inspect/done, rerun route. Only for main-track run-phase define/brownfield,
+instead of dispatching Define, run this guarded transition with the bundled
+helper and newly bound branch. Honor pending answers and stop on any failure.
+
+```text
+pipeline_state.py transition --repo <root> --expect-phase inspect --expect-status done --expect-branch <branch> --expect-milestone null --expect-archive null --set-phase define --set-status active --event "definition started"
+```
+
+At define/active with milestone null, bypass milestone lookup and hand off
+directly to Roadmap. Resume ordinary Define only after roadmap approval
+assigns the milestone. Charter correction is not part of
 an extension yet. Stop if the request exceeds the approved charter. Otherwise
 route to [roadmap](ROADMAP.md) for `program propose` and explicit
 `approve --kind roadmap` approval. For conversion from a
