@@ -36,9 +36,16 @@ class DashboardConfigTests(unittest.TestCase):
         watcher = Watcher(Config(parents=[str(self.home)], session_dirs=[], history=False))
         watcher.poll_once(scan_sessions=False)
         self.server, _ = serve_in_thread(watcher, port=0, plugin=Mock(src_dir=ROOT))
-        self.addCleanup(self.server.server_close)
+
+        def close_server():
+            # A scan can still have a Git process in the temporary project.
+            self.server.watcher_stop.set()
+            self.server.server_close()
+            self.server.watcher_thread.join(60)
+            self.assertFalse(self.server.watcher_thread.is_alive())
+
+        self.addCleanup(close_server)
         self.addCleanup(self.server.shutdown)
-        self.addCleanup(self.server.watcher_stop.set)
         self.port = self.server.server_address[1]
 
     def request(self, method, body=None, origin=None):

@@ -1391,7 +1391,9 @@ def serve(watcher: Watcher, port: int = DEFAULT_PORT,
             wake.wait(watcher.config.poll_seconds)
             wake.clear()
 
-    threading.Thread(target=poll_loop, daemon=True).start()
+    # Closing does not wait for a scan, so a stop is immediate; join this to wait for one.
+    server.watcher_thread = threading.Thread(target=poll_loop, daemon=True)
+    server.watcher_thread.start()
     return server
 
 
