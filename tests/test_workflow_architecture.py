@@ -90,9 +90,14 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
         roadmap = roadmap_text().replace("Status: pending", "Status: active")
         if phase == "roadmap":
             roadmap = roadmap_text().replace("Status: shipped", "Status: abandoned").replace("Depends on: [M001]", "Depends on: []")
-        (project / "ROADMAP.md").write_bytes(roadmap.encode("utf-8"))
+            history = roadmap.partition("### M002")[0]
+            with (project / "STATE.md").open("a") as log:
+                log.write("- 2026-12-29 — roadmap — milestone abandoned: first; archive: .project/archive/001-first; ruling: stop\n")
+        (project / "ROADMAP.md").write_bytes((history if phase == "roadmap" else roadmap).encode("utf-8"))
         run_git(repo, "add", ".project")
         run_git(repo, "commit", "-m", "fixture")
+        if phase == "roadmap":
+            (project / "ROADMAP.md").write_text(roadmap)
         return repo, run_git(repo, "rev-parse", "HEAD").stdout.strip()
 
     def test_status_explains_route_and_caller_without_advancing(self):
@@ -317,9 +322,14 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
     def test_reslice_requires_an_existing_active_entry(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo, head = self._extension_repo(tmp)
-            roadmap, baseline, _, extension = self._extended_roadmap(repo)
-            self.assertIn("program propose", self._extend(repo, head).stderr)
-            baseline.write_bytes(extension.encode("utf-8"))
+            roadmap, baseline, terminal, extension = self._extended_roadmap(repo)
+            roadmap.write_text(terminal)
+            run_git(repo, "commit", "-am", "finished program")
+            roadmap.write_text(extension)
+            baseline.write_text(extension)
+            self.assertIn("program propose", self._extend(repo, run_git(repo, "rev-parse", "HEAD").stdout.strip()).stderr)
+            run_git(repo, "commit", "-am", "ordinary active milestone")
+            head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
             completed = self._extend(repo, head)
             self.assertEqual(completed.returncode, 0, completed.stderr)
             result = json.loads(completed.stdout)

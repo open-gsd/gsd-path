@@ -98,10 +98,8 @@ updated code. A single-milestone project can start a program at this new
 boundary through charter approval, research and decisions. Existing archives
 keep their numbers.
 
-For a finished program, `program-extension` only reports eligibility. At
-`define/active` with no milestone, define records any required owner ruling
-verbatim under CHARTER.md Corrections. Your `--kind roadmap` approval commits
-the ruling and activates the first proposed entry.
+For a complete program, `program-extension` is read-only. Define appends any
+owner ruling under CHARTER.md Corrections before `program propose`.
 
 Use tracker briefs as input. The roadmapper translates them to the
 [roadmap format](https://github.com/open-gsd/gsd-path/blob/main/skills/gsd-path/templates/roadmap.md) and retains tracker
