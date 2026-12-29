@@ -255,13 +255,10 @@ class DispatchDriverRecoveryTests(DispatchDriverCase):
             "--expect-branch", current["branch"], "--expect-archive", "null",
             "--set-phase", phase, "--set-status", status, "--event", event)
 
-    def test_fix_tasks_after_recovery_ignores_repairs_of_the_replaced_review(self) -> None:
-        self.replaced_review(False)
-
     def test_deep_fix_depth_after_recovery(self):
-        self.replaced_review(True)
+        self.test_fix_tasks_after_recovery_ignores_repairs_of_the_replaced_review(deep=True)
 
-    def replaced_review(self, deep):
+    def test_fix_tasks_after_recovery_ignores_repairs_of_the_replaced_review(self, deep=False) -> None:
         root = self.root
         self.fixture(root)
         if deep:
@@ -274,20 +271,32 @@ class DispatchDriverRecoveryTests(DispatchDriverCase):
         self.assertEqual(self.driver(root, "fix-tasks", "--wave", "1", "--cycle", "1")["created"][0]["task"], "T003")
         self.assertEqual(self.round(root, "--wait", "60", wave=2)["status"], "done")
         # A plan repair changes wave 1, so its review is set aside and wave 1 is reviewed again from cycle 1.
+        self.recover_wave(root, "Goal: ", "Goal: after repair, ")
+        self.check_replacement(root, deep)
+
+    def recover_wave(self, root, old, new):
         self.move(root, "build", "blocked", "wave 1 plan defect")
         run_git(root, "commit", "-qam", "build: checkpoint blocked build")
         self.move(root, "plan", "active", "build plan repair requested")
         self.state_cli(root, "prepare-build-recovery")
         plan = root / ".project/plan/PLAN.md"
-        plan.write_bytes(plan.read_text(encoding="utf-8").replace("Goal: ", "Goal: after repair, ", 1).encode("utf-8"))
+        plan.write_bytes(plan.read_text(encoding="utf-8").replace(old, new, 1).encode("utf-8"))
         self.state_cli(root, "approve", "--kind", "plan", "--expected-head", self.head(root))
         self.move(root, "build", "active", "build started")
         run_git(root, "commit", "-qam", "build: resume after plan repair")
+
+    def check_replacement(self, root, deep):
+        plan = root / ".project/plan/PLAN.md"
         review = root / (".project/review/wave-1.cycle1.contract.md" if deep else ".project/review/wave-1.cycle1.md")
         self.assertFalse(review.exists())
         reviewed = self.review(root, "--wait", "60", verdict="blocked")
         self.assertIn("Wave verdict: blocked", review.read_text(encoding="utf-8") if review.exists() else str(reviewed))
-        self.assertEqual(dispatch_driver.review_findings.compute(root, ".project", 1, 2)["depth"], "deep" if deep else "full")
+        if deep:
+            self.assertEqual(dispatch_driver.review_findings.compute(root, ".project", 1, 2)["depth"], "deep")
+            run_git(root, "add", ".project/review")
+            self.recover_wave(root, "max_review_cycles: 3", "max_review_cycles: 4")
+            self.assertEqual(dispatch_driver.review_findings.compute(root, ".project", 1, 2)["depth"], "deep")
+            reviewed_head = self.head(root)
         receipt = self.driver(root, "fix-tasks", "--wave", "1", "--cycle", "1")
         self.assertEqual(receipt["status"], "created", receipt)
         self.assertEqual(receipt["existing"], [])
@@ -300,6 +309,17 @@ class DispatchDriverRecoveryTests(DispatchDriverCase):
         repeated = self.driver(root, "fix-tasks", "--wave", "1", "--cycle", "1")
         self.assertEqual(repeated["status"], "exists", repeated)
         self.assertEqual([item["task"] for item in repeated["existing"]], ["T004"])
+        if deep:
+            archive = ".project/archive/demo"
+            run_git(root, "restore", "--source", reviewed_head, "--staged", "--worktree", "--", ".project")
+            (root / archive).mkdir(parents=True)
+            for folder in ("review", "tasks", "plan"):
+                (root / ".project" / folder).rename(root / archive / folder)
+            run_git(root, "add", "-A")
+            run_git(root, "commit", "-qm", "archive: move milestone")
+            (root / archive / "review/FINAL.md").write_text(f"Reviewed HEAD: {reviewed_head}\n", encoding="utf-8")
+            with self.assertRaisesRegex(dispatch_driver.contracts.HandoffError, "requires contract and adversarial"):
+                dispatch_driver.contracts.wave_review(root, archive, 1, cycle=2, archived=True)
 
     def test_fix_tasks_after_recovery_keeps_a_new_repair_that_reuses_a_deleted_name(self) -> None:
         root = self.root

@@ -574,9 +574,7 @@ class FixReviewDepthTest(unittest.TestCase):
             fixture.lens("canonical", cycle=cycle, depth="full", t001_fails=[
                 "Parses CSV rows — found: wrong, parser.py:1", "Rejects malformed rows — found: wrong, parser.py:2"])
         code, result = fixture.run(3)
-        self.assertEqual((code, result["depth"]), (0, "full"), result)
-        self.assertFalse(result["skeptics_active"])
-        self.assertTrue(result["cap_reached"])
+        self.assertEqual((code, result["depth"], result["skeptics_active"], result["cap_reached"]), (0, "full", False, True))
         self.assertEqual([group["first_seen_cycle"] for group in result["groups"]], [1, 2])
 
     def test_defaults_other_depths_and_unrelated_repairs(self):

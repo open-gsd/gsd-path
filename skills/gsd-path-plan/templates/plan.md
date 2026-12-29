@@ -33,8 +33,7 @@ Project verify: `<command that installs dependencies, builds + tests the whole p
                              no fix task unless the user explicitly overrides
                              all cycle refutations. off is default. The planner
                              copies INTENT.md; it does not invent on. -->
-- fix_review_depth: deep <!-- Only an owner ruling allows full after both lenses
-                             and a fix task from the same earlier wave cycle. -->
+- fix_review_depth: deep <!-- full requires an owner ruling and both lenses plus a fix from one prior cycle of this wave. -->
 
 ## Wave 1 — risk burn-down
 

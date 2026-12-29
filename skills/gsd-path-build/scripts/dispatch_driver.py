@@ -1877,7 +1877,9 @@ class Review:
         self.receipt["base"] = base
         for key, relative in lenses.items():
             name = f"wave-{self.wave}-cycle-{self.cycle}" + ("" if key == "canonical" else f"-{key}")
-            previous = earlier.get(key) if key != "canonical" else list(earlier.values()) or None
+            previous = earlier.get(key)
+            if key == "canonical" and previous is None and earlier:
+                previous = list(earlier.values())
             refused = str(states[key].get("reason") or "") if key in states else None
             state = {"task_id": self.lens_name(key), "lens": None if key == "canonical" else key,
                      "wave": self.wave, "cycle": self.cycle, "base": base, "relative": relative}
@@ -2499,7 +2501,7 @@ def fix_tasks(primary: Path, options: argparse.Namespace) -> Dict[str, object]:
         matching = [item for item in repairs if item["path"].endswith(suffix)]
         old = review_findings.stale_repairs(primary, project, options.wave, options.cycle, [item["path"] for item in matching])
         stale = [item for item in matching if item["path"] in old]
-        existing = [item for item in matching if item["path"] not in old]
+        existing = [item for item in repairs if item["path"].endswith(suffix) and item not in stale]
         # A landed repair no longer carries its finding: a repeat proves that fix failed and needs the next one.
         # Two repos can carry the same locator, so a repair carries a finding only in its own repo.
         carried = {(item.get("repo"), locator) for item in pending if not item["path"].endswith(suffix)

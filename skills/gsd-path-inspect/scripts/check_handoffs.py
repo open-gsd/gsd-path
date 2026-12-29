@@ -2928,7 +2928,9 @@ def wave_review(root: Path, project_dir: str, wave: int, *, cycle: Optional[int]
     if "fix_review_depth" in plan:
         findings = _sibling("review_findings")
         try:
-            depth = findings.cycle_depth(root, root / project_dir, plan, wave, last, depth=depth)
+            final = f"{project_dir}/review/FINAL.md"
+            head = _reviewed_head(_read(root, final), final) if archived and last > 1 and depth == "deep" else "HEAD"
+            depth = findings.cycle_depth(root, root / project_dir, plan, wave, last, depth=depth, head=head)
         except findings.ReviewFindingsError as error:
             raise HandoffError(str(error)) from error
     if last not in written:

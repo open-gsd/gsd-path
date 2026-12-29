@@ -206,18 +206,17 @@ class CompletionDeadEndTests(CompletionCase):
         self.land(2)
         second = self.review(self.root, "--wait", "60", cycle=2)
         self.assertEqual((second["status"], list(second["lenses"])), ("pass", ["canonical"]), second)
-        review = ".project/review/wave-1.cycle2.md"
-        self.pass_gate(review)
+        self.pass_gate(".project/review/wave-1.cycle2.md")
         lenses = [f".project/review/wave-1.cycle1.{lens}.md" for lens in first["lenses"]]
         for missing in (*lenses, repair["created"][0]["path"], ".project/plan/PLAN.md"):
             with self.subTest(missing=missing):
-                if missing.endswith("/PLAN.md"):
+                if missing.endswith("PLAN.md"):
                     self.edit(missing, ("- fix_review_depth: full\n", ""))
                 else:
                     (self.root / missing).unlink()
                 findings = dispatch_driver.review_findings.compute(self.root, ".project", 1, 2)
                 self.assertEqual(findings["lens_verdicts"], {"contract": None, "adversarial": None})
-                self.assertIn("requires contract and adversarial", self.gate(review).stderr)
+                self.assertIn("requires contract and adversarial", self.gate(".project/review/wave-1.cycle2.md").stderr)
                 run_git(self.root, "restore", "--", missing)
         states = dispatch_driver.latest_states(dispatch_driver.records_root(self.root) / "reviews")
         brief = next(Path(s["_path"]).with_name("brief.md") for s in states if s["cycle"] == 2)

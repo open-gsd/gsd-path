@@ -318,7 +318,6 @@ def run_workflow(repo: Path, action: str, project_dir: str, expected_head: str =
                 if gate_plan()["mode"] != "off":
                     raise StepFailed("pre-approval requires review_panel off")
                 plan = (track / "plan/PLAN.md").read_text(encoding="utf-8")
-                # A pinned plan gate can predate this key.
                 if "fix_review_depth" in plan and review_findings.parse_config(plan).get("fix_review_depth", "deep") != "deep":
                     raise StepFailed("pre-approval requires fix_review_depth deep")
                 plan = re.sub(r"(?s)<!--.*?-->", "", plan)
