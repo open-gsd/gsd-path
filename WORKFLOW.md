@@ -101,11 +101,13 @@ keep their numbers.
 `program-extension` is read-only. Stop if the charter must change. The first
 new entry can depend only on shipped milestones.
 
-Every roadmap approval compares a finished program with the default branch as
-last fetched from origin: whoever can push to that branch, or rewrite the
-control paths that the guard hook protects (`.project/STATE.md` and the Git
-folder), is outside what this check can stop, and the pull request against the
-real default branch is the second line.
+At `program propose` and every roadmap approval, Path checks the working tree
+against the default branch last fetched from origin for changes to finished
+program history (only new roadmap entries and appended lessons are allowed):
+whoever can push to that branch, or rewrite the control paths that the guard
+hook protects (`.project/STATE.md` and the Git folder), is outside what this
+check can stop, and the pull request against the real default branch is the
+second line.
 
 Use tracker briefs as input. The roadmapper translates them to the
 [roadmap format](https://github.com/open-gsd/gsd-path/blob/main/skills/gsd-path/templates/roadmap.md) and retains tracker
