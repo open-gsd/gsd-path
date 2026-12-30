@@ -211,7 +211,7 @@ class ProgramTests(unittest.TestCase):
                     charter = project / "CHARTER.md"
                     brief.write_text(draft, encoding="utf-8")
                     charter.write_text('## Corrections\n- 2026-12-29: "Allow exports."\n', encoding="utf-8")
-                    self.command(self.repo, "propose", "--brief", str(brief), error="CHARTER.md")
+                    self.command(self.repo, "propose", "--brief", str(brief), error="landed")
                     git(self.repo, "restore", str(charter))
                 brief.write_text(draft, encoding="utf-8")
                 result = self.command(self.repo, "propose", "--brief", str(brief))
@@ -292,6 +292,8 @@ class ProgramTests(unittest.TestCase):
             return (project / "STATE.md").read_bytes(), roadmap.read_bytes()
 
         synthesis = project / "SYNTHESIS.md"
+        journal = pipeline_state._git_path(repo, pipeline_state.BIND_NEXT_JOURNAL_DIR) / "M002.json"
+        binding = json.loads(journal.read_text(encoding="utf-8"))
 
         def committed_edits(approve):
             saved = drafts()
@@ -302,6 +304,7 @@ class ProgramTests(unittest.TestCase):
                     path.unlink() if data is None else path.write_bytes(data)
                     git(repo, "commit", "-m", "inspect edit", "--", str(path))
                     head, before = git(repo, "rev-parse", "HEAD"), drafts()
+                    journal.write_text(json.dumps({**binding, "base": head}), encoding="utf-8")
                     args = ("approve", "--kind", "roadmap", "--milestone", "export", "--expected-head", head) if approve else (
                         "program", "propose", "--brief", str(brief))
                     result = subprocess.run([sys.executable, "-B", str(PIPELINE_STATE_SCRIPT), *args, "--repo", str(repo)], capture_output=True)
@@ -309,8 +312,13 @@ class ProgramTests(unittest.TestCase):
                 git(repo, "reset", "--hard", base)
                 (project / "STATE.md").write_bytes(saved[0])
                 roadmap.write_bytes(saved[1])
+                journal.write_text(json.dumps(binding), encoding="utf-8")
 
         committed_edits(False)
+        roadmap.unlink()
+        self.command(repo, "propose", "--brief", str(brief), error="landed")
+        self.assertFalse(roadmap.exists())
+        git(repo, "restore", str(roadmap))
         for path in (synthesis, project / "LESSONS.md"):
             with self.subTest(propose=path.name):
                 before = drafts()
@@ -323,6 +331,17 @@ class ProgramTests(unittest.TestCase):
             git(repo, "restore", str(path))
         self.command(repo, "propose", "--brief", str(brief))
         committed_edits(True)
+        saved, reslice = drafts(), project / "ROADMAP.before-reslice.md"
+        for path in (roadmap, reslice, charter):
+            path.write_bytes(saved[1].replace(b"Status: shipped", b"Status: abandoned"))
+        git(repo, "commit", "-am", "tamper before a re-slice")
+        with self.assertRaisesRegex(program.Error, "landed"):
+            state_checkpoint.checkpoint_approval(
+                repo, "roadmap-reslice", git(repo, "rev-parse", "HEAD"), selected_milestone="export")
+        reslice.unlink()
+        git(repo, "reset", "--hard", base)
+        (project / "STATE.md").write_bytes(saved[0])
+        roadmap.write_bytes(saved[1])
         candidate = history + appendix
         self.assertIsNone(pipeline_state.load_state(repo)[0].milestone)
         with self.assertRaisesRegex(program.Error, "approval requires"):
@@ -363,8 +382,8 @@ class ProgramTests(unittest.TestCase):
         transition("review resumed", status="active")
         self.assertEqual(self.command(repo, "propose", "--brief", str(brief))["status"], "awaiting-approval")
         for slug, text, draft, reason in [
-            ("export", amended, candidate, "CHARTER.md"),
-            ("export", "replacement", candidate, "CHARTER.md"),
+            ("export", amended, candidate, "landed"),
+            ("export", "replacement", candidate, "landed"),
             ("export", original, candidate.replace("First release", "changed", 1), "history"),
             ("export", original, history + hidden, "Milestones section"),
             ("share", original, candidate, "first pending"),
@@ -373,7 +392,8 @@ class ProgramTests(unittest.TestCase):
                 charter.write_text(text, encoding="utf-8")
                 roadmap.write_text(draft, encoding="utf-8")
                 refuse(reason, slug)
-        state_checkpoint.checkpoint_approval(repo, "roadmap", base, selected_milestone="export")
+        git(repo, "commit", "-am", "checkpoint the proposed roadmap")
+        state_checkpoint.checkpoint_approval(repo, "roadmap", git(repo, "rev-parse", "HEAD"), selected_milestone="export")
         self.assertEqual(pipeline_state.route_state(repo)["route"]["phase"], "define")
         self.assertEqual(pipeline_state.load_state(repo)[0].milestone, "export")
         self.assertEqual(git(repo, "show", "HEAD:.project/ROADMAP.md"),
@@ -383,6 +403,14 @@ class ProgramTests(unittest.TestCase):
         git(self.root, "clone", str(origin), str(self.other))
         self.assertEqual(archive_milestone.validate(self.other, historical=True)["commit"], ship)
         self.assertEqual(integration.validate_integrated(self.other, "demo", historical=True)["commit"], ship)
+        transition("definition started", phase="define", status="active")
+        approved = roadmap.read_text(encoding="utf-8")
+        for grown in (approved.replace("\n### M002", "\n- Also shipped\n### M002"), approved):
+            for path in (roadmap, reslice):
+                path.write_text(grown, encoding="utf-8")
+            with self.assertRaisesRegex(program.Error, "landed") if grown != approved else self.subTest("legal re-slice"):
+                state_checkpoint.checkpoint_approval(
+                    repo, "roadmap-reslice", git(repo, "rev-parse", "HEAD"), selected_milestone="export")
 
     def test_finish_uses_actual_archive_and_remote_tag_proof(self):
         from tests.test_archive_milestone import ArchiveMilestoneTests
