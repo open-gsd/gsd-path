@@ -569,7 +569,7 @@ class FixReviewDepthTest(unittest.TestCase):
 
     def test_unreadable_recovery_log(self):
         fixture = self.history()
-        write(fixture.project / "STATE.md", "## Log\n- today — plan — build recovery: {\n")
+        write(fixture.project / "STATE.md", "## Log\n- today — plan — build recovery:\n")
         with self.assertRaisesRegex(review_findings.ReviewFindingsError, "build recovery"):
             review_findings.compute(fixture.root, ".project", 1, 2)
 
