@@ -1082,8 +1082,13 @@ def make_in_folder(folder: Path, make: Callable[[], Any] = lambda: None) -> Any:
     for tries_left in reversed(range(20)):
         try:
             folder.mkdir(parents=True, exist_ok=True)
-            return make()
         except (FileNotFoundError, FileExistsError):
+            if tries_left:
+                continue
+            raise
+        try:
+            return make()
+        except FileNotFoundError:
             if not tries_left:
                 raise
 

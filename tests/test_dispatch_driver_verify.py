@@ -287,6 +287,30 @@ class DispatchDriverVerifyTests(DispatchDriverCase):
             self.assertEqual(process.returncode, 0, output)
         self.assertEqual(self.live_state(root, worktree), before)
 
+    def test_worktree_collision_refuses_on_first_attempt_and_releases_branch(self) -> None:
+        isolation = dispatch_driver.isolation
+        base = self.fixture(self.root)
+        destination = self.verify_sidecar(self.root)
+        mkdir = Path.mkdir
+        attempts = 0
+
+        def competing_writer(path: Path, *args, **kwargs) -> None:
+            nonlocal attempts
+            if path == destination:
+                attempts += 1
+                if attempts == 1:
+                    self.assertEqual(run_git(self.root, "rev-parse", "refs/heads/contender").stdout.strip(), base)
+                    mkdir(path)
+                else:
+                    path.rmdir()
+            mkdir(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "mkdir", competing_writer):
+            with self.assertRaisesRegex(isolation.IsolationError, "worktree path already exists"):
+                isolation.create_named_worktree(self.root, "contender", destination, base)
+        self.assertEqual(attempts, 1)
+        self.assertEqual(run_git(self.root, "branch", "--list", "contender").stdout, "")
+
     def test_verify_survives_the_folder_cleanup_of_a_check_that_ends_now(self) -> None:
         # The check of another verify made the shared folder. It removes it after this verify found it.
         isolation, common = dispatch_driver.isolation, dispatch_driver._common
