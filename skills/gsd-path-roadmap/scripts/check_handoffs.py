@@ -2848,7 +2848,7 @@ def wave_review(root: Path, project_dir: str, wave: int, *, cycle: Optional[int]
     starts a reviewer, so a newer review that was refused, crashed or got lost
     still replaces an older pass. The last cycle must pass every check by
     itself, and the files it judged must be the ones its reviewers saw. Earlier
-    cycles are history: only a missing number counts. None means that the wave
+    cycles must be contiguous and can set the review depth. None means the wave
     needs no review of its own.
 
     `cycle` and `lens` name the one file that a gate call judges, because the

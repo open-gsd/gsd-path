@@ -558,6 +558,7 @@ class StructuralTest(unittest.TestCase):
 class FixReviewDepthTest(unittest.TestCase):
     def history(self, setting="full", depth="deep", suffix="1-cycle-1"):
         fixture = Fixture(self, depth=depth)
+        write(fixture.project / "STATE.md", "## Log\n")
         plan = fixture.project / "plan/PLAN.md"
         if setting:
             write(plan, plan.read_text(encoding="utf-8").replace("## Config", f"## Config\n- fix_review_depth: {setting}"))
@@ -565,6 +566,12 @@ class FixReviewDepthTest(unittest.TestCase):
         fixture.lens("adversarial", t001_fails=["Parses CSV rows — found: wrong, parser.py:1"])
         write(fixture.project / f"tasks/T003-fix-wave-{suffix}.md", "---\nwave: 2\n---\n## Review findings\n")
         return fixture
+
+    def test_unreadable_recovery_log(self):
+        fixture = self.history()
+        write(fixture.project / "STATE.md", "## Log\n- today — plan — build recovery: {\n")
+        with self.assertRaisesRegex(review_findings.ReviewFindingsError, "build recovery"):
+            review_findings.compute(fixture.root, ".project", 1, 2)
 
     def test_history_uses_each_cycles_depth(self):
         fixture = self.history()

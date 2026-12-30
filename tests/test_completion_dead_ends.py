@@ -25,6 +25,14 @@ VERSION_TITLE = "Teach the app the fresh version name <v>.<n> and print it"
 RULING = "- Withdrawn — 2026-12-11: owner ruling: drop this task\n"
 
 
+def lose_and_restore_review(root):
+    reports = ".project/review/wave-1.cycle1*.md"
+    run_git(root, "rm", "--", reports)
+    run_git(root, "commit", "-qm", "lose review reports")
+    run_git(root, "checkout", "HEAD^", "--", reports)
+    run_git(root, "commit", "-qm", "restore review reports")
+
+
 class CompletionCase(DispatchDriverCase):
     def fixture(self, root: Path, **options) -> str:
         """The driver fixture, with the synthesis that an archive needs."""
@@ -198,14 +206,28 @@ class CompletionCase(DispatchDriverCase):
 
 
 class CompletionDeadEndTests(CompletionCase):
-    def test_full_review_can_pass_after_deep_fix_and_archive(self):
-        self.land_for_fix_review()
+    def review_repair(self):
         first = self.review(self.root, "--wait", "60", verdict="blocked")
-        self.assertEqual((first["status"], set(first["lenses"])), ("blocked", {"contract", "adversarial"}), first)
         repair = self.driver(self.root, "fix-tasks", "--wave", "1", "--cycle", "1")
         self.land(2)
         second = self.review(self.root, "--wait", "60", cycle=2)
         self.assertEqual((second["status"], list(second["lenses"])), ("pass", ["canonical"]), second)
+        lose_and_restore_review(self.root)
+        return first, repair
+
+    def test_restored_review_keeps_its_repair(self):
+        self.fixture(self.root)
+        self.land()
+        self.review_repair()
+        retry = self.driver(self.root, "fix-tasks", "--wave", "1", "--cycle", "1")
+        self.assertEqual((retry["status"], [r["task"] for r in retry["existing"]]), ("exists", ["T003"]))
+        self.assert_completes([2])
+
+    def test_full_review_can_pass_after_deep_fix_and_archive(self):
+        self.land_for_fix_review()
+        first, repair = self.review_repair()
+        self.assertEqual((first["status"], set(first["lenses"])), ("blocked", {"contract", "adversarial"}), first)
+        self.assertEqual(dispatch_driver.review_findings.compute(self.root, ".project", 1, 2)["depth"], "full")
         self.pass_gate(".project/review/wave-1.cycle2.md")
         lenses = [f".project/review/wave-1.cycle1.{lens}.md" for lens in first["lenses"]]
         for missing in (*lenses, repair["created"][0]["path"], ".project/plan/PLAN.md"):

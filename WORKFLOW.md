@@ -512,8 +512,8 @@ approval. Quick lane stays `off`. Config may also set
 read-only skeptic per failed criterion group from a blocking `deep` review
 before fix tasks are opened; a refuted group spawns no fix task unless the
 user explicitly overrides all refutations for that cycle.
-Pre-approval keeps `fix_review_depth: deep`. Owners can opt into `full` for every re-review of a deep wave
-after one cycle produces both lens reports and a fix task. Even irreversible waves then skip the adversarial lens.
+Pre-approval keeps `fix_review_depth: deep`. Owners can choose `full` after a deep cycle produces both reports and a fix task.
+Build recovery resets eligibility, even if it keeps the reports. With `full`, fixes on irreversible waves skip the adversarial lens.
 Same-wave tasks may depend on each other only when their file scopes do not
 overlap; the build executes those tasks in dependency layers. No two tasks
 that can run concurrently may share a file.

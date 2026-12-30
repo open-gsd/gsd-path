@@ -137,12 +137,19 @@ def wave_depth(plan_text: str, wave: int) -> str:
     raise ReviewFindingsError(f"PLAN.md has no Wave {wave}")
 
 
-def stale_repairs(repo: Path, project: Path, wave: int, cycle: int, repairs: Sequence[str], head="HEAD") -> set[str]:
-    active = Path(DEFAULT_PROJECT_DIR) if project.parent.name == "archive" else project.relative_to(repo)
-    reports = [p.as_posix() for depth in ("full", "deep") for p in review_paths(active, wave, cycle, depth).values()]
-    base = repairs and _common._git_value(repo, "log", "-1", "--no-renames", "--diff-filter=D", "--format=%H", head, "--", *reports)
-    tasks = {path: (active / "tasks" / Path(path).name).as_posix() for path in repairs} if base else {}
-    return {path for path, task in tasks.items() if _common.run_git(repo, "cat-file", "-e", f"{base}:{task}").returncode == 0
+def stale_repairs(repo: Path, repairs: set[str], head: str) -> set[str]:
+    """Repairs retained across any build recovery cannot justify a lighter cycle."""
+    from importlib import import_module
+    recovery = import_module(f"{__package__}.build_recovery" if __package__ else "build_recovery")
+    try:
+        state = _read(repo / DEFAULT_PROJECT_DIR / "STATE.md", "STATE.md")
+        bases = {recovery._record(e)["base"] for _, e in recovery._events(state) if e.startswith(recovery.MARKER)}
+    except (RuntimeError, TypeError, ValueError) as error:
+        raise ReviewFindingsError("Cannot read the STATE.md build recovery log") from error
+    if "## Log" not in state.splitlines() or any(not _common._git_value(repo, "rev-list", "-1", b) for b in bases):
+        raise ReviewFindingsError("Missing STATE.md Log or build recovery base")
+    return {task for base in bases for task in repairs
+            if _common.run_git(repo, "cat-file", "-e", f"{base}:{task}").returncode == 0
             and not _common._git_value(repo, "log", "-1", "--no-renames", "--diff-filter=AD", f"{base}..{head}", "--", task)}
 
 
@@ -154,8 +161,9 @@ def cycle_depth(repo: Path, project: Path, plan_text: str, wave: int, cycle: int
             lenses = review_paths(project, wave, earlier, "deep")
             if all(path.is_file() and not path.is_symlink() for path in lenses.values()):
                 fixes = (project / "tasks").glob(f"T[0-9][0-9][0-9]-fix-wave-{wave}-cycle-{earlier}.md")
-                paths = [path.relative_to(repo).as_posix() for path in fixes if path.is_file() and not path.is_symlink()]
-                if set(paths) - stale_repairs(repo, project, wave, earlier, paths, head):
+                active = Path(DEFAULT_PROJECT_DIR) if project.parent.name == "archive" else project.relative_to(repo)
+                paths = {(active / "tasks" / p.name).as_posix() for p in fixes if p.is_file() and not p.is_symlink()}
+                if paths - stale_repairs(repo, paths, head):
                     return "full"
     return depth
 

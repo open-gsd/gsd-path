@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from scripts import dispatch_driver
+from tests.test_completion_dead_ends import lose_and_restore_review
 from tests.test_pipeline_state import run_git
 from tests.test_dispatch_driver import BASH, PROJECT_ROOT, DispatchDriverCase
 
@@ -295,12 +296,15 @@ class DispatchDriverRecoveryTests(DispatchDriverCase):
             self.assertEqual(dispatch_driver.review_findings.compute(root, ".project", 1, 2)["depth"], "deep")
             run_git(root, "add", ".project/review")
             self.recover_wave(root, "max_review_cycles: 3", "max_review_cycles: 4")
+            lose_and_restore_review(root)
             self.assertEqual(dispatch_driver.review_findings.compute(root, ".project", 1, 2)["depth"], "deep")
             reviewed_head = self.head(root)
         receipt = self.driver(root, "fix-tasks", "--wave", "1", "--cycle", "1")
         self.assertEqual(receipt["status"], "created", receipt)
         self.assertEqual(receipt["existing"], [])
         self.assertEqual([(item["task"], item["wave"]) for item in receipt["created"]], [("T004", 3)])
+        if deep:
+            lose_and_restore_review(root)
         self.assertEqual(dispatch_driver.review_findings.compute(root, ".project", 1, 2)["depth"], "full")
         text = plan.read_text(encoding="utf-8")
         self.assertIn("## Wave 2 — fix wave 1 cycle 1 review findings", text)
@@ -313,9 +317,7 @@ class DispatchDriverRecoveryTests(DispatchDriverCase):
             archive = ".project/archive/demo"
             run_git(root, "restore", "--source", reviewed_head, "--staged", "--worktree", "--", ".project")
             (root / archive).mkdir(parents=True)
-            for folder in ("review", "tasks", "plan"):
-                (root / ".project" / folder).rename(root / archive / folder)
-            run_git(root, "add", "-A")
+            run_git(root, "mv", ".project/review", ".project/tasks", ".project/plan", archive)
             run_git(root, "commit", "-qm", "archive: move milestone")
             (root / archive / "review/FINAL.md").write_text(f"Reviewed HEAD: {reviewed_head}\n", encoding="utf-8")
             with self.assertRaisesRegex(dispatch_driver.contracts.HandoffError, "requires contract and adversarial"):
