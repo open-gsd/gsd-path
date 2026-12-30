@@ -6,7 +6,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from tests.test_pipeline_state import run_git
 
@@ -609,27 +608,46 @@ class FixReviewDepthTest(unittest.TestCase):
     def test_lighter_review_requires_a_matching_repair(self):
         fixture = self.history()
         path = fixture.project / "tasks/T003-fix-wave-1-cycle-1.md"
-        tasks = review_findings.load_wave_tasks(fixture.project, 1)
-        plan = (fixture.project / "plan/PLAN.md").read_text(encoding="utf-8")
         fix = "---\nwave: 3\nstatus: done\ndeps: [T001]\n---\n# Fix wave 1 cycle 1\n## Review findings\n"
         cases = {
-            "empty": "",
             "normal task": fix.replace("## Review findings", "## Log"),
             "source wave": fix.replace("wave: 3", "wave: 1"),
             "renamed": fix.replace("wave 1", "wave 2"),
             "wrong cycle": fix.replace("cycle 1", "cycle 2"),
             "dependencies": fix.replace("T001", "T004"),
             "withdrawn": fix.replace("done", "withdrawn"),
+            "double quoted": fix.replace("done", '"withdrawn"'),
+            "single quoted": fix.replace("done", "'withdrawn'"),
+            "commented heading": fix.replace("## Review findings", "<!--\n## Review findings\n-->"),
         }
         for name, evidence in cases.items():
             with self.subTest(name=name):
                 write(path, evidence)
-                if evidence:
-                    self.assertEqual(review_findings.compute(fixture.root, ".project", 1, 2)["depth"], "deep")
-                    continue
-                # Isolate the empty repair from the source task loader's frontmatter check.
-                with patch.object(review_findings, "load_wave_tasks", return_value=tasks):
-                    self.assertEqual(review_findings.cycle_depth(fixture.root, fixture.project, plan, 1, 2), "deep")
+                self.assertEqual(review_findings.compute(fixture.root, ".project", 1, 2)["depth"], "deep")
+
+    def test_planned_task_with_repair_name_stays_in_its_wave(self):
+        fixture = self.history()
+        tasks = fixture.project / "tasks"
+        (tasks / "T001-parse-input.md").rename(tasks / "T001-fix-wave-1-cycle-1.md")
+        result = review_findings.compute(fixture.root, ".project", 1, 1)
+        self.assertEqual(result["structural_blockers"], [])
+        self.assertEqual(result["groups"][0]["tasks"], ["T001"])
+
+    def test_empty_or_unreadable_repair_is_a_task_error(self):
+        fixture = self.history()
+        path = fixture.project / "tasks/T003-fix-wave-1-cycle-1.md"
+        for problem, content in (("empty", b""), ("invalid UTF-8", b"\xff"), ("directory", None)):
+            if content is None:
+                path.unlink()
+                path.mkdir()
+            else:
+                path.write_bytes(content)
+            with self.subTest(problem=problem):
+                with self.assertRaisesRegex(review_findings.ReviewFindingsError, "T003"):
+                    review_findings.compute(fixture.root, ".project", 1, 2)
+                code, result = fixture.run(2)
+                self.assertEqual((code, result["status"]), (2, "error"))
+                self.assertIn("T003", result["error"])
 
     def test_recovery_marker_variants_cannot_hide_a_retained_repair(self):
         fixture, record = self.retained_repair()

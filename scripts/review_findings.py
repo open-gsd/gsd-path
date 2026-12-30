@@ -180,9 +180,13 @@ def _blocked_pair(lenses, tasks, wave, cycle):
 def _matching_fix(path, tasks, wave, cycle):
     prefix, fields, body = _read(path, "repair").split("---", 2)
     waves = re.findall(r"(?m)^wave:[ \t]*(\d+)[ \t]*$", fields)
-    if (prefix or len(waves) != 1 or int(waves[0]) <= wave or _section(body, "Review findings") is None
-            or re.search(r"(?m)^status:\s*withdrawn\b", fields)
-            or re.search(r"(?m)^deps:", fields) and tasks.keys().isdisjoint(_frontmatter_list(fields, "deps"))):
+    if prefix or len(waves) != 1 or int(waves[0]) <= wave:
+        return False
+    if any(_common.unquote(value) == "withdrawn" for value in re.findall(r"(?m)^status:(.*)$", fields)):
+        return False
+    if _section(_strip_comments(body), "Review findings") is None:
+        return False
+    if re.search(r"(?m)^deps:", fields) and tasks.keys().isdisjoint(_frontmatter_list(fields, "deps")):
         return False
     refs = re.findall(r"(?i)\bwave\s+(\d+)\s+cycle\s+(\d+)\b", body)
     return not refs or (str(wave), str(cycle)) in refs
@@ -197,8 +201,8 @@ def cycle_depth(repo: Path, project: Path, plan_text: str, wave: int, cycle: int
             if all(path.is_file() and not path.is_symlink() for path in lenses.values()):
                 fixes = (project / "tasks").glob(f"T[0-9][0-9][0-9]-fix-wave-{wave}-cycle-{earlier}.md")
                 active = Path(DEFAULT_PROJECT_DIR) if project.parent.name == "archive" else project.relative_to(repo)
+                tasks = load_wave_tasks(project, wave)
                 try:
-                    tasks = load_wave_tasks(project, wave, skip_fixes=True)
                     if not _blocked_pair(lenses, tasks, wave, earlier):
                         continue
                     paths = {(active / "tasks" / p.name).as_posix() for p in fixes
@@ -260,16 +264,22 @@ def _bullets(section: Optional[str]) -> List[str]:
     ]
 
 
-def load_wave_tasks(project: Path, wave: int, skip_fixes=False) -> Dict[str, dict]:
+def load_wave_tasks(project: Path, wave: int) -> Dict[str, dict]:
     tasks_dir = project / "tasks"
     if not tasks_dir.is_dir():
         raise ReviewFindingsError(f"tasks directory missing: {tasks_dir}")
     tasks: Dict[str, dict] = {}
     for path in sorted(tasks_dir.iterdir()):
         named = TASK_FILE_NAME.fullmatch(path.name)
-        if not named or (skip_fixes and path.name.startswith(f"{named['id']}-fix-wave-{wave}-cycle-")):
+        if not named:
             continue
-        text = _read(path, f"task {path.name}")
+        try:
+            text = _read(path, f"task {path.name}")
+        except UnicodeError as error:
+            plan = _read(project / "plan/PLAN.md", "PLAN.md")
+            if parse_config(plan).get("fix_review_depth") != "full":
+                raise
+            raise ReviewFindingsError(f"task {path.name} is not valid UTF-8") from error
         parts = text.split("---", 2)
         if len(parts) < 3:
             raise ReviewFindingsError(f"task {path.name} has no frontmatter")
@@ -572,7 +582,7 @@ def compute(
     plan_text = _read(plan_path, "PLAN.md")
     config = parse_config(plan_text)
     depth = cycle_depth(repo, project, plan_text, wave, cycle)
-    tasks = load_wave_tasks(project, wave, skip_fixes=config.get("fix_review_depth") == "full")
+    tasks = load_wave_tasks(project, wave)
     structural: List[dict] = [
         {"kind": "helper-failure", "path": None, "detail": item} for item in helper_failures
     ]
