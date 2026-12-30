@@ -14,8 +14,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from scripts import dispatch_driver, isolation, workflow_run
-from tests import test_dispatch_driver, test_member_round, test_member_project_verify
+from scripts import dispatch_driver, integration, isolation, workflow_run
+from tests import test_archive_milestone, test_dispatch_driver, test_member_round, test_member_project_verify
 from tests.test_member_round import git
 
 
@@ -575,6 +575,85 @@ sys.exit(dispatch_driver.main())
         result = isolation.probe_worktree(self.root)
         self.assertEqual(result["status"], "ok", result)
         self.assertEqual(snapshot(self.root), before)
+
+
+class IntegrationPreflightTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        self.managed = root / "managed"
+        environment = mock.patch.dict(os.environ, {"GSD_PATH_WORKTREE_ROOT": str(self.managed)})
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.fixture = test_archive_milestone.ArchiveMilestoneTests()
+        self.repo, self.remote = root / "primary", root / "origin.git"
+        self.repo.mkdir()
+        self.fixture.make_publishable_bound_repo(self.repo, self.remote)
+
+    def test_direct_refusal_before_placement_merge_or_publication(self):
+        archive, _ = self.fixture.ship_canonical_bound(self.repo)
+        parent = integration.integration_names(self.repo, archive)[1].parent
+        before = snapshot(self.repo), git(self.remote, "for-each-ref")
+        diagnostic = "fatal: could not create directory of '.git/worktrees/probe': Operation not permitted"
+        destinations = []
+        with deny(self.repo, diagnostic=diagnostic, destinations=destinations) as calls, \
+                mock.patch.object(integration, "run_git", isolation.run_git), \
+                self.assertRaises(integration.ArchiveError) as error:
+            integration.integrate(self.repo, "demo")
+        message = str(error.exception)
+        self.assertIn("worktree creation was refused", message)
+        self.assertIn("pin Claude Code below 2.1.325", message)
+        self.assertIn("approved terminal", message)
+        self.assertNotIn("build is unchanged", message)
+        self.assertEqual(calls, ["add"])
+        self.assertEqual(destinations[0].parent, parent)
+        self.assertFalse(self.managed.exists())
+        self.assertEqual((snapshot(self.repo), git(self.remote, "for-each-ref")), before)
+
+    def test_interrupted_checkout_is_preserved_when_probe_removal_fails(self):
+        archive, _ = self.fixture.ship_canonical_bound(self.repo)
+        landed = integration.integrate(self.repo, "demo")
+        branch, holder = integration.integration_names(self.repo, archive)
+        git(self.repo, "worktree", "add", "-qb", branch, str(holder), landed["integrate"])
+        before = snapshot(holder), git(self.remote, "for-each-ref")
+        with deny(self.repo, "remove") as calls, mock.patch.object(integration, "run_git", isolation.run_git), \
+                self.assertRaisesRegex(integration.ArchiveError, "worktree removal was refused") as error:
+            integration.integrate(self.repo, "demo")
+        self.assertEqual(calls, ["add", "remove"])
+        self.assertIn("Left in place", str(error.exception))
+        self.assertEqual(snapshot(holder)[2:], before[0][2:])
+        self.assertEqual(integration.registered_worktree(self.repo, branch), holder)
+        self.assertEqual(git(self.remote, "for-each-ref"), before[1])
+        self.assertEqual(integration.integrate(self.repo, "demo"), landed)
+        self.assertFalse(holder.exists())
+        self.assert_no_probes()
+
+    def assert_no_probes(self):
+        self.assertEqual(git(self.repo, "worktree", "list", "--porcelain").count("worktree "), 1)
+        self.assertEqual(git(self.repo, "branch", "--list", "gsd-path-verify/probe-*"), "")
+        self.assertFalse(any(self.managed.rglob("probe-*")))
+
+    def test_one_direct_probe_none_on_retry_or_pull_request(self):
+        self.fixture.ship_canonical_bound(self.repo)
+        with deny(self.repo, "never") as calls:
+            first = integration.integrate(self.repo, "demo")
+        self.assert_no_probes()
+        with deny(self.repo) as retry:
+            self.assertEqual(integration.integrate(self.repo, "demo"), first)
+        self.assertEqual(retry, [])
+
+        repo = self.repo.parent / "pull"
+        repo.mkdir()
+        self.fixture.make_publishable_bound_repo(repo, repo.parent / "pull.git")
+        self.fixture.enable_pull_request_integration(repo)
+        _, ship = self.fixture.ship_canonical_bound(repo)
+        api = self.fixture.github_api([self.fixture.awaiting_merge_pull(ship)])
+        with deny(repo) as pull, mock.patch.object(integration, "github_repository", return_value="open-gsd/demo"), \
+                mock.patch.object(integration, "run_command", side_effect=api):
+            self.assertEqual(integration.integrate(repo, "demo")["status"], "awaiting-merge")
+        self.assertEqual(pull, [])
+        self.assertEqual(calls, ["add", "remove"])
 
 
 class MemberPreflightTests(unittest.TestCase):

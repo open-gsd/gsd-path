@@ -4,8 +4,9 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from unittest import mock
 
-from scripts import integration, members
+from scripts import integration, isolation, members
 from scripts.archive_milestone import ArchiveError
+from tests.test_worktree_preflight import deny
 import tests.test_member_project_verify as member_verify
 
 git = member_verify.git
@@ -40,6 +41,35 @@ class MemberIntegrationTests(unittest.TestCase):
 
     def integrate(self) -> dict:
         return integration.integrate_member(self.root, "web", ARCHIVE, self.member_tip)
+
+    def test_preflight_before_member_close(self):
+        before = git(self.remote, "for-each-ref")
+        with deny(self.member) as calls, mock.patch.object(integration, "run_git", isolation.run_git), \
+                self.assertRaisesRegex(ArchiveError, "worktree creation was refused") as error:
+            self.integrate()
+        self.assertEqual(calls, ["add"])
+        self.assertIn(str(self.member), str(error.exception))
+        self.assertEqual(git(self.remote, "for-each-ref"), before)
+        self.assertEqual(git(self.member, "branch", "--list", "gsd-path-integrate/*", "gsd-path-verify/*"), "")
+        self.assertEqual(self.integrate()["merge"], self.remote_ref("refs/heads/main"))
+        with deny(self.member) as retry:
+            self.assertEqual(self.integrate()["tag"], TAG)
+        self.assertEqual(retry, [])
+
+    def test_preflight_before_member_retirement(self):
+        merge = self.integrate()["merge"]
+        bound = "gsd-path/demo-M001"
+        holder = isolation.sidecar_root(self.member, "bound", "demo-M001", pin=True)
+        git(self.member, "worktree", "add", "-q", str(holder), bound)
+        before = git(self.remote, "for-each-ref"), git(self.member, "for-each-ref")
+        with deny(self.member) as calls, self.assertRaisesRegex(ArchiveError, "worktree creation was refused"):
+            integration.retire_member(self.root, "web", ARCHIVE, self.member_tip, merge, TAG)
+        self.assertEqual(calls, ["add"])
+        self.assertEqual((git(self.remote, "for-each-ref"), git(self.member, "for-each-ref")), before)
+        self.assertEqual(git(holder, "rev-parse", "HEAD"), self.member_tip)
+        integration.retire_member(self.root, "web", ARCHIVE, self.member_tip, merge, TAG)
+        self.assertFalse(holder.exists())
+        self.assertEqual(self.remote_ref(f"refs/heads/{bound}"), "")
 
     def test_direct_member_integration_publishes_bound_branch_merge_and_tag(self) -> None:
         result = self.integrate()

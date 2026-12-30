@@ -48,7 +48,11 @@ their task directory and a bound directory when creating a bound checkout.
 Project Verify places member copies beside the coordinator's Verify copy. Task preparation,
 `verify`, `finish`, inspection preparation and collection, and
 `prepare-final` check the repositories they need before changing state.
-Each probe adds and removes a temporary named Git worktree without checking
+Ship checks direct integration before a merge or interrupted checkout cleanup.
+It also checks each member before its direct merge or bound checkout removal.
+Bootstrap checks before creating the GitHub repository, using a scratch
+repository beside the requested checkout until a clone exists.
+Each probe adds and removes a temporary Git worktree without checking
 out files. Run `python3 <absolute isolation.py> probe-worktree --repo
 <absolute checkout>` in the same host to check one repository. The default
 placement is `verify`. Use `--placement task` or `--placement bound` to check

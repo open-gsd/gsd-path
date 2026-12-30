@@ -207,12 +207,18 @@ empty invocation folder may be the linked worktree with approved
 outside that folder. Preserve nonempty folders and choose another target;
 never delete the invocation folder or its state to pass a preview.
 
-After approval, the bundled bootstrap helper writes an exact transaction
-journal under the approved workspace before mutation. Its `create` command
-creates or verifies the GitHub repository and bootstrap README, clones the
-default branch, resolves its exact SHA, creates or adopts the approved GSD Path
-branch and linked worktree at that SHA, then publishes STATE.md and a
-fixed-format `.project/REPOSITORY.md` together with one same-filesystem
+After approval, the bootstrap helper checks worktree access before writing
+the journal or creating the GitHub repository. It adds and removes a temporary
+worktree beside the requested linked worktree without checking out files.
+It uses a scratch repository beside the default checkout until the clone
+exists. On retry it uses the clone if available and skips the check once the
+worktree is linked.
+
+The helper writes an exact transaction journal under the approved workspace.
+Its `create` command creates or verifies the GitHub repository and bootstrap
+README, clones the default branch, resolves its exact SHA, creates or adopts
+the approved GSD Path branch and linked worktree at that SHA, then publishes
+STATE.md and a fixed-format `.project/REPOSITORY.md` together with one same-filesystem
 `.project/` directory rename. The default checkout remains clean,
 and all pipeline artifacts live only in the linked worktree. A retry with the
 same approved targets resumes from the first missing stage; any mismatch or
@@ -801,13 +807,17 @@ Ship fetches origin, refreshes `origin/HEAD`, mirrors published milestone tags,
 and requires the remote default to be the recorded
 [default branch](#default-branch). It then follows the locked mode:
 
-- `direct` creates a temporary named worktree (`gsd-path-integrate/M00N`) at
+- `direct` checks worktree access before a new merge or cleanup of an
+  interrupted integration checkout. A refusal stops that repository before
+  any push.
+  For a new merge, Path creates a named worktree (`gsd-path-integrate/M00N`) at
   the fetched remote-default SHA and merges the ship commit with `--no-ff`
   under subject `integrate: M00N — merge gsd-path/M00N into main`. A clean
   merge is pushed to `main`; a conflict is aborted and surfaced to the user.
   Path never resolves it automatically. The bound branch and annotated
   `milestone/<NNN>-<slug>` tag are then published, and the temporary worktree
-  is removed.
+  is removed. For each member that needs a new direct merge, Path checks
+  access in that member's repository before merging or pushing its bound branch.
 - `pull-request` requires `gh` authentication for GitHub.com and a GitHub.com
   origin. Path publishes the exact ship commit and creates or reuses the one
   eligible PR to `main` with a GSD Path credit footer. It returns
@@ -860,7 +870,9 @@ or completes its tag after merge.
 The router must not report shipped or start the next milestone while
 integration is pending — it routes back to ship. Once validation passes, the
 router fetches the latest `origin/main`, binds the next milestone there, and
-records both that base and the earlier milestone landing. A missing remote
+records both that base and the earlier milestone landing. When retiring a
+member that still has a managed bound checkout, Path checks worktree access
+before deleting that member's remote bound branch. A missing remote
 bound branch is allowed only for validated PR integration.
 
 **Gate:** the bundled validator proves the committed shipped state, complete
