@@ -344,7 +344,7 @@ class ProgramTests(unittest.TestCase):
         for path in (synthesis, project / "LESSONS.md"):
             with self.subTest(propose=path.name):
                 before = drafts()
-                path.write_bytes(path.read_bytes().rstrip(b"\n") + b" changed\n")
+                path.write_bytes(path.read_bytes().rstrip() + b"\r changed\n")  # A lone CR is no line boundary.
                 result = subprocess.run([sys.executable, "-B", str(PIPELINE_STATE_SCRIPT), "program",
                                          "propose", "--repo", str(repo), "--brief", str(brief)], capture_output=True)
                 self.assertEqual(result.returncode, 1)
