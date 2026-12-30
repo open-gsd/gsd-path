@@ -98,6 +98,17 @@ updated code. A single-milestone project can start a program at this new
 boundary through charter approval, research and decisions. Existing archives
 keep their numbers.
 
+`program-extension` is read-only. Stop if the charter must change. The first
+new entry can depend only on shipped milestones.
+
+At `program propose` and every roadmap approval, Path checks the working tree
+against the default branch last fetched from origin for changes to finished
+program history (only new roadmap entries and appended lessons are allowed):
+whoever can push to that branch, or rewrite the control paths that the guard
+hook protects (`.project/STATE.md` and the Git folder), is outside what this
+check can stop, and the pull request against the real default branch is the
+second line.
+
 Use tracker briefs as input. The roadmapper translates them to the
 [roadmap format](https://github.com/open-gsd/gsd-path/blob/main/skills/gsd-path/templates/roadmap.md) and retains tracker
 IDs in scope. Supply one or more consecutive Markdown entries starting at
@@ -579,7 +590,7 @@ reads the canonical file; no build agent receives this section.
 
 Program lookahead starts at inspect under `.project/next/`, then runs define
 in milestone + brownfield mode. `roadmap/done` always routes to define in
-milestone mode; only the first roadmap approval produces that state. Later
+milestone mode for the first milestone of a program or approved extension. Other
 non-lookahead milestones enter inspect directly — through the router's
 next-milestone transition after ship, or the post-abandon re-slice transition
 — and never pass through `roadmap/done`.
@@ -1042,15 +1053,6 @@ is available, blockers, and whether the verified-pr stop is satisfied
 mode is enabled. Factory mode keeps integration, isolation, and verify
 contracts unchanged; it only replaces interactive ship/merge prompts with an
 orchestrator handoff at `awaiting-merge`.
-
-### Program extension after a terminal roadmap
-
-When every roadmap entry is `shipped` or `abandoned` and STATE is
-`shipped/done`, `program-extension` reports `extendable: true`. The router
-then follows the program-extension flow in the bundled router skill: bind the
-next `gsd-path/M00N` branch, transition to `inspect/active`, and approve a
-roadmap extension re-slice that appends the new milestone as the only `active`
-entry without mutating settled rows (#562).
 
 ## Error handling
 

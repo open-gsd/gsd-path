@@ -135,6 +135,14 @@ def _activate_roadmap_milestone(text: str, milestone: str) -> str:
     except roadmap.RoadmapError as error:
         raise PipelineStateError(str(error)) from error
 
+def _check_extension(repo, state, candidate, selected, kind):
+    try:
+        pipeline_state._program().validate_proposal(
+            repo, state, candidate=candidate, selected=selected, reslice=kind == "roadmap-reslice")
+    except roadmap.RoadmapError as error:
+        raise PipelineStateError(str(error)) from error
+
+
 def _approval_details(
     kind: str,
     state: PipelineState,
@@ -843,6 +851,7 @@ def checkpoint_approval(
                 roadmap_before,
                 selected_milestone,
             )
+            _check_extension(resolved, state, roadmap_before, selected_milestone, kind)
 
         state_relative = state_path.relative_to(project).as_posix()
         mutable = {state_relative}
@@ -958,6 +967,7 @@ def defer_approval(
                 )
             else:
                 roadmap_after = _activate_roadmap_milestone(roadmap_before, selected_milestone)
+            _check_extension(resolved, state, roadmap_before, selected_milestone, kind)
             pipeline_state._atomic_write(roadmap_path, roadmap_after)
         pipeline_state._atomic_write(state_path, state_after)
         if baseline is not None:

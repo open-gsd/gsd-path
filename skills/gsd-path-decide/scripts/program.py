@@ -348,16 +348,63 @@ def synchronize(repo, queue, row, state):
     return {"status": "synchronized", "head": merge, "base": latest}
 
 
-def propose(repo, brief):
-    """Stage a reviewed-format external brief for the existing roadmap gate."""
+def landed_history(repo, state, candidate):
+    """Return the roadmap of a finished program on the fetched default branch; refuse any rewrite of what landed."""
+    ref = f"refs/remotes/origin/{state.default_branch}"
+    landed = [ps._run_git(repo, "show", f"{ref}:.project/{name}.md", check=False) for name in ("ROADMAP", "LESSONS")]
+    if landed[0].returncode or not roadmap.program_terminal(landed[0].stdout):
+        return None
+    kept = [".project/" + name for name in ("CHARTER.md", "SYNTHESIS.md", "MEMBERS.md", "archive")]
+    changed = git(repo, "diff", "--name-only", "--no-renames", "-z", ref, "--", *kept).split("\0")[:-1]
+    old, new = landed[0].stdout.removesuffix("\n").split("\n"), candidate.split("\n")
+    added, entry = new[len(old):], next(filter(None, new[len(old):]), None)
+    lessons, settled = ps._optional_real_file(repo / ".project/LESSONS.md", "LESSONS.md") or "", landed[1].stdout
+    if (new[:len(old)] != old or entry and not roadmap.ROADMAP_HEADING_RE.fullmatch(entry)
+            or "## Milestones" in map(str.rstrip, added)
+            or any(row["fields"].get("Status", (0, ""))[1] == "shipped" for row in roadmap.roadmap_blocks("\n".join(added)))
+            or lessons != settled and (not lessons.startswith(base := settled.rstrip())  # Abandon strips the end.
+                                       or base and not lessons[len(base):lessons.find("\n", len(base)) + 1].isspace()
+                                       or lessons and b"\r" in (repo / ".project/LESSONS.md").read_bytes().replace(b"\r\n", b""))
+            or "=> 100755" in git(repo, "diff", "--summary", ref, "--", ".project/LESSONS.md", ".project/ROADMAP.md")
+            or any(ps._optional_rev(repo, f"{ref}:" + "/".join(path.split("/")[:3])) for path in changed)
+            or git(repo, "ls-files", "--others", "--exclude-standard", "--", ".project/archive")):
+        raise Error("a finished program only grows: restore the history that the default branch has landed")
+    return landed[0].stdout
+
+
+def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None, reslice=False):
     if __package__:
         from . import check_handoffs
     else:
         import check_handoffs
-    if not brief or not brief.is_absolute():
+    if candidate is None and (not brief or not brief.is_absolute()):
         raise Error("propose requires --brief ABSOLUTE-PATH")
     project = repo / ".project"
-    state = ps.load_state(repo)[0]
+    history = landed_history(repo, state, candidate if candidate is not None else
+                             ps._optional_real_file(project / "ROADMAP.md", "ROADMAP.md") or "")
+    original = check_handoffs._head_file(repo, ".project/ROADMAP.md") if reslice or history is None else history
+    terminal = original and roadmap.program_terminal(original)
+    if candidate is not None and not terminal:
+        return
+    if reslice:
+        committed = git(repo, "show", "HEAD:.project/STATE.md")
+        prior = ps._state_from_text(committed)
+        block = next((row for row in roadmap.roadmap_blocks(original) if "gsd-path/" + row["id"] == state.branch), None)
+
+        def abandonment(text):
+            for phase, event in reversed(list(ps._build_recovery()._events(text))):
+                if phase != "roadmap" or event in {"roadmap re-slice started", "roadmap started"}:
+                    return None
+                if event.startswith("milestone abandoned: "):
+                    return event
+
+        event = abandonment(committed)
+        if (state.phase != "roadmap" or prior.phase != "roadmap" or prior.branch != state.branch
+                or state.branch != ps._current_branch(repo) or not block or block["fields"]["Status"][1] != "abandoned"
+                or not event or event != abandonment(ps.load_state(repo)[1])
+                or not event.startswith(f"milestone abandoned: {roadmap.normalized_slug(block['title'])}; archive: ")):
+            raise Error("extend a finished program with program propose")
+        return
     if (state.phase not in {"define", "roadmap"} or state.status != "active"
             or state.milestone or state.archive or not state.branch
             or state.branch != ps._current_branch(repo)):
@@ -367,27 +414,44 @@ def propose(repo, brief):
     for name in ("CHARTER.md", "SYNTHESIS.md"):
         if not ps._read_real_file(project / name, name).strip():
             raise Error(f"missing program input: {name}")
-    target = project / "ROADMAP.md"
-    original = check_handoffs._head_file(repo, ".project/ROADMAP.md")
     if original:
-        if roadmap.select_lookahead(original)["status"] != "complete":
+        if not terminal:
             raise Error("program still has work, request a boundary re-slice")
     elif state.phase != "roadmap":
         raise Error("approve a charter, research and decisions before a first roadmap")
-    appendix = ps._read_real_file(brief, "brief").strip() + "\n"
+    if candidate is None:
+        appendix = ps._read_real_file(brief, "brief").strip() + "\n"
+        prefix = original or "# Roadmap\n\n## Milestones\n\n"
+        candidate = prefix + ("" if prefix.endswith("\n") else "\n") + appendix
+    else:
+        if not candidate.startswith(original):
+            raise Error("program extension must preserve roadmap and archive history")
+        appendix = candidate[len(original):].lstrip("\n")
     entries = roadmap.roadmap_blocks(appendix)
     if not entries or entries[0]["start"] or "gsd-path/" + entries[0]["id"] != state.branch:
         raise Error("first brief heading must match the next bound milestone ID")
+    if selected and entries[0]["title"] != selected:
+        raise Error("approve the first pending milestone on the bound branch")
     for entry in entries:
-        if any(entry["fields"][key][1] != value for key, value in
+        if any(entry["fields"].get(key, (None, None))[1] != value for key, value in
                (("Status", "pending"), ("Archive", "null"), ("Integrated", "null"))):
             raise Error("only pending entries with null archive and integration may be proposed")
-    candidate = (original or "# Roadmap\n\n## Milestones\n") + "\n" + appendix
     roadmap.strict_sections(candidate)
     try:
-        check_handoffs.validate_roadmap(repo, candidate=candidate)
+        validated = check_handoffs.validate_roadmap(repo, candidate=candidate)["milestones"]
     except check_handoffs.HandoffError as error:
         raise Error(str(error)) from error
+    if validated != [block["id"] for block in roadmap.roadmap_blocks(candidate)]:
+        raise Error("all milestones must be validated in one Milestones section")
+    if roadmap.select_lookahead(candidate).get("branch") != state.branch:
+        raise Error("first pending milestone must be dependency-ready")
+    return original, candidate, entries
+
+
+def propose(repo, brief):
+    state = ps.load_state(repo)[0]
+    target = repo / ".project/ROADMAP.md"
+    original, candidate, entries = validate_proposal(repo, state, brief=brief)
     if target.exists() and ps._read_real_file(target, "ROADMAP.md") not in (original, candidate):
         raise Error("preserve the existing roadmap draft before proposing another")
     if state.phase == "define":
