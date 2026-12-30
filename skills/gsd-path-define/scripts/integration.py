@@ -2105,7 +2105,7 @@ def abandon_integration(repo: Path, slug: str, finding: str, kind: str = "check"
         if resolved.returncode != 0 or resolved.stdout.strip() != journal["expected_head"]:
             raise ArchiveError("abandon-integration journal expected HEAD no longer resolves")
     with archive_milestone.discussion_lock(active_root):
-        if kind == "review" and journal is None and journal_path.exists():
+        if journal is None and journal_path.exists():
             raise ArchiveError("abandon-integration journal appeared while waiting. Retry the original command.")
         context = abandon_integration_rollback(
             project, active_root, requested_slug, cleaned, journal_path, journal, kind
@@ -2243,15 +2243,15 @@ def abandon_integration_rollback(
     pull = require_unmerged_pull(repository, branch, ship_commit, state.default_branch, journal, kind)
     tag_ref = f"refs/tags/milestone/{archive_name}"
     default_ref = f"refs/heads/{state.default_branch}"
-    published = live_remote_refs(project, [bound_ref, tag_ref, default_ref] if kind == "review" else [bound_ref, tag_ref])
-    if published[tag_ref] is not None:
-        raise ArchiveError(
-            f"milestone tag {tag_ref} already exists on origin; "
-            "a tagged milestone is integrated and cannot be abandoned"
-        )
+    fetched_default = optional_ref(project, remote_default)
+    def require_unlanded(refs: Mapping[str, Optional[str]]) -> None:
+        if refs[tag_ref] is not None:
+            raise ArchiveError(f"milestone tag {tag_ref} already exists on origin; a tagged milestone is integrated and cannot be abandoned")
+        if refs[default_ref] != fetched_default:
+            raise ArchiveError("The default branch changed during abandon-integration. Retry to check for a landing.")
+    published = live_remote_refs(project, [bound_ref, tag_ref, default_ref])
+    require_unlanded(published)
     if kind == "review":
-        if published[default_ref] != optional_ref(project, remote_default):
-            raise ArchiveError("The default branch changed during review recovery. Retry to check for a landing.")
         for tip in (published[bound_ref], pull["head"]["sha"]):
             if tip is not None and tip != ship_commit:
                 raise ArchiveError(
@@ -2286,7 +2286,7 @@ def abandon_integration_rollback(
         archive_milestone.require_git_success(
             merged, "inspect ship ancestry on the remote default"
         )
-    if kind == "review" and archive_milestone.require_git_success(
+    if archive_milestone.require_git_success(
         run_git(project, "ls-tree", remote_default, "--", f"{configured}/MANIFEST.md"),
         "inspect the milestone archive on the remote default"):
         raise ArchiveError(f"{remote_default} already holds {configured}/MANIFEST.md. "
@@ -2323,6 +2323,7 @@ def abandon_integration_rollback(
     # --- Journaled mutations; every step is idempotent across a rerun.
     if pull["state"] == "open":
         close_pull_request(repository, pull)
+        require_unlanded(live_remote_refs(project, [tag_ref, default_ref]))
 
     if published[bound_ref] is not None:
         # Delete under the exact lease just observed; a racing push that moves
@@ -2338,8 +2339,10 @@ def abandon_integration_rollback(
             ),
             "delete the published bound branch under its observed lease",
         )
-        if live_remote_refs(project, [bound_ref])[bound_ref] is not None:
+        after = live_remote_refs(project, [bound_ref, tag_ref, default_ref])
+        if after[bound_ref] is not None:
             raise ArchiveError(f"origin/{branch} still exists after deletion")
+        require_unlanded(after)
     tracking_ref = f"refs/remotes/origin/{branch}"
     if optional_ref(project, tracking_ref) is not None:
         archive_milestone.require_git_success(

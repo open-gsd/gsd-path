@@ -464,8 +464,9 @@ The persisted `STATE.archive` field is the transaction identity.
      `python3 <absolute archive_milestone.py> abandon-integration --repo <root> --slug <STATE.milestone> --finding "<one verbatim line of the failing check output>"`.
      For requested changes or an unmerged closure, get approval to run the same
      command with `--kind review` and give the reason in one line via `--finding`.
-     The result and gap record the PR URL and ship SHA. A landed MANIFEST.md
-     blocks review recovery and points to `integrate --adopt-landed`.
+     The review result and gap record the PR URL and ship SHA. For either kind,
+     an archive MANIFEST.md on the default branch blocks rollback and points
+     to `integrate --adopt-landed`.
      The helper journals the rollback, closes an open PR, deletes the remote
      branch under lease if still present at the ship commit, rewinds the local
      bound branch to the reviewed pre-ship commit, restores the archived
@@ -477,7 +478,9 @@ The persisted `STATE.archive` field is the transaction identity.
      the rollback uncommitted for the patch-plan checkpoint exactly like
      final-review outputs. The router then routes `ship/blocked` to plan
      patch mode. Save moved heads first. Fix, re-run the final gate and ship
-     in a new PR. A merged PR, an
+     in a new PR. After closing the PR and after deleting the branch, the
+     helper stops before the next step if the default branch moved or a
+     milestone tag appeared. At entry, a merged PR, an
      existing milestone tag, a moved PR head, a moved bound branch, a ship
      commit already on the remote default, or a published ref that vanished
      while the pull request is still open blocks with no mutation, as does a

@@ -4619,6 +4619,89 @@ Carried forward: 1 DOCS-AUDIT ruling(s)
             journal.read_bytes() if journal.exists() else None,
         )
 
+    def test_abandon_integration_guard_refuses_squashed_check_with_or_without_kind(self):
+        for flags in ([], ["--kind", "check"]):
+            with self.subTest(flags=flags), self.published_review() as (repo, remote, ship, pull, gh):
+                squash = self.git(repo, "commit-tree", ship + "^{tree}", "-p", "main", "-m", "squash")
+                self.assertEqual(squash.returncode, 0, squash.stderr)
+                push = self.git(repo, "push", "origin", squash.stdout.strip() + ":refs/heads/main")
+                self.assertEqual(push.returncode, 0, push.stderr)
+                self.assertEqual(self.git(remote, "merge-base", "--is-ancestor", ship, "main").returncode, 1)
+                before = self.abandon_snapshot(repo, remote)
+                error = io.StringIO()
+                with contextlib.redirect_stderr(error), contextlib.redirect_stdout(io.StringIO()):
+                    code = archive_milestone.main([
+                        "abandon-integration", "--repo", str(repo), "--slug", "demo",
+                        *flags, "--finding", "CI failed",
+                    ])
+                self.assertEqual(code, 1)
+                self.assertIn("integrate --adopt-landed", error.getvalue())
+                self.assertEqual(self.abandon_snapshot(repo, remote), before)
+                self.assertFalse(any("PATCH" in call.args for call in gh.call_args_list))
+
+    def test_abandon_integration_guard_rechecks_landings_after_close_and_delete(self):
+        bound = "refs/heads/gsd-path/M001"
+        for after in ("close", "delete"):
+            for ref, message in (("refs/heads/main", "default branch changed"),
+                                 ("refs/tags/milestone/001-demo", "already exists on origin")):
+                with self.subTest(after=after, ref=ref), self.published_review() as (repo, remote, ship, pull, gh):
+                    before = self.abandon_snapshot(repo, remote)
+                    close, git = integration.close_pull_request, integration.run_git
+
+                    def land():
+                        update = self.git(remote, "update-ref", ref, ship)
+                        self.assertEqual(update.returncode, 0, update.stderr)
+
+                    def close_pull(*args):
+                        closed = close(*args)
+                        if after == "close":
+                            land()
+                        return closed
+
+                    def run_git(project, *args, **kwargs):
+                        result = git(project, *args, **kwargs)
+                        if after == "delete" and args[0] == "push" and "--delete" in args:
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            land()
+                        return result
+
+                    with mock.patch.object(integration, "close_pull_request", close_pull), mock.patch.object(
+                        integration, "run_git", run_git
+                    ), self.assertRaisesRegex(archive_milestone.ArchiveError, message):
+                        integration.abandon_integration(repo, "demo", "Fix this", kind="review")
+                    self.assertEqual(self.git(remote, "rev-parse", ref).stdout.strip(), ship)
+                    live = self.git(remote, "rev-parse", "--verify", "-q", bound)
+                    self.assertEqual(live.stdout.strip(), ship if after == "close" else "")
+                    stopped = self.abandon_snapshot(repo, remote)
+                    self.assertEqual(stopped[1:4], before[1:4])
+                    self.assertEqual(json.loads(stopped[-1])["finding"], "Fix this")
+
+    def test_abandon_integration_guard_waiting_check_preserves_review_journal(self):
+        with self.published_review() as (repo, remote, ship, pull, gh):
+            lock = archive_milestone.discussion_lock
+            journal = integration.abandon_integration_journal_path(repo)
+            before = self.abandon_snapshot(repo, remote)
+            original = None
+
+            @contextlib.contextmanager
+            def after_interrupted_review(root):
+                nonlocal original
+                with mock.patch.object(archive_milestone, "discussion_lock", lock), mock.patch.object(
+                    integration, "close_pull_request", side_effect=OSError("before close"),
+                ), self.assertRaisesRegex(OSError, "before close"):
+                    integration.abandon_integration(repo, "demo", "First review", kind="review")
+                original = journal.read_bytes()
+                with lock(root):
+                    yield
+
+            with mock.patch.object(archive_milestone, "discussion_lock", after_interrupted_review):
+                with self.assertRaisesRegex(archive_milestone.ArchiveError, "journal appeared"):
+                    self.abandon_integration(repo, "CI failed")
+            self.assertEqual(journal.read_bytes(), original)
+            self.assertEqual(json.loads(original)["finding"], "First review")
+            self.assertEqual(self.abandon_snapshot(repo, remote)[:-1], before[:-1])
+            self.assertFalse(any("PATCH" in call.args for call in gh.call_args_list))
+
     def test_abandon_review_records_the_review_and_routes_to_patch_planning(self):
         with self.published_review() as (repo, remote, ship, pull, gh):
             finding = "Replace <div> with <button>."
