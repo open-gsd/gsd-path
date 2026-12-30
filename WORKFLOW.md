@@ -107,8 +107,9 @@ or archive number. When `integrated` is true, the proof includes `ship`,
 `landing`, `base`, and `mode`.
 
 After inspection, Define runs in `program-extension` mode with no milestone
-assigned. The owner may append verbatim rulings as bullets under
-`## Corrections` in `CHARTER.md`. Run `check_handoffs.py charter-correction
+assigned. The owner may append verbatim rulings under `## Corrections` in
+`CHARTER.md`. Start each ruling with a hyphen and a space.
+Run `check_handoffs.py charter-correction
 --repo "$checkout"` before entering Roadmap in `extension` mode.
 
 At `program propose` and roadmap approval, Path checks finished program history
@@ -128,8 +129,8 @@ in both the roadmap and archives). The first entry can depend only on shipped
 milestones. Leave status pending and Archive and Integrated null.
 
 Run `pipeline_state.py program propose --repo "$checkout" --brief "$absolute_file"`.
-For an extension, add `--landing "$landing_sha"` using the verified `landing`
-value to fill `Integrated: null` on the last shipped entry. Path requires a
+To fill `Integrated: null` on the last shipped entry during an extension,
+add `--landing "$landing_sha"` using the verified `landing` value. Path requires a
 full 40-character lowercase hexadecimal commit SHA reachable from the fetched
 default branch. Omit the flag for a first roadmap after conversion. Review
 the proposal and use the existing [roadmap approval gate](#phase-35--roadmap-gsd-path-roadmap).
@@ -340,7 +341,8 @@ was asked.
 **Input:** a raw idea — or, brownfield, the inspection artifacts. **Output:**
 `.project/intent/INTENT.md`; program mode instead writes `.project/CHARTER.md`
 and defers INTENT.md to per-milestone derivation (milestone mode, `Lane:
-milestone`).
+milestone`). For a [finished program extension](#more-work-after-shipping),
+Define reviews the existing charter and defers INTENT.md until roadmap approval.
 
 Brownfield mode inverts the opening: present ground truth first, then
 interview only on deltas — this milestone's goal, what must change, what
