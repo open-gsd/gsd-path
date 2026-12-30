@@ -462,14 +462,12 @@ The persisted `STATE.archive` field is the transaction identity.
      back before anything is merged or tagged (#457): when the user rules the
      failing check must be fixed rather than merged, run
      `python3 <absolute archive_milestone.py> abandon-integration --repo <root> --slug <STATE.milestone> --finding "<one verbatim line of the failing check output>"`.
-     For requested changes or an unmerged closure, get user approval and run
-     `python3 <absolute archive_milestone.py> abandon-integration --repo <root> --slug <STATE.milestone> --kind review --finding "<one line of requested changes or the reason for closing>"`.
+     For requested changes or an unmerged closure, get approval to run the same
+     command with `--kind review` and give the reason in one line via `--finding`.
      The result and gap record the PR URL and ship SHA. A landed MANIFEST.md
      blocks review recovery and points to `integrate --adopt-landed`.
-     Both routes require an unmerged PR at the ship commit, no milestone tag
-     on origin and no ship commit on the remote default. The helper journals
-     the transaction, closes an open PR, deletes the bound branch under lease
-     (it may already be gone for a closed review PR), rewinds the local
+     The helper journals the rollback, closes an open PR, deletes the remote
+     branch under lease if still present at the ship commit, rewinds the local
      bound branch to the reviewed pre-ship commit, restores the archived
      milestone to its active `.project/` paths, and moves STATE
      `shipped/done` to `ship/blocked` with event `published integration
@@ -501,8 +499,7 @@ The persisted `STATE.archive` field is the transaction identity.
      landing passes the proof below. Any other
      commit after the ship commit blocks, and the message names its files. A
      closed unmerged PR, squash, merge queue, duplicate PR, or non-GitHub.com
-     origin blocks integration. Use `abandon-integration --kind review`
-     directly on a closed PR to make changes. The remote bound
+     origin blocks integration. Review recovery also works after closure and branch deletion. The remote bound
      branch may be absent after a valid merge because GitHub may auto-delete it.
    - `external-landing` is for an origin where Path cannot open the review
      itself, such as GitLab, Gitea, or GitHub Enterprise Server. It needs no

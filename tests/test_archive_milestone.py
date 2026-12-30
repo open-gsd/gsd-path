@@ -4692,6 +4692,26 @@ Carried forward: 1 DOCS-AUDIT ruling(s)
             self.assertEqual(self.abandon_snapshot(repo, remote), before)
             self.assertFalse(any("PATCH" in call.args for call in gh.call_args_list))
 
+    def test_abandon_review_refuses_default_advance_during_pull_lookup(self):
+        with self.published_review(closed=True) as (repo, remote, ship, pull, gh):
+            squash = self.git(repo, "commit-tree", ship + "^{tree}", "-p", "main", "-m", "squash")
+            self.assertEqual(squash.returncode, 0, squash.stderr)
+            push = self.git(repo, "push", "origin", squash.stdout.strip() + ":refs/heads/staged")
+            self.assertEqual(push.returncode, 0, push.stderr)
+            lookup = integration.find_pull_request
+
+            def land_during_lookup(*args, **kwargs):
+                landed = self.git(remote, "update-ref", "refs/heads/main", squash.stdout.strip())
+                self.assertEqual(landed.returncode, 0, landed.stderr)
+                return lookup(*args, **kwargs)
+
+            with mock.patch.object(integration, "find_pull_request", land_during_lookup):
+                with self.assertRaisesRegex(archive_milestone.ArchiveError, "default branch changed"):
+                    integration.abandon_integration(repo, "demo", "Closed", kind="review")
+            self.assertEqual(self.git(remote, "rev-parse", "gsd-path/M001").stdout.strip(), ship)
+            self.assertEqual(self.git(repo, "rev-parse", "HEAD").stdout.strip(), ship)
+            self.assertFalse(integration.abandon_integration_journal_path(repo).exists())
+
     def test_abandon_review_refuses_moved_head_and_names_both_commands(self):
         with self.published_review() as (repo, remote, ship, pull, gh):
             fix = self.git(repo, "commit-tree", ship + "^{tree}", "-p", ship, "-m", "fix")

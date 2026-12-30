@@ -2240,17 +2240,18 @@ def abandon_integration_rollback(
         )
     require_github_authentication()
     repository = github_repository(project)
-    pull = require_unmerged_pull(
-        repository, branch, ship_commit, state.default_branch, journal, kind
-    )
+    pull = require_unmerged_pull(repository, branch, ship_commit, state.default_branch, journal, kind)
     tag_ref = f"refs/tags/milestone/{archive_name}"
-    published = live_remote_refs(project, [bound_ref, tag_ref])
+    default_ref = f"refs/heads/{state.default_branch}"
+    published = live_remote_refs(project, [bound_ref, tag_ref, default_ref] if kind == "review" else [bound_ref, tag_ref])
     if published[tag_ref] is not None:
         raise ArchiveError(
             f"milestone tag {tag_ref} already exists on origin; "
             "a tagged milestone is integrated and cannot be abandoned"
         )
     if kind == "review":
+        if published[default_ref] != optional_ref(project, remote_default):
+            raise ArchiveError("The default branch changed during review recovery. Retry to check for a landing.")
         for tip in (published[bound_ref], pull["head"]["sha"]):
             if tip is not None and tip != ship_commit:
                 raise ArchiveError(
