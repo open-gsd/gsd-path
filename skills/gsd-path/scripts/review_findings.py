@@ -144,11 +144,12 @@ def stale_repairs(repo: Path, repairs: set[str], head: str) -> set[str]:
     try:
         state = _read(repo / DEFAULT_PROJECT_DIR / "STATE.md", "STATE.md")
         bases = set()
-        for _, event in recovery._events(state):
-            event = event.lstrip()
-            if not event.startswith(recovery.MARKER.rstrip()):
+        committed = _common._git_value(repo, "show", f"{head}:{DEFAULT_PROJECT_DIR}/STATE.md") or ""
+        for line in (state + "\n" + committed).splitlines():
+            if not re.search(r"(?i)\bbuild\s+recovery\b", line):
                 continue
-            record = recovery._record(event)
+            event = re.fullmatch(r"(?:[^—]*—[ \t]+){1,2}(build recovery: .+)", line)
+            record = recovery._record(event[1] if event else "")
             if not isinstance(record["branch"], str) or not record["branch"].strip():
                 raise ReviewFindingsError("Invalid build recovery branch in STATE.md")
             bases.add(record["base"])
@@ -161,6 +162,34 @@ def stale_repairs(repo: Path, repairs: set[str], head: str) -> set[str]:
             and not _common._git_value(repo, "log", "-1", "--no-renames", "--diff-filter=AD", f"{base}..{head}", "--", task)}
 
 
+def _blocked_pair(lenses, tasks, wave, cycle):
+    blocked = False
+    for lens, path in lenses.items():
+        text = _strip_comments(_read(path, lens))
+        parsed = parse_lens(text, lens, tasks)
+        verdict = parsed["verdict"]
+        headers = (("# Review — wave", f"{wave}, cycle {cycle}"), ("Cycle:", str(cycle)),
+                   ("Depth:", "deep"), ("Lens:", lens), ("Wave verdict:", verdict))
+        if any(re.findall(rf"(?m)^{label}(.*)$", text) != [" " + value] for label, value in headers):
+            return False
+        if parsed["problems"] or bool(parsed["findings"]) != (verdict == "blocked"):
+            return False
+        blocked |= verdict == "blocked"
+    return blocked
+
+
+def _matching_fix(path, tasks, wave, cycle):
+    prefix, fields, body = _read(path, "repair").split("---", 2)
+    waves = re.findall(r"(?m)^wave:[ \t]*(\d+)[ \t]*$", fields)
+    if prefix or len(waves) != 1 or int(waves[0]) <= wave or _section(body, "Review findings") is None:
+        return False
+    if re.search(r"(?m)^status:\s*withdrawn\b", fields) or (
+            re.search(r"(?m)^deps:", fields) and tasks.keys().isdisjoint(_frontmatter_list(fields, "deps"))):
+        return False
+    refs = re.findall(r"(?i)\bwave\s+(\d+)\s+cycle\s+(\d+)\b", body)
+    return not refs or (str(wave), str(cycle)) in refs
+
+
 def cycle_depth(repo: Path, project: Path, plan_text: str, wave: int, cycle: int, *, depth: Optional[str] = None, head="HEAD") -> str:
     depth = depth or wave_depth(plan_text, wave)
     if (depth == "deep" and cycle > 1 and "fix_review_depth" in plan_text
@@ -170,7 +199,14 @@ def cycle_depth(repo: Path, project: Path, plan_text: str, wave: int, cycle: int
             if all(path.is_file() and not path.is_symlink() for path in lenses.values()):
                 fixes = (project / "tasks").glob(f"T[0-9][0-9][0-9]-fix-wave-{wave}-cycle-{earlier}.md")
                 active = Path(DEFAULT_PROJECT_DIR) if project.parent.name == "archive" else project.relative_to(repo)
-                paths = {(active / "tasks" / p.name).as_posix() for p in fixes if p.is_file() and not p.is_symlink()}
+                try:
+                    tasks = load_wave_tasks(project, wave, skip_fixes=True)
+                    if not _blocked_pair(lenses, tasks, wave, earlier):
+                        continue
+                    paths = {(active / "tasks" / p.name).as_posix() for p in fixes
+                             if p.is_file() and not p.is_symlink() and _matching_fix(p, tasks, wave, earlier)}
+                except (ReviewFindingsError, ValueError):
+                    continue
                 if paths - stale_repairs(repo, paths, head):
                     return "full"
     return depth
@@ -226,14 +262,14 @@ def _bullets(section: Optional[str]) -> List[str]:
     ]
 
 
-def load_wave_tasks(project: Path, wave: int) -> Dict[str, dict]:
+def load_wave_tasks(project: Path, wave: int, skip_fixes=False) -> Dict[str, dict]:
     tasks_dir = project / "tasks"
     if not tasks_dir.is_dir():
         raise ReviewFindingsError(f"tasks directory missing: {tasks_dir}")
     tasks: Dict[str, dict] = {}
     for path in sorted(tasks_dir.iterdir()):
         named = TASK_FILE_NAME.fullmatch(path.name)
-        if not named:
+        if not named or (skip_fixes and path.name.startswith(f"{named['id']}-fix-wave-{wave}-cycle-")):
             continue
         text = _read(path, f"task {path.name}")
         parts = text.split("---", 2)
@@ -492,7 +528,7 @@ def _earlier_lens_locators(repo: Path, project: Path, wave: int, cycle: int, pla
                 continue
             try:
                 parsed = parse_lens(path.read_text(encoding="utf-8"), lens, tasks)
-            except (ReviewFindingsError, OSError):
+            except (ReviewFindingsError, OSError, UnicodeError):
                 continue
             for finding in parsed["findings"]:
                 first_seen.setdefault(finding["locator"], earlier)
@@ -536,7 +572,7 @@ def compute(
     plan_text = _read(plan_path, "PLAN.md")
     config = parse_config(plan_text)
     depth = cycle_depth(repo, project, plan_text, wave, cycle)
-    tasks = load_wave_tasks(project, wave)
+    tasks = load_wave_tasks(project, wave, skip_fixes=config.get("fix_review_depth") == "full")
     structural: List[dict] = [
         {"kind": "helper-failure", "path": None, "detail": item} for item in helper_failures
     ]

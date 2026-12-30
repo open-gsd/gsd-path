@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from tests.test_pipeline_state import run_git
 
@@ -583,6 +584,75 @@ class FixReviewDepthTest(unittest.TestCase):
         for space in ("", " ", "\t"):
             write(fixture.project / "STATE.md", f"## Log\n- today — plan — {space}build recovery: {json.dumps(record)}\n")
             self.assertEqual(fixture.run(2)[1]["depth"], "deep", repr(space))
+
+    def test_lighter_review_requires_two_valid_lenses_and_a_block(self):
+        fixture = self.history()
+        path = fixture.project / "review/wave-1.cycle1.adversarial.md"
+        valid = path.read_text(encoding="utf-8")
+        cases = {
+            "empty": "",
+            "wave": valid.replace("wave 1", "wave 2"),
+            "lens": valid.replace("Lens: adversarial", "Lens: contract"),
+            "cycle": valid.replace("Cycle: 1", "Cycle: 2"),
+            "heading": valid.replace("cycle 1", "cycle 2"),
+            "depth": valid.replace("Depth: deep", "Depth: full"),
+            "duplicate verdict": valid + "\nWave verdict: pass\n",
+            "unknown criterion": valid.replace("Parses CSV rows", "Something else"),
+            "no findings": lens_text(lens="adversarial"),
+            "two passes": lens_text(lens="adversarial", verdict="pass"),
+        }
+        for name, report in cases.items():
+            with self.subTest(name=name):
+                write(path, report)
+                self.assertEqual(review_findings.compute(fixture.root, ".project", 1, 2)["depth"], "deep")
+
+    def test_lighter_review_requires_a_matching_repair(self):
+        fixture = self.history()
+        path = fixture.project / "tasks/T003-fix-wave-1-cycle-1.md"
+        tasks = review_findings.load_wave_tasks(fixture.project, 1)
+        plan = (fixture.project / "plan/PLAN.md").read_text(encoding="utf-8")
+        fix = "---\nwave: 3\nstatus: done\ndeps: [T001]\n---\n# Fix wave 1 cycle 1\n## Review findings\n"
+        cases = {
+            "empty": "",
+            "normal task": fix.replace("## Review findings", "## Log"),
+            "source wave": fix.replace("wave: 3", "wave: 1"),
+            "renamed": fix.replace("wave 1", "wave 2"),
+            "wrong cycle": fix.replace("cycle 1", "cycle 2"),
+            "dependencies": fix.replace("T001", "T004"),
+            "withdrawn": fix.replace("done", "withdrawn"),
+        }
+        for name, evidence in cases.items():
+            with self.subTest(name=name):
+                write(path, evidence)
+                if evidence:
+                    self.assertEqual(review_findings.compute(fixture.root, ".project", 1, 2)["depth"], "deep")
+                    continue
+                # Isolate the empty repair from the source task loader's frontmatter check.
+                with patch.object(review_findings, "load_wave_tasks", return_value=tasks):
+                    self.assertEqual(review_findings.cycle_depth(fixture.root, fixture.project, plan, 1, 2), "deep")
+
+    def test_recovery_marker_variants_cannot_hide_a_retained_repair(self):
+        fixture, record = self.retained_repair()
+        state = fixture.project / "STATE.md"
+        marker = "build recovery: " + json.dumps(record)
+        write(state, f"## Log\n- today — plan —\t{marker}\n")
+        with self.subTest(line="tab"):
+            self.assertEqual(fixture.run(2)[1]["depth"], "deep")
+        for line in (f"- today - plan - {marker}", marker, f"- today — plan — note: {marker}",
+                     "- today — plan — Build Recovery: {}", "- today — plan — build  recovery: {}",
+                     "- today — plan — build recovery"):
+            with self.subTest(line=line), self.assertRaises(review_findings.ReviewFindingsError):
+                write(state, f"## Log\n{line}\n")
+                review_findings.compute(fixture.root, ".project", 1, 2)
+
+    def test_uncommitted_log_deletion_keeps_repair_stale(self):
+        fixture, record = self.retained_repair()
+        state = fixture.project / "STATE.md"
+        write(state, f"## Log\n- today — plan — build recovery: {json.dumps(record)}\n")
+        run_git(fixture.root, "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                "commit", "-qam", "record recovery")
+        write(state, "## Log\n")
+        self.assertEqual(fixture.run(2)[1]["depth"], "deep")
 
     def test_spaced_recovery_rejects_broken_json(self):
         fixture = self.history()
