@@ -353,7 +353,7 @@ def _require_landing(repo, sha, ref):
         raise Error("a finished program only grows: landing SHA is not an ancestor of the fetched default branch")
 
 
-def landed_history(repo, baseline, candidate, *, reslice=False, abandoned=None):
+def landed_history(repo, baseline, candidate, *, reslice=False):
     if __package__:
         from . import check_handoffs
     else:
@@ -364,11 +364,6 @@ def landed_history(repo, baseline, candidate, *, reslice=False, abandoned=None):
     for comparison in ((ref, "HEAD"), ("--cached", ref), (ref,)):
         changed.update(git(repo, "diff", "--name-only", "--no-renames", "-z", *comparison,
                            "--", *kept).split("\0")[:-1])
-    if abandoned and not ps._optional_rev(repo, f"{ref}:{abandoned}"):
-        if (git(repo, "diff", "--name-only", "HEAD", "--", abandoned)
-                or git(repo, "diff", "--cached", "--name-only", "HEAD", "--", abandoned)):
-            raise Error("restore the landed archive and the abandonment checkpoint")
-        changed = {path for path in changed if not path.startswith(abandoned.rstrip("/") + "/")}
     matched = roadmap.shipped_integrated_prefix(landed_roadmap, candidate)
     if matched is None:
         raise Error("restore the ROADMAP.md history that the default branch has landed")
@@ -387,6 +382,31 @@ def landed_history(repo, baseline, candidate, *, reslice=False, abandoned=None):
             f"a finished program only grows: restore the history that the default branch has landed (charter correction: {error})"
         ) from error
     rows = roadmap.roadmap_blocks(appendix)
+    if reslice:
+        for row in rows:
+            if row["fields"].get("Status", (0, ""))[1] != "abandoned":
+                continue
+            archive = row["fields"].get("Archive", (0, ""))[1]
+            slug = roadmap.normalized_slug(row["title"])
+            if archive != f".project/archive/{row['id'][1:]}-{slug}":
+                raise Error("restore the landed archive and the abandonment checkpoint")
+            checkpoint = git(repo, "log", "-1", "--format=%H", "--", archive)
+            if not checkpoint:
+                raise Error("restore the landed archive and the abandonment checkpoint")
+            parent = check_handoffs._commit_file(repo, f"{checkpoint}^", ".project/ROADMAP.md") or ""
+            record = git(repo, "show", f"{checkpoint}:.project/STATE.md")
+            if (not any(event.startswith(f"milestone abandoned: {slug}; archive: {archive};")
+                        for phase, event in ps._build_recovery()._events(record) if phase == "roadmap")
+                    or ps._optional_rev(repo, f"{ref}:{archive}")
+                    or ps._optional_rev(repo, f"{checkpoint}^:{archive}")
+                    or not ps._optional_rev(repo, f"{checkpoint}:{archive}")
+                    or git(repo, "log", "-1", "--format=%s", checkpoint) != f"build: abandon milestone {slug}"
+                    or not any(old["id"] == row["id"] and old["fields"].get("Status", (0, ""))[1] == "active"
+                               for old in roadmap.roadmap_blocks(parent))
+                    or git(repo, "diff", "--name-only", checkpoint, "--", archive)
+                    or git(repo, "diff", "--cached", "--name-only", checkpoint, "--", archive)):
+                raise Error("restore the landed archive and the abandonment checkpoint")
+            changed = {path for path in changed if not path.startswith(archive + "/")}
     allowed = {"pending", "active", "abandoned"} if reslice else {"pending"}
     if (appendix and not filled_prefix.endswith("\n") and not appendix.startswith(("\n", "\r\n"))
             or entry and not roadmap.ROADMAP_HEADING_RE.fullmatch(entry)
@@ -409,7 +429,7 @@ def landed_history(repo, baseline, candidate, *, reslice=False, abandoned=None):
     return appendix, correction
 
 
-def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None, reslice=False, landing=None):
+def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None, reslice=False, landing=None, state_text=None):
     if __package__:
         from . import check_handoffs
     else:
@@ -419,9 +439,8 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
     project = repo / ".project"
     target = project / "ROADMAP.md"
     candidate_text = candidate
-    if candidate_text is None or reslice:
+    if candidate_text is None:
         candidate_text = ps._extension_roadmap(target) if target.exists() else ""
-    abandoned = None
     finished = ps._program_baseline(repo, state, reslice=reslice)
     if reslice:
         committed_map = check_handoffs._head_file(repo, ".project/ROADMAP.md") or ""
@@ -442,24 +461,18 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
         event = abandonment(committed)
         if (state.phase != "roadmap" or prior.phase != "roadmap" or prior.branch != state.branch
                 or state.branch != ps._current_branch(repo) or not block or block["fields"]["Status"][1] != "abandoned"
-                or not event or event != abandonment(ps.load_state(repo)[1])
+                or not event or event != abandonment(state_text)
                 or not event.startswith(f"milestone abandoned: {roadmap.normalized_slug(block['title'])}; archive: ")):
             raise Error("restore landed history and extend a finished program with program propose")
         if not finished:
             return
         abandoned = block["fields"]["Archive"][1]
-        parent = check_handoffs._commit_file(repo, "HEAD^", ".project/ROADMAP.md") or ""
-        if (not any(row["id"] == block["id"] and row["fields"].get("Status", (0, ""))[1] == "active"
-                    for row in roadmap.roadmap_blocks(parent))
-                or git(repo, "log", "-1", "--format=%s") != f"build: abandon milestone {roadmap.normalized_slug(block['title'])}"
-                or not event.startswith(f"milestone abandoned: {roadmap.normalized_slug(block['title'])}; archive: {abandoned};")
-                or not abandoned.startswith(".project/archive/")
-                or ps._optional_rev(repo, f"HEAD^:{abandoned}")
-                or not ps._optional_rev(repo, f"HEAD:{abandoned}")):
+        if (git(repo, "log", "-1", "--format=%s") != f"build: abandon milestone {roadmap.normalized_slug(block['title'])}"
+                or not event.startswith(f"milestone abandoned: {roadmap.normalized_slug(block['title'])}; archive: {abandoned};")):
             raise Error("extend a finished program with program propose")
     if finished:
         baseline, original = finished
-        appendix, _ = landed_history(repo, finished, candidate_text, reslice=reslice, abandoned=abandoned)
+        appendix, _ = landed_history(repo, finished, candidate_text, reslice=reslice)
         if reslice:
             return
     elif candidate is not None:
@@ -500,7 +513,9 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
             raise Error("only pending entries with null archive and integration may be proposed")
     roadmap.strict_sections(candidate)
     try:
-        validated = check_handoffs.validate_roadmap(repo, candidate=candidate, extension_base=original)["milestones"]
+        validated = check_handoffs.validate_roadmap(
+            repo, candidate=candidate, extension_base=original, approval_state=state if selected else None,
+        )["milestones"]
     except check_handoffs.HandoffError as error:
         raise Error(str(error)) from error
     if validated != [block["id"] for block in roadmap.roadmap_blocks(candidate)]:

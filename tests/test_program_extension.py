@@ -509,7 +509,7 @@ class ProgramExtensionFollowupTests(unittest.TestCase):
         project = repo / ".project"
         project.mkdir()
         legacy_charter = "# Charter — demo\n\n## Vision\n\nCore app.\n"
-        (project / "CHARTER.md").write_text(legacy_charter, encoding="utf-8")
+        (project / "CHARTER.md").write_bytes(legacy_charter.encode("utf-8"))
         run_git(repo, "add", ".project/CHARTER.md")
         run_git(repo, "commit", "-q", "-m", "fixture: legacy charter without corrections section")
 
@@ -519,10 +519,9 @@ class ProgramExtensionFollowupTests(unittest.TestCase):
         )
 
         # Adding ## Corrections to a legacy charter succeeds.
-        (project / "CHARTER.md").write_text(
-            legacy_charter + '\n## Corrections\n\n- 2026-12-30: "Add export feature"\n',
-            encoding="utf-8",
-        )
+        charter = project / "CHARTER.md"
+        committed = (legacy_charter + '\n## Corrections\n\n- 2026-12-30: "Add export feature"\n').encode("utf-8")
+        charter.write_bytes(committed)
         self.assertEqual(
             check_handoffs.validate_charter_correction(repo),
             {"phase": "charter-correction", "changed": True, "added": 1},
@@ -530,13 +529,13 @@ class ProgramExtensionFollowupTests(unittest.TestCase):
         run_git(repo, "add", ".project/CHARTER.md")
         run_git(repo, "commit", "-q", "-m", "fixture: charter with first correction")
 
-        charter = project / "CHARTER.md"
-        committed = charter.read_bytes()
         charter.write_bytes(committed.rstrip(b"\r\n") + b"\r")
         with self.assertRaisesRegex(check_handoffs.HandoffError, "carriage return"):
             check_handoffs.validate_charter_correction(repo)
-        charter.write_bytes(committed.replace(b"\n", b"\r\n"))
+        checkout = committed.replace(b"\n", b"\r\n")
+        charter.write_bytes(checkout)
         self.assertFalse(check_handoffs.validate_charter_correction(repo)["changed"])
+        self.assertEqual(charter.read_bytes(), checkout)
 
         for amendment in (
             b"- `<date>`\n",

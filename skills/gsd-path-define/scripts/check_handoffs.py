@@ -251,14 +251,16 @@ def _require_state_one_of(
     root: Path,
     expected: Set[Tuple[str, str]],
     project_dir: str,
-) -> None:
-    values = _require_pipeline(root, project_dir)
+    approval_state=None,
+) -> str:
+    values = _require_pipeline(root, project_dir) if approval_state is None else approval_state.json()
     actual = (values["phase"], values["status"])
     if actual not in expected:
         rendered = ", ".join(f"{phase}/{status}" for phase, status in sorted(expected))
         raise HandoffError(
             f"STATE.md must be one of {rendered}, found {actual[0]}/{actual[1]}"
         )
+    return actual[0]
 
 
 def _line_value(text: str, label: str) -> str:
@@ -2110,17 +2112,18 @@ def _without_roadmap_mutable_fields(block: str) -> str:
 
 def validate_roadmap(
     root: Path, project_dir: str = DEFAULT_PROJECT_DIR, *, candidate: Optional[str] = None,
-    extension_base: Optional[str] = None,
+    extension_base: Optional[str] = None, approval_state=None,
 ) -> Dict[str, object]:
     """Validate roadmap structure and dependency ordering."""
 
     # A milestone-boundary re-slice keeps its entering inspect or define state.
-    _require_state_one_of(
+    phase = _require_state_one_of(
         root,
         {("roadmap", "active"), ("inspect", "active"), ("define", "active")},
         project_dir,
+        approval_state,
     )
-    if _require_pipeline(root, project_dir)["phase"] == "define":
+    if phase == "define":
         if __package__:
             from . import build_recovery
         else:

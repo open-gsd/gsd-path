@@ -99,7 +99,7 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
         run_git(repo, "add", ".project")
         run_git(repo, "commit", "-m", "fixture")
         if phase == "roadmap":
-            (project / "ROADMAP.md").write_text(draft, encoding="utf-8")
+            (project / "ROADMAP.md").write_bytes(draft.encode("utf-8"))
             for status in ("blocked", "active"):
                 pipeline_state.transition_state(repo, pipeline_state.load_state(repo)[0].json(), {"status": status}, "gate " + status)
         return repo, run_git(repo, "rev-parse", "HEAD").stdout.strip()
@@ -155,7 +155,8 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
                 repo, head = self.repo(tmp, phase, "null" if phase == "roadmap" else "second")
                 baseline = repo / ".project/ROADMAP.before-reslice.md"
                 current = repo / ".project/ROADMAP.md"
-                current.write_bytes(current.read_bytes().replace(b"\n", b"\r\n"))
+                checkout = current.read_bytes().replace(b"\n", b"\r\n")
+                current.write_bytes(checkout)
                 promote_lookahead.snapshot_roadmap(current, baseline)
                 completed = subprocess.run([sys.executable, "-B", str(Path(pipeline_state.__file__)),
                     "approve", "--repo", str(repo), "--kind", "roadmap-reslice",
@@ -166,6 +167,8 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
                 self.assertEqual(result["state"]["status"], "active")
                 self.assertEqual(result["state"]["milestone"], "second")
                 self.assertFalse(baseline.exists())
+                expected = checkout.replace(b"Status: pending", b"Status: active", 1) if phase == "roadmap" else checkout
+                self.assertEqual(current.read_bytes(), expected)
                 self.assertIn("Status: active", (repo / ".project/ROADMAP.md").read_text(encoding="utf-8"))
                 self.assertEqual(run_git(repo, "rev-list", "--count", head + "..HEAD").stdout.strip(), "1")
                 self.assertEqual(run_git(repo, "status", "--porcelain").stdout, "")

@@ -323,8 +323,8 @@ def shipped_integrated_prefix(landed: str, candidate: str) -> Optional[tuple[str
 
 def reslice(before: str, candidate: str, phase: str, selected: str, amend_active: bool = False) -> str:
     old_blocks = roadmap_blocks(before)
-    before_lines = before.splitlines(keepends=True)
-    candidate_lines = candidate.splitlines(keepends=True)
+    before_lines = before.replace("\r\n", "\n").splitlines(keepends=True)
+    candidate_lines = candidate.replace("\r\n", "\n").splitlines(keepends=True)
     for block in old_blocks:
         status = block["fields"].get("Status", (-1, ""))[1]
         if status not in {"active", "shipped", "abandoned"}:

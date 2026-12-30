@@ -135,10 +135,12 @@ def _activate_roadmap_milestone(text: str, milestone: str) -> str:
     except roadmap.RoadmapError as error:
         raise PipelineStateError(str(error)) from error
 
-def _check_extension(repo, state, candidate, selected, kind):
+def _check_extension(repo, state_text, candidate, selected, kind):
     try:
         pipeline_state._program().validate_proposal(
-            repo, state, candidate=candidate, selected=selected, reslice=kind == "roadmap-reslice")
+            repo, pipeline_state._state_from_text(state_text), state_text=state_text,
+            candidate=candidate, selected=selected, reslice=kind == "roadmap-reslice",
+        )
     except roadmap.RoadmapError as error:
         raise PipelineStateError(str(error)) from error
 
@@ -506,15 +508,9 @@ def _remove_checkpoint_temporary(path: Path) -> None:
         temporary.unlink()
 
 
-def _read_approval_roadmap(path: Path, kind: str) -> str:
-    if kind == "roadmap":
-        return pipeline_state._extension_roadmap(path)
-    return pipeline_state._read_real_file(path, "ROADMAP.md")
-
-
-def _converge_checkpoint_file(path: Path, before: str, after: str, label: str, kind: str) -> None:
+def _converge_checkpoint_file(path: Path, before: str, after: str, label: str) -> None:
     _remove_checkpoint_temporary(path)
-    current = _read_approval_roadmap(path, kind) if label == "ROADMAP.md" else pipeline_state._read_real_file(path, label)
+    current = pipeline_state._extension_roadmap(path) if label == "ROADMAP.md" else pipeline_state._read_real_file(path, label)
     if current not in {before, after}:
         raise PipelineStateError(f"{label} drifted during checkpoint recovery" + _RESUME_HINT)
     if current != after:
@@ -577,18 +573,24 @@ def _resume_checkpoint_locked(
     head = pipeline_state._run_git(repo, "rev-parse", "HEAD").stdout.strip()
     expected_head = str(transaction["expected_head"])
     if head == expected_head:
+        if roadmap_path is not None:
+            _check_extension(
+                repo, str(transaction["state_before"]), str(transaction["roadmap_before"]),
+                str(transaction["selected_milestone"]),
+                str(transaction["kind"]),
+            )
         _converge_checkpoint_file(
             state_path,
             str(transaction["state_before"]),
             str(transaction["state_after"]),
-            "STATE.md", str(transaction["kind"]),
+            "STATE.md",
         )
         if roadmap_path is not None:
             _converge_checkpoint_file(
                 roadmap_path,
                 str(transaction["roadmap_before"]),
                 str(transaction["roadmap_after"]),
-                "ROADMAP.md", str(transaction["kind"]),
+                "ROADMAP.md",
             )
     else:
         if pipeline_state._worktree_changes(repo):
@@ -596,7 +598,7 @@ def _resume_checkpoint_locked(
         if pipeline_state._read_real_file(state_path, "STATE.md") != transaction["state_after"]:
             raise PipelineStateError("completed checkpoint has the wrong STATE.md")
         if roadmap_path is not None and (
-            _read_approval_roadmap(roadmap_path, str(transaction["kind"]))
+            pipeline_state._extension_roadmap(roadmap_path)
             != transaction["roadmap_after"]
         ):
             raise PipelineStateError("completed checkpoint has the wrong ROADMAP.md")
@@ -848,7 +850,7 @@ def checkpoint_approval(
                 raise PipelineStateError("roadmap approval is legal only on the active track")
             assert selected_milestone is not None
             roadmap_path = project / "ROADMAP.md"
-            roadmap_before = _read_approval_roadmap(roadmap_path, kind)
+            roadmap_before = pipeline_state._extension_roadmap(roadmap_path)
             if kind == "roadmap-reslice":
                 baseline_before = pipeline_state._read_real_file(project / "ROADMAP.before-reslice.md", "re-slice baseline")
             roadmap_after = _reslice_roadmap(
@@ -857,7 +859,7 @@ def checkpoint_approval(
                 roadmap_before,
                 selected_milestone,
             )
-            _check_extension(resolved, state, roadmap_before, selected_milestone, kind)
+            _check_extension(resolved, state_before, roadmap_before, selected_milestone, kind)
 
         state_relative = state_path.relative_to(project).as_posix()
         mutable = {state_relative}
@@ -964,7 +966,7 @@ def defer_approval(
                 raise PipelineStateError("roadmap approval is legal only on the active track")
             assert selected_milestone is not None
             roadmap_path = project / "ROADMAP.md"
-            roadmap_before = _read_approval_roadmap(roadmap_path, kind)
+            roadmap_before = pipeline_state._extension_roadmap(roadmap_path)
             if kind == "roadmap-reslice":
                 baseline = project / "ROADMAP.before-reslice.md"
                 roadmap_after = _reslice_roadmap(
@@ -973,7 +975,7 @@ def defer_approval(
                 )
             else:
                 roadmap_after = _activate_roadmap_milestone(roadmap_before, selected_milestone)
-            _check_extension(resolved, state, roadmap_before, selected_milestone, kind)
+            _check_extension(resolved, state_before, roadmap_before, selected_milestone, kind)
             pipeline_state._atomic_write(roadmap_path, roadmap_after)
         pipeline_state._atomic_write(state_path, state_after)
         if baseline is not None:
