@@ -349,6 +349,28 @@ class ProgramExtensionFollowupTests(unittest.TestCase):
 
         # 5. Illegal CHARTER.md edit outside ## Corrections is refused by charter-correction, transition, and propose.
         charter = repo / ".project" / "CHARTER.md"
+        for required in (charter, repo / ".project/ROADMAP.md"):
+            with self.subTest(missing=required.name):
+                saved = required.read_bytes()
+                required.unlink()
+                try:
+                    self.assertEqual(pipeline_state.route_state(repo)["route"]["mode"], "program-extension")
+                    state = pipeline_state.load_state(repo)[0]
+                    with self.assertRaisesRegex(pipeline_state.PipelineStateError, required.name):
+                        pipeline_state.transition_state(
+                            repo, state.json(), {"phase": "roadmap"}, "program extension roadmap started")
+                    self.assertEqual(pipeline_state.load_state(repo)[0].phase, "define")
+                finally:
+                    required.write_bytes(saved)
+        roadmap_path = repo / ".project/ROADMAP.md"
+        original_map = roadmap_path.read_bytes()
+        roadmap_path.write_bytes(b"# Roadmap\n")
+        with self.assertRaisesRegex(pipeline_state.PipelineStateError, "ROADMAP.md"):
+            pipeline_state.transition_state(
+                repo, pipeline_state.load_state(repo)[0].json(), {"phase": "roadmap"},
+                "program extension roadmap started",
+            )
+        roadmap_path.write_bytes(original_map)
         brief = self.root / "brief.md"
         brief.write_text(
             _roadmap_entry(2, "saved-search", depends="[M001]", status="pending")
@@ -477,6 +499,7 @@ class ProgramExtensionFollowupTests(unittest.TestCase):
         self.assertFalse(check_handoffs.validate_charter_correction(repo)["changed"])
 
         for amendment in (
+            b"- `<date>`\n",
             b"  except for exports\n- New ruling\n",
             b"- New ruling\n  ## Extra\n",
             b"- \n- New ruling\n",

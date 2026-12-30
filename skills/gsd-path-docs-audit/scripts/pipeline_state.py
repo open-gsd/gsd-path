@@ -257,6 +257,8 @@ def _track_root(repo: Path, project_dir: str) -> Path:
 def _read_real_file(path: Path, label: str) -> str:
     if path.is_symlink() or not path.is_file():
         raise PipelineStateError(f"{label} must be a real file: {path}")
+    if path.name in {"ROADMAP.md", "ROADMAP.before-reslice.md"}:
+        return path.read_bytes().decode("utf-8")
     return path.read_text(encoding="utf-8")
 
 
@@ -662,32 +664,60 @@ def _next_skill(route: Mapping[str, object]) -> Optional[str]:
     return None
 
 
-def _terminal_program_extension(
+def _local_program_baseline(repo: Path, state: PipelineState) -> tuple[str, Optional[str]]:
+    shown = _common.run_git(repo, "show", "HEAD:.project/ROADMAP.md")
+    current = shown.stdout if not shown.returncode else None
+    if current and any("gsd-path/" + row["id"] == state.branch
+                       and row["fields"].get("Status", (-1, ""))[1] == "abandoned"
+                       for row in roadmap.roadmap_blocks(current)):
+        return "HEAD", current
+    if state.milestone is not None or (current and roadmap.program_terminal(current)):
+        return "HEAD", current
+    if not current and not _optional_rev(repo, "HEAD"):
+        return "HEAD", current
+    changes = _common.run_git(repo, "log", "--first-parent", "--format=%H", "--", ".project/ROADMAP.md")
+    if changes.returncode:
+        raise PipelineStateError(changes.stderr.strip())
+    for revision in changes.stdout.splitlines()[1:]:
+        prior = _common.run_git(repo, "show", f"{revision}:.project/ROADMAP.md")
+        if prior.returncode:
+            break
+        if roadmap.program_terminal(prior.stdout):
+            return revision, prior.stdout
+    return "HEAD", current
+
+
+def _terminal_program_roadmap(
     resolved: Path,
-    project: Path,
     state: PipelineState,
     lookahead: bool,
-) -> bool:
-    if lookahead or state.milestone is not None:
-        return False
-    charter = project / "CHARTER.md"
-    roadmap_path = project / "ROADMAP.md"
-    if not (
-        charter.is_file()
-        and not charter.is_symlink()
-        and roadmap_path.is_file()
-        and not roadmap_path.is_symlink()
-    ):
-        return False
-    ref_text: Optional[str] = None
-    if _run_git(resolved, "rev-parse", "--verify", "HEAD", check=False).returncode == 0:
-        for rev in (f"refs/remotes/origin/{state.default_branch}", "HEAD"):
-            shown = _run_git(resolved, "show", f"{rev}:.project/ROADMAP.md", check=False)
-            if shown.returncode == 0:
-                ref_text = shown.stdout
-                break
-    text = ref_text if ref_text is not None else _read_real_file(roadmap_path, "ROADMAP.md")
-    return roadmap.program_terminal(text)
+) -> Optional[str]:
+    if lookahead or state.milestone is not None or state.phase not in {"inspect", "define", "roadmap"}:
+        return None
+    ref = f"refs/remotes/origin/{state.default_branch}"
+    shown = _common.run_git(resolved, "show", f"{ref}:.project/ROADMAP.md")
+    if not shown.returncode and roadmap.program_terminal(shown.stdout):
+        return shown.stdout
+    _, committed = _local_program_baseline(resolved, state)
+    return committed if committed and roadmap.program_terminal(committed) else None
+
+
+def next_program_number(resolved: Path, max_roadmap: int) -> int:
+    project = resolved / ".project"
+    max_archive = 0
+    if (project / "archive").is_dir():
+        if __package__:
+            from .archive_milestone import ArchiveError, archive_sequence_entries
+        else:
+            try:
+                from archive_milestone import ArchiveError, archive_sequence_entries
+            except ModuleNotFoundError:  # pragma: no cover - package imports
+                from scripts.archive_milestone import ArchiveError, archive_sequence_entries
+        try:
+            max_archive = max(archive_sequence_entries(resolved), default=0)
+        except ArchiveError as error:
+            raise PipelineStateError(str(error)) from error
+    return max(max_roadmap, max_archive) + 1
 
 
 def program_extension_status(
@@ -723,20 +753,7 @@ def program_extension_status(
     if terminal:
         blocks = roadmap.roadmap_blocks(text)
         max_roadmap = max((int(block["id"][1:]) for block in blocks), default=0)
-        max_archive = 0
-        if (project / "archive").is_dir():
-            if __package__:
-                from .archive_milestone import ArchiveError, archive_sequence_entries
-            else:
-                try:
-                    from archive_milestone import ArchiveError, archive_sequence_entries
-                except ModuleNotFoundError:  # pragma: no cover - package imports
-                    from scripts.archive_milestone import ArchiveError, archive_sequence_entries
-            try:
-                max_archive = max(archive_sequence_entries(resolved), default=0)
-            except ArchiveError as error:
-                raise PipelineStateError(str(error)) from error
-        next_number = max(max_roadmap, max_archive) + 1
+        next_number = next_program_number(resolved, max_roadmap)
         result["next_id"] = f"M{next_number:03d}"
         result["next_branch"] = f"gsd-path/M{next_number:03d}"
     if integrated:
@@ -1663,7 +1680,7 @@ def _route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]
             )
 
     phase, status = state.phase, state.status
-    extension = _terminal_program_extension(resolved, project, state, lookahead)
+    extension = _terminal_program_roadmap(resolved, state, lookahead) is not None
     if phase == "inspect":
         if status == "done" and extension:
             return _route_result(
@@ -2237,7 +2254,7 @@ def transition_state(
         if (project_dir == ".project"
                 and (state.phase, state.status, after.phase, after.status)
                 == ("define", "active", "roadmap", "active")
-                and _terminal_program_extension(resolved, project, state, False)):
+                and (finished := _terminal_program_roadmap(resolved, state, False)) is not None):
             if __package__:
                 from . import check_handoffs
             else:
@@ -2245,6 +2262,11 @@ def transition_state(
                     import check_handoffs
                 except ImportError:  # pragma: no cover - package imports used by tests
                     from scripts import check_handoffs
+            if not _read_real_file(project / "CHARTER.md", "CHARTER.md").strip():
+                raise PipelineStateError("program extension requires CHARTER.md")
+            current = _read_real_file(project / "ROADMAP.md", "ROADMAP.md")
+            if roadmap.shipped_integrated_prefix(finished, current) is None:
+                raise PipelineStateError("program extension must preserve the finished ROADMAP.md")
             ref = f"refs/remotes/origin/{state.default_branch}"
             base_rev = ref if _optional_rev(resolved, f"{ref}:.project/CHARTER.md") else "HEAD"
             try:

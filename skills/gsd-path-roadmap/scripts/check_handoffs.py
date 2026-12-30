@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 if __package__:
-    from .pipeline_state import PipelineStateError, load_state
+    from .pipeline_state import PipelineStateError, load_state, next_program_number
     from . import _common
     from .archive_milestone import (
         ArchiveError, canonical_wave_files, canonical_wave_panel_skip_files,
@@ -25,7 +25,7 @@ if __package__:
     from .discussion_validate import plan_wave_depths
 else:
     try:
-        from pipeline_state import PipelineStateError, load_state
+        from pipeline_state import PipelineStateError, load_state, next_program_number
         import _common
         from archive_milestone import (
             ArchiveError, canonical_wave_files, canonical_wave_panel_skip_files,
@@ -33,7 +33,7 @@ else:
             plan_review_panel_config, validate_panel_skip_receipt)
         from discussion_validate import plan_wave_depths
     except ImportError:  # pragma: no cover - package imports used by tests
-        from scripts.pipeline_state import PipelineStateError, load_state
+        from scripts.pipeline_state import PipelineStateError, load_state, next_program_number
         from scripts import _common
         from scripts.archive_milestone import (
             ArchiveError, canonical_wave_files, canonical_wave_panel_skip_files,
@@ -92,7 +92,7 @@ PLAN_TASK_ROW = re.compile(
     r"\s*(?P<deps>[^|]+?)\s*\|\s*(?P<files>[^|]+?)\s*\|\s*$"
 )
 MILESTONE_HEADING = re.compile(
-    r"(?m)^### (?P<id>M\d{3}) — (?P<slug>\S.*?)\s*$"
+    r"(?m)^### (?P<id>M\d{3,}) — (?P<slug>\S.*?)\s*$"
 )
 SURFACE_HEADING = re.compile(
     r"(?m)^### (?P<surface>\S.*?) — (?P<task>T\d{3})\s*$"
@@ -2071,8 +2071,7 @@ def validate_charter_correction(
     if not rulings or any(not ruling.strip() for ruling in rulings):
         raise HandoffError("CHARTER.md amendment must append nonempty rulings under ## Corrections")
     for ruling in rulings:
-        if re.search(r"<[^>\n]+>", _common.strip_code_spans(ruling)):
-            raise HandoffError("CHARTER.md ## Corrections still contains a placeholder")
+        _reject_placeholder(ruling, "CHARTER.md ## Corrections")
     return {"phase": "charter-correction", "changed": True, "added": len(rulings)}
 
 
@@ -2081,7 +2080,8 @@ def _without_roadmap_mutable_fields(block: str) -> str:
 
 
 def validate_roadmap(
-    root: Path, project_dir: str = DEFAULT_PROJECT_DIR, *, candidate: Optional[str] = None
+    root: Path, project_dir: str = DEFAULT_PROJECT_DIR, *, candidate: Optional[str] = None,
+    extension_base: Optional[str] = None,
 ) -> Dict[str, object]:
     """Validate roadmap structure and dependency ordering."""
 
@@ -2104,7 +2104,7 @@ def validate_roadmap(
         if reopened:
             raise HandoffError("roadmap re-slice is not legal after intent approval")
     relative = f"{project_dir}/ROADMAP.md"
-    text = _read(root, relative) if candidate is None else candidate
+    text = _read(root, relative) if candidate is None else candidate.replace("\r\n", "\n")
     if re.search(r"(?m)^## Wave |^\|\s*Task\s*\||^Files:\s*", text):
         raise HandoffError("ROADMAP.md must not contain waves, tasks, or file lists")
     # A backticked marker mention is text, not a placeholder (#548).
@@ -2114,20 +2114,23 @@ def validate_roadmap(
     blocks = _milestone_blocks(text)
     ids = [milestone for milestone, _, _, _ in blocks]
     previous = _head_file(root, relative)
-    first = 1
-    if previous:
-        first = int(_milestone_blocks(previous)[0][0][1:])
-    elif project_dir == ".project" and (root / ".project/archive").is_dir():
-        # Converting a single-milestone history must never reuse an archive ID.
-        if __package__:
-            from .archive_milestone import archive_sequence_entries
-        else:
-            from archive_milestone import archive_sequence_entries
-        try:
-            first = max(archive_sequence_entries(root), default=0) + 1
-        except ArchiveError as error:
-            raise HandoffError(str(error)) from error
-    expected = [f"M{number:03d}" for number in range(first, first + len(ids))]
+    baseline = extension_base.replace("\r\n", "\n") if extension_base else previous
+    prior = _milestone_blocks(baseline) if baseline else []
+    expected: List[str] = []
+    for key, _, block, _ in prior:
+        if _roadmap_field(block, "Status", key) not in {"shipped", "abandoned"}:
+            first = int(key[1:])
+            break
+        expected.append(key)
+    else:
+        last = max((int(key[1:]) for key in expected), default=0)
+        first = last + 1
+        if project_dir == ".project" and len(ids) > len(expected):
+            try:
+                first = next_program_number(root, last)
+            except PipelineStateError as error:
+                raise HandoffError(str(error)) from error
+    expected.extend(f"M{first + index:03d}" for index in range(len(ids) - len(expected)))
     if ids != expected:
         raise HandoffError("ROADMAP.md milestone ids must be unique, ordered, and contiguous")
 

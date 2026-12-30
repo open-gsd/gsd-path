@@ -362,24 +362,23 @@ def landed_history(repo, state, candidate):
     else:
         import check_handoffs
     ref = f"refs/remotes/origin/{state.default_branch}"
-    landed = [ps._run_git(repo, "show", f"{ref}:.project/{name}.md", check=False) for name in ("ROADMAP", "LESSONS")]
-    if landed[0].returncode or not roadmap.program_terminal(landed[0].stdout):
+    landed = _common.run_git(repo, "show", f"{ref}:.project/ROADMAP.md")
+    if landed.returncode or not roadmap.program_terminal(landed.stdout):
         return None
     kept = [".project/" + name for name in ("SYNTHESIS.md", "MEMBERS.md", "archive")]
     changed = git(repo, "diff", "--name-only", "--no-renames", "-z", ref, "--", *kept).split("\0")[:-1]
-    landed_roadmap = landed[0].stdout
-    old = landed_roadmap.removesuffix("\n").split("\n")
-    new = candidate.split("\n")
-    if new[:len(old)] != old:
-        matched = roadmap.shipped_integrated_prefix(landed_roadmap, candidate)
-        if matched is None:
-            raise Error("a finished program only grows: restore the history that the default branch has landed")
-        filled_prefix, filled_sha = matched
-        if filled_sha is not None and not _is_landed_ancestor(repo, filled_sha, ref):
-            raise Error("a finished program only grows: landing SHA is not an ancestor of the fetched default branch")
-        old = filled_prefix.removesuffix("\n").split("\n")
-    added, entry = new[len(old):], next(filter(None, new[len(old):]), None)
-    lessons, settled = ps._optional_real_file(repo / ".project/LESSONS.md", "LESSONS.md") or "", landed[1].stdout
+    landed_roadmap = landed.stdout
+    matched = roadmap.shipped_integrated_prefix(landed_roadmap, candidate)
+    if matched is None:
+        raise Error("a finished program only grows: restore the history that the default branch has landed")
+    filled_prefix, filled_sha = matched
+    if filled_sha is not None and not _is_landed_ancestor(repo, filled_sha, ref):
+        raise Error("a finished program only grows: landing SHA is not an ancestor of the fetched default branch")
+    appendix = candidate[len(filled_prefix):]
+    added = appendix.splitlines()
+    entry = next(filter(None, added), None)
+    lessons = ps._optional_real_file(repo / ".project/LESSONS.md", "LESSONS.md") or ""
+    settled = ps._run_git(repo, "show", f"{ref}:.project/LESSONS.md", check=False).stdout
     if ps._optional_rev(repo, f"{ref}:.project/CHARTER.md"):
         try:
             check_handoffs.validate_charter_correction(repo, base_rev=ref)
@@ -387,7 +386,8 @@ def landed_history(repo, state, candidate):
             raise Error(
                 f"a finished program only grows: restore the history that the default branch has landed ({error})"
             ) from error
-    if (new[:len(old)] != old or entry and not roadmap.ROADMAP_HEADING_RE.fullmatch(entry)
+    if (appendix and not filled_prefix.endswith("\n") and not appendix.startswith("\n")
+            or entry and not roadmap.ROADMAP_HEADING_RE.fullmatch(entry)
             or "## Milestones" in map(str.rstrip, added)
             or any(row["fields"].get("Status", (0, ""))[1] == "shipped" for row in roadmap.roadmap_blocks("\n".join(added)))
             or lessons != settled and (not lessons.startswith(base := settled.rstrip())  # Abandon strips the end.
@@ -410,7 +410,10 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
     project = repo / ".project"
     history = landed_history(repo, state, candidate if candidate is not None else
                              ps._optional_real_file(project / "ROADMAP.md", "ROADMAP.md") or "")
-    original = check_handoffs._head_file(repo, ".project/ROADMAP.md") if reslice or history is None else history
+    if history is None or reslice:
+        baseline, original = ps._local_program_baseline(repo, state)
+    else:
+        baseline, original = f"refs/remotes/origin/{state.default_branch}", history
     terminal = original and roadmap.program_terminal(original)
     if candidate is not None and not terminal:
         return
@@ -442,10 +445,9 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
     for name in ("CHARTER.md", "SYNTHESIS.md"):
         if not ps._read_real_file(project / name, name).strip():
             raise Error(f"missing program input: {name}")
-    ref = f"refs/remotes/origin/{state.default_branch}"
-    if terminal and history is None:
+    if history is None and terminal:
         try:
-            check_handoffs.validate_charter_correction(repo, base_rev="HEAD")
+            check_handoffs.validate_charter_correction(repo, base_rev=baseline)
         except check_handoffs.HandoffError as error:
             raise Error(str(error)) from error
     if original:
@@ -458,7 +460,7 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
         if history is None:
             raise Error("landing SHA requires a finished roadmap on the fetched default branch")
         base_prefix = roadmap.fill_shipped_integrated(original, landing)
-        if not _is_landed_ancestor(repo, landing, ref):
+        if not _is_landed_ancestor(repo, landing, baseline):
             raise Error("landing SHA is not an ancestor of the fetched default branch")
     if candidate is None:
         appendix = ps._read_real_file(brief, "brief").strip() + "\n"
@@ -483,7 +485,7 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
             raise Error("only pending entries with null archive and integration may be proposed")
     roadmap.strict_sections(candidate)
     try:
-        validated = check_handoffs.validate_roadmap(repo, candidate=candidate)["milestones"]
+        validated = check_handoffs.validate_roadmap(repo, candidate=candidate, extension_base=original)["milestones"]
     except check_handoffs.HandoffError as error:
         raise Error(str(error)) from error
     if validated != [block["id"] for block in roadmap.roadmap_blocks(candidate)]:
