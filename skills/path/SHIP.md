@@ -462,12 +462,13 @@ The persisted `STATE.archive` field is the transaction identity.
      back before anything is merged or tagged (#457): when the user rules the
      failing check must be fixed rather than merged, run
      `python3 <absolute archive_milestone.py> abandon-integration --repo <root> --slug <STATE.milestone> --finding "<one verbatim line of the failing check output>"`.
-     The helper first proves the milestone is still safely reversible — the
-     PR exists, is open and unmerged with its head still the ship commit, no
-     `milestone/<NNN>-<slug>` tag exists on origin, the published bound
-     branch is still exactly at the ship commit, and the ship commit is not
-     on the remote default — then it journals the transaction, closes the PR
-     without merging, deletes the published bound branch, rewinds the local
+     For requested changes or an unmerged closure, get approval to run the same
+     command with `--kind review` and give the reason in one line via `--finding`.
+     The review result and gap record the PR URL and ship SHA. For either kind,
+     an archive MANIFEST.md on the default branch blocks rollback and points
+     to `integrate --adopt-landed`.
+     The helper journals the rollback, closes an open PR, deletes the remote
+     branch under lease if still present at the ship commit, rewinds the local
      bound branch to the reviewed pre-ship commit, restores the archived
      milestone to its active `.project/` paths, and moves STATE
      `shipped/done` to `ship/blocked` with event `published integration
@@ -476,8 +477,10 @@ The persisted `STATE.archive` field is the transaction identity.
      `.project/review/PATCH-FINDINGS.md` from the `--finding` text, leaving
      the rollback uncommitted for the patch-plan checkpoint exactly like
      final-review outputs. The router then routes `ship/blocked` to plan
-     patch mode through the existing PATCH-FINDINGS path: fix the failing
-     check, re-run the final gate, and re-ship the milestone. A merged PR, an
+     patch mode. Save moved heads first. Fix, re-run the final gate and ship
+     in a new PR. After closing the PR and after deleting the branch, the
+     helper stops before the next step if the default branch moved or a
+     milestone tag appeared. At entry, a merged PR, an
      existing milestone tag, a moved PR head, a moved bound branch, a ship
      commit already on the remote default, or a published ref that vanished
      while the pull request is still open blocks with no mutation, as does a
@@ -499,8 +502,7 @@ The persisted `STATE.archive` field is the transaction identity.
      landing passes the proof below. Any other
      commit after the ship commit blocks, and the message names its files. A
      closed unmerged PR, squash, merge queue, duplicate PR, or non-GitHub.com
-     origin blocks. Reopen a closed PR to merge it or to run
-     `abandon-integration`. The remote bound
+     origin blocks integration. Review recovery also works after closure and branch deletion. The remote bound
      branch may be absent after a valid merge because GitHub may auto-delete it.
    - `external-landing` is for an origin where Path cannot open the review
      itself, such as GitLab, Gitea, or GitHub Enterprise Server. It needs no
@@ -589,9 +591,8 @@ The persisted `STATE.archive` field is the transaction identity.
    commit, and partial merge, tag, push, and cleanup states are resumed only by
    rerunning `integrate`; it reuses NNN from STATE.archive. While integration
    is pending, never report shipped or start the next milestone; route back to
-   ship. An awaiting-merge milestone whose required forge checks fail may
-   instead be rolled back through `abandon-integration` above; its journal
-   makes every rollback step idempotent, so rerun the exact command to resume.
+   ship. To resume `abandon-integration`, repeat the exact command above
+   with the same `--kind` and `--finding`. The default kind is `check`.
 
 ## Published validation recovery
 

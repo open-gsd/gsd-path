@@ -2387,6 +2387,7 @@ def parser() -> argparse.ArgumentParser:
     )
     abandon_integration_parser.add_argument("--repo", required=True, type=Path)
     abandon_integration_parser.add_argument("--slug", required=True)
+    abandon_integration_parser.add_argument("--kind", choices=("check", "review"), default="check", help=argparse.SUPPRESS)
     abandon_integration_parser.add_argument(
         "--finding",
         required=True,
@@ -2439,7 +2440,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             result = abandon(arguments.repo, arguments.slug, arguments.reason)
         elif arguments.command == "abandon-integration":
             result = integration.abandon_integration(
-                arguments.repo, arguments.slug, arguments.finding
+                arguments.repo, arguments.slug, arguments.finding, kind=arguments.kind
             )
         elif arguments.command == "validate-integrated":
             result = integration.validate_integrated(
