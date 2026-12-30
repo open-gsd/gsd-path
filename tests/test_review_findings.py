@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.test_pipeline_state import run_git
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "review_findings.py"
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -566,6 +568,41 @@ class FixReviewDepthTest(unittest.TestCase):
         fixture.lens("adversarial", t001_fails=["Parses CSV rows — found: wrong, parser.py:1"])
         write(fixture.project / f"tasks/T003-fix-wave-{suffix}.md", "---\nwave: 2\n---\n## Review findings\n")
         return fixture
+
+    def retained_repair(self):
+        fixture = self.history()
+        run_git(fixture.root, "init", "-b", "main")
+        run_git(fixture.root, "add", ".")
+        run_git(fixture.root, "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                "commit", "-qm", "record both lenses and T003")
+        base = run_git(fixture.root, "rev-parse", "HEAD").stdout.strip()
+        return fixture, {"base": base, "branch": "main", "kind": "plan"}
+
+    def test_spaced_recovery_keeps_review_deep(self):
+        fixture, record = self.retained_repair()
+        for space in ("", " ", "\t"):
+            write(fixture.project / "STATE.md", f"## Log\n- today — plan — {space}build recovery: {json.dumps(record)}\n")
+            self.assertEqual(fixture.run(2)[1]["depth"], "deep", repr(space))
+
+    def test_spaced_recovery_rejects_broken_json(self):
+        fixture = self.history()
+        write(fixture.project / "STATE.md", "## Log\n- today — plan —  build recovery: {\n")
+        with self.assertRaisesRegex(review_findings.ReviewFindingsError, "build recovery"):
+            review_findings.compute(fixture.root, ".project", 1, 2)
+
+    def test_recovery_requires_nonempty_string_branch(self):
+        fixture, record = self.retained_repair()
+        for branch in ([], "", "  ", None, 1):
+            record["branch"] = branch
+            write(fixture.project / "STATE.md", f"## Log\n- today — plan — build recovery: {json.dumps(record)}\n")
+            with self.assertRaisesRegex(review_findings.ReviewFindingsError, "build recovery"):
+                review_findings.compute(fixture.root, ".project", 1, 2)
+
+    def test_no_opt_in_ignores_damaged_recovery_log(self):
+        fixture = self.history(setting=None)
+        before = fixture.run(2)
+        write(fixture.project / "STATE.md", "## Log\n- today — plan —  build recovery: {\n")
+        self.assertEqual(fixture.run(2), before)
 
     def test_unreadable_recovery_log(self):
         fixture = self.history()

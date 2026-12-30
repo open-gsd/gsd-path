@@ -143,7 +143,15 @@ def stale_repairs(repo: Path, repairs: set[str], head: str) -> set[str]:
     recovery = import_module(f"{__package__}.build_recovery" if __package__ else "build_recovery")
     try:
         state = _read(repo / DEFAULT_PROJECT_DIR / "STATE.md", "STATE.md")
-        bases = {recovery._record(e)["base"] for _, e in recovery._events(state) if e.startswith(recovery.MARKER.rstrip())}
+        bases = set()
+        for _, event in recovery._events(state):
+            event = event.lstrip()
+            if not event.startswith(recovery.MARKER.rstrip()):
+                continue
+            record = recovery._record(event)
+            if not isinstance(record["branch"], str) or not record["branch"].strip():
+                raise ReviewFindingsError("Invalid build recovery branch in STATE.md")
+            bases.add(record["base"])
     except (RuntimeError, TypeError, ValueError) as error:
         raise ReviewFindingsError("Cannot read the STATE.md build recovery log") from error
     if "## Log" not in state.splitlines() or any(not _common._git_value(repo, "rev-list", "-1", b) for b in bases):
