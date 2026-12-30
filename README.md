@@ -308,7 +308,8 @@ flowchart TD
     A -->|"another program milestone → bind next gsd-path/M00N"| MI
     A -->|"single-milestone restart → bind next gsd-path/M00N"| I
     A -->|"program complete"| PC["stop"]
-    PC -->|"explicit extension → bind next branch → inspect → enter define/active with no milestone → program propose"| RM
+    PC -->|"explicit extension → bind next branch → inspect"| EX["define (program-extension mode)"]
+    EX -->|"optional charter corrections → program propose"| RM
 ```
 
 Starting in an empty folder without Git leaves that folder unchanged until
