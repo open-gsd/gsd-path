@@ -826,9 +826,11 @@ and requires the remote default to be the recorded
   a member. Each full 40-character SHA must name the two-parent merge of
   the exact reviewed head. The milestone tag records that decision. After
   validation, Path creates the annotated milestone tag. If a required check
-  fails before the merge, `archive_milestone.py abandon-integration` closes
+  fails and the milestone has not landed, `archive_milestone.py abandon-integration` closes
   the PR unmerged and routes the failure to patch planning for a re-ship. The [ship contract](https://github.com/open-gsd/gsd-path/blob/main/skills/gsd-path-ship/SKILL.md)
   owns the candidate, provenance, topology, publication, and recovery rules.
+  If a reviewer requests changes or the PR closes before the milestone lands, get user approval
+  to run `abandon-integration --kind review --finding "<one line>"` for patch planning and a new PR.
 - `external-landing` is for an origin that is not GitHub.com, such as GitLab,
   Gitea, or GitHub Enterprise Server, where a merge request is the only route
   to `main`. It needs no forge CLI. Path publishes the bound branch at the
