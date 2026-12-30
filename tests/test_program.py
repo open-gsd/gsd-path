@@ -414,7 +414,7 @@ class ProgramTests(unittest.TestCase):
 
         project = self.repo / ".project"
         git(self.repo, "switch", "-c", "gsd-path/M002")
-        git(self.repo, "config", "core.autocrlf", "true")
+        (project / ".gitattributes").write_bytes(b"ROADMAP.md text eol=crlf\n")
         (project / "STATE.md").write_bytes(state_text(
             phase="roadmap", status="active", milestone="null", branch="gsd-path/M002",
             default_branch="trunk").encode())
