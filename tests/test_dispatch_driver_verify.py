@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 import unittest
 from contextlib import redirect_stdout
@@ -285,6 +286,53 @@ class DispatchDriverVerifyTests(DispatchDriverCase):
             output = process.communicate(timeout=60)[0]
             self.assertEqual(process.returncode, 0, output)
         self.assertEqual(self.live_state(root, worktree), before)
+
+    def test_verify_survives_the_folder_cleanup_of_a_check_that_ends_now(self) -> None:
+        # The check of another verify made the shared folder. It removes it after this verify found it.
+        isolation, common = dispatch_driver.isolation, dispatch_driver._common
+        for step in ("reservation", "lock"):
+            with self.subTest(step=step):
+                self.root = self.root.with_name(f"repo-{step}")
+                self.root.mkdir()
+                root = self.root
+                worktree = self.hand_dispatch_parallel(root)
+                before = self.live_state(root, worktree)
+                folder = self.verify_sidecar(root).parent
+                run, checked, found, results, removed = isolation.run_git, threading.Event(), threading.Event(), [], []
+                other = threading.Thread(target=lambda: results.append(isolation.probe_worktree(root)))
+
+                def let_the_check_end() -> None:
+                    if not removed:
+                        self.assertTrue(folder.is_dir())
+                        found.set()
+                        other.join(timeout=30)
+                        removed.append(not folder.exists())
+
+                def paused_git(repo: Path, *arguments: str, **options: object) -> object:
+                    result = run(repo, *arguments, **options)
+                    if threading.current_thread() is other and arguments[:2] == ("update-ref", "-d"):
+                        checked.set()  # its probe is gone; only the folders that it made are left
+                        found.wait(timeout=30)
+                    if (step == "reservation" and threading.current_thread() is not other
+                            and arguments[0] == "update-ref" and isolation.NULL_SHA in arguments):
+                        let_the_check_end()
+                    return result
+
+                def paused_open(path: Path, *arguments: object, **options: object) -> object:
+                    if step == "lock" and Path(path).parent == folder:
+                        let_the_check_end()
+                    return open(path, *arguments, **options)
+
+                with mock.patch.object(isolation, "run_git", side_effect=paused_git), \
+                        mock.patch.object(common, "open", side_effect=paused_open, create=True), \
+                        redirect_stdout(io.StringIO()) as output:
+                    other.start()
+                    self.assertTrue(checked.wait(timeout=30))
+                    dispatch_driver.main(["verify", "--repo", str(root), "--task-id", "T001"])
+                receipt = json.loads(output.getvalue())
+                self.assertEqual((removed, [result["status"] for result in results]), ([True], ["ok"]))
+                self.assertEqual(receipt["status"], "pass", receipt)
+                self.assertEqual(self.live_state(root, worktree), before)
 
     def test_verify_is_unavailable_from_a_failed_finish_until_reauthorization(self) -> None:
         root = self.root

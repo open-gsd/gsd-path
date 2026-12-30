@@ -716,7 +716,7 @@ def create_named_worktree(
         )
     if os.path.lexists(destination):
         raise IsolationError(f"worktree path already exists: {destination}." + RETIRE_HINT)
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    _common.make_in_folder(destination.parent)
     ref = f"refs/heads/{branch}"
     # A signal can arrive between branch reservation and worktree registration.
     log = () if checkout else ("--create-reflog", "-m", f"gsd-path probe {destination}")
@@ -727,7 +727,7 @@ def create_named_worktree(
             raise IsolationError(detail)
         raise IsolationError(f"branch already exists: {branch}")
     try:
-        destination.mkdir()
+        _common.make_in_folder(destination.parent, destination.mkdir)
     except FileExistsError as error:
         run_git(primary, "update-ref", "-d", ref, base)
         raise IsolationError(f"worktree path already exists: {destination}." + RETIRE_HINT) from error

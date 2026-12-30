@@ -27,7 +27,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import BinaryIO, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Any, BinaryIO, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 
 # Chosen by what imports, not os.name, so tests can emulate Windows on POSIX.
@@ -1077,6 +1077,17 @@ def fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+def make_in_folder(folder: Path, make: Callable[[], Any] = lambda: None) -> Any:
+    """Create folder and run make in it, again when a worktree check removed the empty folder in between."""
+    for tries_left in reversed(range(20)):
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            return make()
+        except (FileNotFoundError, FileExistsError):
+            if not tries_left:
+                raise
+
+
 @contextlib.contextmanager
 def exclusive_lock(
     path: Path, *, blocking: bool = True, timeout: Optional[float] = None
@@ -1087,9 +1098,8 @@ def exclusive_lock(
     that outlives timeout raises TimeoutError. Windows msvcrt LK_LOCK gives up
     after ten seconds, so both platforms poll a non-blocking lock instead.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
     deadline = None if timeout is None else time.monotonic() + timeout
-    with open(path, "a+b") as handle:
+    with make_in_folder(path.parent, lambda: open(path, "a+b")) as handle:
         if fcntl is None:
             # msvcrt locks bytes from the current position; keep one to lock.
             handle.seek(0, os.SEEK_END)
