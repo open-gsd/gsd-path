@@ -335,6 +335,17 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
                 roadmap_text().replace("Status: pending", "Status: shipped"), encoding="utf-8")
             run_git(repo, "add", ".project")
             run_git(repo, "commit", "-m", "finished program")
+            charter = project / "CHARTER.md"
+            original = charter.read_bytes()
+            charter.write_bytes(b"# Committed rewrite\n")
+            run_git(repo, "commit", "-am", "draft charter rewrite")
+            branch = pipeline_state.load_state(repo)[0].default_branch
+            tracked = f"refs/remotes/origin/{branch}"
+            self.assertEqual(pipeline_state.route_state(repo)["route"]["action"], "block")
+            run_git(repo, "update-ref", tracked, "HEAD~2")
+            self.assertEqual(pipeline_state.route_state(repo)["route"]["action"], "block")
+            run_git(repo, "update-ref", tracked, "HEAD^")
+            charter.write_bytes(original)
             for phase, status, target, mode in (
                 ("inspect", "done", "define", "program-extension"),
                 ("define", "active", "define", "program-extension"),

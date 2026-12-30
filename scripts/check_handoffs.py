@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 if __package__:
-    from .pipeline_state import PipelineStateError, load_state, next_program_number, _terminal_program_roadmap
+    from .pipeline_state import PipelineStateError, load_state, next_program_number, _terminal_program_roadmap, _extension_roadmap
     from . import _common
     from .archive_milestone import (
         ArchiveError, canonical_wave_files, canonical_wave_panel_skip_files,
@@ -25,7 +25,7 @@ if __package__:
     from .discussion_validate import plan_wave_depths
 else:
     try:
-        from pipeline_state import PipelineStateError, load_state, next_program_number, _terminal_program_roadmap
+        from pipeline_state import PipelineStateError, load_state, next_program_number, _terminal_program_roadmap, _extension_roadmap
         import _common
         from archive_milestone import (
             ArchiveError, canonical_wave_files, canonical_wave_panel_skip_files,
@@ -33,7 +33,7 @@ else:
             plan_review_panel_config, validate_panel_skip_receipt)
         from discussion_validate import plan_wave_depths
     except ImportError:  # pragma: no cover - package imports used by tests
-        from scripts.pipeline_state import PipelineStateError, load_state, next_program_number, _terminal_program_roadmap
+        from scripts.pipeline_state import PipelineStateError, load_state, next_program_number, _terminal_program_roadmap, _extension_roadmap
         from scripts import _common
         from scripts.archive_milestone import (
             ArchiveError, canonical_wave_files, canonical_wave_panel_skip_files,
@@ -2019,20 +2019,39 @@ def validate_charter_correction(
     del project_dir  # CHARTER.md is program-level at .project/CHARTER.md.
     relative = f"{DEFAULT_PROJECT_DIR}/CHARTER.md"
     if base_rev is None:
+        project = root / DEFAULT_PROJECT_DIR
+        if (project / "ROADMAP.md").exists() and not (project / "STATE.md").is_file():
+            raise HandoffError("program charter correction requires STATE.md")
+        if (project / "STATE.md").is_file():
+            try:
+                state = load_state(root)[0]
+                finished = _terminal_program_roadmap(root, state, False)
+                if finished:
+                    if __package__:
+                        from . import program
+                    else:
+                        import program
+                    candidate = _extension_roadmap(project / "ROADMAP.md")
+                    return program.landed_history(root, finished, candidate)[1]
+            except PipelineStateError as error:
+                raise HandoffError(str(error)) from error
         base_rev = "HEAD"
-        if (root / DEFAULT_PROJECT_DIR / "STATE.md").is_file():
-            state = load_state(root)[0]
-            finished = _terminal_program_roadmap(root, state, False)
-            if finished:
-                base_rev = finished[0]
-    before = _commit_file(root, base_rev, relative)
-    if before is None:
-        return {"phase": "charter-correction", "changed": False, "added": 0}
     path = root / relative
+    before = _commit_file(root, base_rev, relative)
+    if before is None and base_rev == "HEAD":
+        return {"phase": "charter-correction", "changed": False, "added": 0}
     if not path.is_file() or path.is_symlink():
         raise HandoffError(f"missing real hand-off file: {relative}")
-    if path.stat().st_mode & 0o111:
+    index = _common.run_git(root, "ls-files", "--stage", "--", relative)
+    committed = _common.run_git(root, "ls-tree", "HEAD", "--", relative)
+    if index.returncode or committed.returncode:
+        raise HandoffError("unable to read CHARTER.md Git mode")
+    if path.stat().st_mode & 0o111 or any(
+        row.startswith("100755 ") for row in (index.stdout + committed.stdout).splitlines()
+    ):
         raise HandoffError("CHARTER.md must not be executable")
+    if before is None:
+        raise HandoffError("the fetched program is missing CHARTER.md")
     normalized = path.read_bytes().replace(b"\r\n", b"\n")
     if b"\r" in normalized:
         raise HandoffError("CHARTER.md amendment must not contain a lone carriage return")

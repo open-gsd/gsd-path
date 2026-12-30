@@ -362,6 +362,26 @@ class ProgramExtensionFollowupTests(unittest.TestCase):
         self.assertEqual((routed_define["route"]["phase"], routed_define["route"]["mode"]),
                          ("define", "program-extension"))
 
+        ref = "refs/remotes/origin/" + pipeline_state.load_state(repo)[0].default_branch
+        run_git(repo, "update-ref", "-d", ref)
+        with self.assertRaisesRegex(pipeline_state.PipelineStateError, "fetched default branch"):
+            pipeline_state.transition_state(
+                repo, pipeline_state.load_state(repo)[0].json(), {"phase": "roadmap"},
+                "program extension roadmap started",
+            )
+        self.assertEqual(pipeline_state.load_state(repo)[0].phase, "define")
+        run_git(repo, "update-ref", ref, base_head)
+        extra = repo / ".project/archive/004-unapproved/MANIFEST.md"
+        extra.parent.mkdir()
+        extra.write_bytes(b"unapproved\n")
+        with self.assertRaisesRegex(pipeline_state.PipelineStateError, "landed"):
+            pipeline_state.transition_state(
+                repo, pipeline_state.load_state(repo)[0].json(), {"phase": "roadmap"},
+                "program extension roadmap started",
+            )
+        extra.unlink()
+        extra.parent.rmdir()
+
         # 5. Illegal CHARTER.md edit outside ## Corrections is refused by charter-correction, transition, and propose.
         charter = repo / ".project" / "CHARTER.md"
         for required in (charter, repo / ".project/ROADMAP.md"):
