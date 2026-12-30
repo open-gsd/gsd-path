@@ -4954,6 +4954,34 @@ class WorktreeProbeTests(unittest.TestCase):
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.head)
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
 
+    def test_probe_parent_changes_after_branch_reservation(self) -> None:
+        folder = isolation.sidecar_root(self.repo, "verify", "example").parent
+        original = isolation.run_git
+
+        def change_parent(repo, *args, **kwargs):
+            result = original(repo, *args, **kwargs)
+            if args[0] == "update-ref" and isolation.NULL_SHA in args:
+                folder.rmdir()
+                folder.parent.rmdir()
+                if replace:
+                    folder.parent.mkdir()
+                    folder.touch()
+            return result
+
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                folder.mkdir(parents=True, exist_ok=True)
+                with mock.patch.object(isolation, "run_git", side_effect=change_parent):
+                    result = isolation.probe_worktree(self.repo)
+                if replace:
+                    self.assertEqual(result["status"], "refused", result)
+                    self.assertIn("cannot reserve worktree path", result["detail"])
+                    self.assertTrue(folder.is_file())
+                else:
+                    self.assertEqual(result["status"], "ok", result)
+                    self.assertFalse(folder.parent.exists())
+                self.assertEqual(git(self.repo, "branch", "--list", "gsd-path-verify/*"), "")
+
     def test_probe_creates_and_removes_one_worktree(self) -> None:
         added = []
         run_git = isolation.run_git

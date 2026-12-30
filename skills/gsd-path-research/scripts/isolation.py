@@ -706,7 +706,7 @@ def _cleanup_reserved_worktree(
 
 def create_named_worktree(
     primary: Path, branch: str, destination: Path, base: str, bound: Optional[str] = None,
-    *, checkout: bool = True,
+    *, checkout: bool = True, created: Optional[List[Path]] = None,
 ) -> None:
     # A member names its bound branch; the member team's checkout is never on it.
     bound = bound or require_bound(primary)
@@ -716,7 +716,7 @@ def create_named_worktree(
         )
     if os.path.lexists(destination):
         raise IsolationError(f"worktree path already exists: {destination}." + RETIRE_HINT)
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    _common.make_in_folder(destination.parent)
     ref = f"refs/heads/{branch}"
     # A signal can arrive between branch reservation and worktree registration.
     log = () if checkout else ("--create-reflog", "-m", f"gsd-path probe {destination}")
@@ -727,7 +727,7 @@ def create_named_worktree(
             raise IsolationError(detail)
         raise IsolationError(f"branch already exists: {branch}")
     try:
-        destination.mkdir()
+        _common.make_in_folder(destination.parent, destination.mkdir, created if created is not None else [])
     except FileExistsError as error:
         run_git(primary, "update-ref", "-d", ref, base)
         raise IsolationError(f"worktree path already exists: {destination}." + RETIRE_HINT) from error
@@ -904,7 +904,7 @@ def probe_worktree(primary: Path, kind: str = "verify", coordinator: Optional[Pa
         with contextlib.suppress(OSError, IsolationError):
             _clean_empty_probes(primary, destination.parent)
         bound = git_output(primary, "branch", "--show-current") or "HEAD"
-        create_named_worktree(primary, branch, destination, base, bound, checkout=False)
+        create_named_worktree(primary, branch, destination, base, bound, checkout=False, created=created_parents)
         stage = "removal"
         # One attempt only. The general sidecar remover has fallbacks for populated trees.
         _remove_empty_probe(primary, destination)
