@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.test_pipeline_state import run_git
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "review_findings.py"
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -553,6 +555,166 @@ class StructuralTest(unittest.TestCase):
         self.assertEqual(result["structural_blockers"][0]["kind"], "invalid-skeptic")
         self.assertEqual(result["skeptic_groups"], ["t001_ac1"])
         self.assertEqual(result["refuted_groups"], [])
+
+
+class FixReviewDepthTest(unittest.TestCase):
+    def history(self, setting="full", depth="deep", suffix="1-cycle-1"):
+        fixture = Fixture(self, depth=depth)
+        write(fixture.project / "STATE.md", "## Log\n")
+        plan = fixture.project / "plan/PLAN.md"
+        if setting:
+            write(plan, plan.read_text(encoding="utf-8").replace("## Config", f"## Config\n- fix_review_depth: {setting}"))
+        fixture.lens("contract", verdict="pass")
+        fixture.lens("adversarial", t001_fails=["Parses CSV rows — found: wrong, parser.py:1"])
+        write(fixture.project / f"tasks/T003-fix-wave-{suffix}.md", "---\nwave: 2\n---\n## Review findings\n")
+        return fixture
+
+    def retained_repair(self):
+        fixture = self.history()
+        run_git(fixture.root, "init", "-b", "main")
+        run_git(fixture.root, "add", ".")
+        run_git(fixture.root, "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                "commit", "-qm", "record both lenses and T003")
+        base = run_git(fixture.root, "rev-parse", "HEAD").stdout.strip()
+        return fixture, {"base": base, "branch": "main", "kind": "plan"}
+
+    def test_spaced_recovery_keeps_review_deep(self):
+        fixture, record = self.retained_repair()
+        for space in ("", " ", "\t"):
+            write(fixture.project / "STATE.md", f"## Log\n- today — plan — {space}build recovery: {json.dumps(record)}\n")
+            self.assertEqual(fixture.run(2)[1]["depth"], "deep", repr(space))
+
+    def test_lighter_review_requires_two_valid_lenses_and_a_block(self):
+        fixture = self.history()
+        path = fixture.project / "review/wave-1.cycle1.adversarial.md"
+        valid = path.read_text(encoding="utf-8")
+        cases = {
+            "empty": "",
+            "wave": valid.replace("wave 1", "wave 2"),
+            "lens": valid.replace("Lens: adversarial", "Lens: contract"),
+            "cycle": valid.replace("Cycle: 1", "Cycle: 2"),
+            "heading": valid.replace("cycle 1", "cycle 2"),
+            "depth": valid.replace("Depth: deep", "Depth: full"),
+            "duplicate verdict": valid + "\nWave verdict: pass\n",
+            "unknown criterion": valid.replace("Parses CSV rows", "Something else"),
+            "no findings": lens_text(lens="adversarial"),
+            "two passes": lens_text(lens="adversarial", verdict="pass"),
+        }
+        for name, report in cases.items():
+            with self.subTest(name=name):
+                write(path, report)
+                self.assertEqual(review_findings.compute(fixture.root, ".project", 1, 2)["depth"], "deep")
+
+    def test_lighter_review_requires_a_matching_repair(self):
+        fixture = self.history()
+        path = fixture.project / "tasks/T003-fix-wave-1-cycle-1.md"
+        fix = "---\nwave: 3\nstatus: done\ndeps: [T001]\n---\n# Fix wave 1 cycle 1\n## Review findings\n"
+        cases = {
+            "normal task": fix.replace("## Review findings", "## Log"),
+            "source wave": fix.replace("wave: 3", "wave: 1"),
+            "renamed": fix.replace("wave 1", "wave 2"),
+            "wrong cycle": fix.replace("cycle 1", "cycle 2"),
+            "dependencies": fix.replace("T001", "T004"),
+            "withdrawn": fix.replace("done", "withdrawn"),
+            "double quoted": fix.replace("done", '"withdrawn"'),
+            "single quoted": fix.replace("done", "'withdrawn'"),
+            "commented heading": fix.replace("## Review findings", "<!--\n## Review findings\n-->"),
+        }
+        for name, evidence in cases.items():
+            with self.subTest(name=name):
+                write(path, evidence)
+                self.assertEqual(review_findings.compute(fixture.root, ".project", 1, 2)["depth"], "deep")
+
+    def test_planned_task_with_repair_name_stays_in_its_wave(self):
+        fixture = self.history()
+        tasks = fixture.project / "tasks"
+        (tasks / "T001-parse-input.md").rename(tasks / "T001-fix-wave-1-cycle-1.md")
+        result = review_findings.compute(fixture.root, ".project", 1, 1)
+        self.assertEqual(result["structural_blockers"], [])
+        self.assertEqual(result["groups"][0]["tasks"], ["T001"])
+
+    def test_empty_or_unreadable_repair_is_a_task_error(self):
+        fixture = self.history()
+        path = fixture.project / "tasks/T003-fix-wave-1-cycle-1.md"
+        for problem, content in (("empty", b""), ("invalid UTF-8", b"\xff"), ("directory", None)):
+            if content is None:
+                path.unlink()
+                path.mkdir()
+            else:
+                path.write_bytes(content)
+            with self.subTest(problem=problem):
+                with self.assertRaisesRegex(review_findings.ReviewFindingsError, "T003"):
+                    review_findings.compute(fixture.root, ".project", 1, 2)
+                code, result = fixture.run(2)
+                self.assertEqual((code, result["status"]), (2, "error"))
+                self.assertIn("T003", result["error"])
+
+    def test_recovery_marker_variants_cannot_hide_a_retained_repair(self):
+        fixture, record = self.retained_repair()
+        state = fixture.project / "STATE.md"
+        marker = "build recovery: " + json.dumps(record)
+        write(state, f"## Log\n- today — plan —\t{marker}\n")
+        with self.subTest(line="tab"):
+            self.assertEqual(fixture.run(2)[1]["depth"], "deep")
+        for line in (f"- today - plan - {marker}", marker, f"- today — plan — note: {marker}",
+                     "- today — plan — Build Recovery: {}", "- today — plan — build  recovery: {}",
+                     "- today — plan — build recovery"):
+            with self.subTest(line=line), self.assertRaises(review_findings.ReviewFindingsError):
+                write(state, f"## Log\n{line}\n")
+                review_findings.compute(fixture.root, ".project", 1, 2)
+
+    def test_uncommitted_log_deletion_keeps_repair_stale(self):
+        fixture, record = self.retained_repair()
+        state = fixture.project / "STATE.md"
+        write(state, f"## Log\n- today — plan — build recovery: {json.dumps(record)}\n")
+        run_git(fixture.root, "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                "commit", "-qam", "record recovery")
+        write(state, "## Log\n")
+        self.assertEqual(fixture.run(2)[1]["depth"], "deep")
+
+    def test_spaced_recovery_rejects_broken_json(self):
+        fixture = self.history()
+        write(fixture.project / "STATE.md", "## Log\n- today — plan —  build recovery: {\n")
+        with self.assertRaisesRegex(review_findings.ReviewFindingsError, "build recovery"):
+            review_findings.compute(fixture.root, ".project", 1, 2)
+
+    def test_recovery_requires_nonempty_string_branch(self):
+        fixture, record = self.retained_repair()
+        for branch in ([], "", "  ", None, 1):
+            record["branch"] = branch
+            write(fixture.project / "STATE.md", f"## Log\n- today — plan — build recovery: {json.dumps(record)}\n")
+            with self.assertRaisesRegex(review_findings.ReviewFindingsError, "build recovery"):
+                review_findings.compute(fixture.root, ".project", 1, 2)
+
+    def test_no_opt_in_ignores_damaged_recovery_log(self):
+        fixture = self.history(setting=None)
+        before = fixture.run(2)
+        write(fixture.project / "STATE.md", "## Log\n- today — plan —  build recovery: {\n")
+        self.assertEqual(fixture.run(2), before)
+
+    def test_unreadable_recovery_log(self):
+        fixture = self.history()
+        write(fixture.project / "STATE.md", "## Log\n- today — plan — build recovery:\n")
+        with self.assertRaisesRegex(review_findings.ReviewFindingsError, "build recovery"):
+            review_findings.compute(fixture.root, ".project", 1, 2)
+
+    def test_history_uses_each_cycles_depth(self):
+        fixture = self.history()
+        first = fixture.run()[1]
+        self.assertEqual((first["depth"], first["skeptics_active"]), ("deep", True))
+        for cycle in (2, 3):
+            fixture.lens("canonical", cycle=cycle, depth="full", t001_fails=[
+                "Parses CSV rows — found: wrong, parser.py:1", "Rejects malformed rows — found: wrong, parser.py:2"])
+        code, result = fixture.run(3)
+        self.assertEqual((code, result["depth"], result["skeptics_active"], result["cap_reached"]), (0, "full", False, True))
+        self.assertEqual([group["first_seen_cycle"] for group in result["groups"]], [1, 2])
+
+    def test_defaults_other_depths_and_unrelated_repairs(self):
+        cases = [(None, "deep", "1-cycle-1"), ("deep", "deep", "1-cycle-1"), ("full", "full", "1-cycle-1"),
+                 ("full", "verify-only", "1-cycle-1"), ("full", "deep", "2-cycle-1"), ("full", "deep", "1-cycle-2")]
+        for setting, depth, suffix in cases:
+            result = self.history(setting, depth, suffix).run(2)[1]
+            self.assertEqual((result["depth"], result["config"].get("fix_review_depth")), (depth, setting), suffix)
 
 
 class CapAndConfigTest(unittest.TestCase):

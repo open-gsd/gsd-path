@@ -271,6 +271,20 @@ class WorkflowRunTests(unittest.TestCase):
             self.assertIn("E1 disposition", receipt["steps"][-1]["stderr"])
             self.assertFalse(state.read_text(encoding="utf-8").endswith("pre-authorized approval: intent\n"))
 
+    def test_fix_review_depth_at_plan_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.quick_fixture(root)
+            script = SCRIPT.parents[1] / "skills/gsd-path-plan/scripts/workflow_run.py"
+            self.edit(root, "plan/PLAN.md", "## Config", "## Config\n- fix_review_depth: light")
+            invalid = self.run_cli(root, "gate-plan", script=script)
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn("fix_review_depth", invalid.stderr)
+            self.edit(root, "plan/PLAN.md", "fix_review_depth: light", "fix_review_depth: full")
+            self.assertEqual(self.run_cli(root, "gate-plan", script=script).returncode, 0)
+            self.edit(root, "plan/PLAN.md", "fix_review_depth: full", "fix_review_depth: deep")
+            self.assertEqual(self.preauthorize(root)[0], 0)
+
     def test_preauthorize_blocks_outside_its_grant(self):
         cases = {
             "no pre-approval grant": dict(log=APPROVED),
@@ -299,6 +313,8 @@ class WorkflowRunTests(unittest.TestCase):
                 "| Queue # | Ruling | User's words | Planned |\n|---|---|---|---|\n" + ruling).encode("utf-8"))
 
         edits = {
+            "fix_review_depth": lambda root: self.edit(
+                root, "plan/PLAN.md", "## Config", "## Config\n- fix_review_depth: full"),
             "finding_skeptics off": lambda root: self.edit(
                 root, "plan/PLAN.md", "- review_panel: off", "- review_panel: off\n- finding_skeptics: on"),
             "finding_skeptics": lambda root: self.edit(

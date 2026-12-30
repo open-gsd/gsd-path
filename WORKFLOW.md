@@ -523,6 +523,9 @@ approval. Quick lane stays `off`. Config may also set
 read-only skeptic per failed criterion group from a blocking `deep` review
 before fix tasks are opened; a refuted group spawns no fix task unless the
 user explicitly overrides all refutations for that cycle.
+`fix_review_depth` defaults to `deep` and pre-approval requires it. Owners can opt into `full` for repeats of a deep wave once one cycle has both reports and a fix task.
+Fix tasks retained across any build recovery do not count, even if both reports survive. With `full`, fixes on irreversible waves skip the adversarial lens.
+Like every review, the lighter review trusts task and review files as the pipeline wrote them because the guard protects only control paths.
 Same-wave tasks may depend on each other only when their file scopes do not
 overlap; the build executes those tasks in dependency layers. No two tasks
 that can run concurrently may share a file.

@@ -14,6 +14,7 @@ test-only changes are not listed; the Git history has them.
 ## [Unreleased]
 
 ### Added
+- Owners can opt into [full re-reviews after a deep review leads to fixes](WORKFLOW.md#phase-4--plan-gsd-path-plan) in PLAN.md (#451).
 - Share setup across task checks with [`Project prepare:`](WORKFLOW.md#phase-4--plan-gsd-path-plan) (#573).
 - Ship shows required GitHub checks before archive. With your approval for the reviewed commit, it can open a temporary draft PR to run missing checks. A failure can go straight to patch planning. Projects without required checks keep the usual approval (#457).
 - Use `abandon-integration --kind review` after requested changes or an unmerged PR closure to fix the milestone and ship it in a new PR (#457).
