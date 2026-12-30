@@ -230,6 +230,19 @@ class StartedReviewTests(StartedCase):
         self.passed(cycle=2)
         self.assert_completes([2])
 
+    def test_incomplete_deep_cycle_still_dispatches_both_lenses_with_opt_in(self):
+        self.land_for_fix_review()
+        self.assertIn("reviewer child exited 1", self.reason(self.odd_review("crash")))
+        self.assertEqual(self.tracked(), ["wave-1.cycle1.started.json"])
+        report = self.write_review(1)
+        self.assertIn("requires contract and adversarial", self.gate(report).stderr)
+        (self.root / report).unlink()
+        self.assertIn("exactly one `Lens:` line", self.reason(self.odd_review("adversarial")))
+        self.assertEqual((self.attempts(1, "_contract"), self.attempts(1, "_adversarial")), (2, 2))
+        self.commit("record the surviving contract review")
+        second = self.review(self.root, "--wait", "60", cycle=2, verdict="blocked")
+        self.assertEqual((set(second["lenses"]), second["findings"]["depth"]), ({"contract", "adversarial"}, "deep"), second)
+
     def wrong_code(self) -> str:
         (self.root / "src/app.py").write_bytes(b"print('wrong')\n")
         self.commit("change the code")

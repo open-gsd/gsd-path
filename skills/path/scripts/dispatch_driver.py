@@ -1711,7 +1711,7 @@ def spawn_in_sidecar(root: Path, primary: Path, receipt: Dict[str, object], opti
 
 
 def review_brief(state: Dict[str, object], options: argparse.Namespace, primary: Path,
-                 tasks: List[Dict[str, object]], final_scope: bool, previous: Optional[Path],
+                 tasks: List[Dict[str, object]], final_scope: bool, previous: Optional[Path | List[Path]],
                  refused: Optional[str] = None) -> str:
     wave, cycle, lens = state["wave"], state["cycle"], state.get("lens")
     agents = primary / "AGENTS.md"
@@ -1747,7 +1747,8 @@ def review_brief(state: Dict[str, object], options: argparse.Namespace, primary:
     if refused:
         lines.append(f"The last report for this cycle was not accepted: {' '.join(refused.split())}")
     if previous is not None:
-        lines.append(f"Previous cycle review to re-check: {previous}")
+        for path in previous if isinstance(previous, list) else [previous]:
+            lines.append(f"Previous cycle review to re-check: {path}")
         lines.append("Re-check repaired failures and affected passes only. "
                      "Reuse settled evidence for unaffected criteria.")
     if options.repair_evidence:
@@ -1853,8 +1854,11 @@ class Review:
         except contracts.HandoffError:
             lane = None  # an INTENT without a lane line is never quick
         final_scope = depth == "full" and lane == "quick" and contracts._plan_waves(plan_text)[1] == [1]
-        earlier = (review_findings.review_paths(self.primary / self.project_dir, self.wave, self.cycle - 1, depth)
-                   if self.cycle > 1 else {})
+        earlier = {}
+        if self.cycle > 1:
+            project = self.primary / self.project_dir
+            prior_depth = review_findings.cycle_depth(self.primary, project, plan_text, self.wave, self.cycle - 1)
+            earlier = review_findings.review_paths(project, self.wave, self.cycle - 1, prior_depth)
         present = {key: previous for key, previous in earlier.items() if previous.is_file()}
         # An incomplete cycle must not stop the next one, which is the way out of it.
         if earlier and not present:
@@ -1874,6 +1878,8 @@ class Review:
         for key, relative in lenses.items():
             name = f"wave-{self.wave}-cycle-{self.cycle}" + ("" if key == "canonical" else f"-{key}")
             previous = earlier.get(key)
+            if key == "canonical" and previous is None and earlier:
+                previous = list(earlier.values())
             refused = str(states[key].get("reason") or "") if key in states else None
             state = {"task_id": self.lens_name(key), "lens": None if key == "canonical" else key,
                      "wave": self.wave, "cycle": self.cycle, "base": base, "relative": relative}
@@ -1998,7 +2004,7 @@ class Review:
         try:
             project = self.primary / self.project_dir
             plan_text = (project / "plan/PLAN.md").read_text(encoding="utf-8")
-            depth = review_findings.wave_depth(plan_text, self.wave)
+            depth = review_findings.cycle_depth(self.primary, project, plan_text, self.wave, self.cycle)
             self.receipt["depth"] = depth
             if depth == "verify-only":
                 # ponytail: verify-only files are orchestrator-written judgment; the parent owns them.
@@ -2214,7 +2220,7 @@ class Panel(Children):
         try:
             project = self.primary / self.project_dir
             plan_text = (project / "plan/PLAN.md").read_text(encoding="utf-8")
-            depth = review_findings.wave_depth(plan_text, self.wave)
+            depth = review_findings.cycle_depth(self.primary, project, plan_text, self.wave, self.cycle)
             self.receipt["depth"] = depth
             if depth == "verify-only":
                 raise DriverStop("never spawn a review panel at verify-only")

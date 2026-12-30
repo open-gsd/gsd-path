@@ -3,7 +3,7 @@
 """Compute the wave review finding sets for build step 7 without model reasoning.
 
 The orchestrator names the wave and cycle. This helper reads PLAN.md Config
-(`max_review_cycles`, `finding_skeptics`, `wave_budget`), the cycle's lens or
+(`max_review_cycles`, `finding_skeptics`, `fix_review_depth`, `wave_budget`), the cycle's lens or
 canonical review files, and every skeptic file for this wave. It groups
 blocking findings by canonical criterion locator (`t001_ac2`, `sc3`,
 `t001_files`, `t001_interface_contract`), collapses true duplicate
@@ -33,7 +33,7 @@ except ImportError:  # installed standalone helper
 
 DEFAULT_PROJECT_DIR = ".project"
 DEFAULT_MAX_REVIEW_CYCLES = 3
-CONFIG_KEYS = ("max_review_cycles", "wave_budget", "review_panel", "finding_skeptics")
+CONFIG_KEYS = ("max_review_cycles", "wave_budget", "review_panel", "finding_skeptics", "fix_review_depth")
 CONFIG_LINE = re.compile(r"^-\s*(?P<key>[A-Za-z0-9_-]+):\s*(?P<value>.*?)\s*$")
 PLAN_WAVE_HEADING = re.compile(r"(?m)^## Wave (?P<wave>\d+) — (?P<title>.+)$")
 TASK_FILE_NAME = re.compile(r"^(?P<id>T\d{3})-[a-z0-9][a-z0-9-]*\.md$")
@@ -111,6 +111,8 @@ def parse_config(plan_text: str) -> Dict[str, object]:
         raise ReviewFindingsError(
             f"PLAN.md Config `finding_skeptics` must be `off` or `on`, got `{skeptics}`"
         )
+    if seen.get("fix_review_depth", "deep") not in {"deep", "full"}:
+        raise ReviewFindingsError("PLAN.md Config `fix_review_depth` must be `deep` or `full`")
     budget = seen.get("wave_budget", "none")
     if not budget:
         raise ReviewFindingsError("PLAN.md Config `wave_budget` must be `none` or a resource cap")
@@ -118,6 +120,7 @@ def parse_config(plan_text: str) -> Dict[str, object]:
         "max_review_cycles": int(cycles_raw),
         "finding_skeptics": skeptics,
         "wave_budget": budget,
+        **({"fix_review_depth": seen["fix_review_depth"]} if "fix_review_depth" in seen else {}),
     }
 
 
@@ -132,6 +135,83 @@ def wave_depth(plan_text: str, wave: int) -> str:
             raise ReviewFindingsError(f"PLAN.md Wave {wave} has an invalid Review depth")
         return depth.group(1)
     raise ReviewFindingsError(f"PLAN.md has no Wave {wave}")
+
+
+def stale_repairs(repo: Path, repairs: set[str], head: str) -> set[str]:
+    """Repairs retained across any build recovery cannot justify a lighter cycle."""
+    from importlib import import_module
+    recovery = import_module(f"{__package__}.build_recovery" if __package__ else "build_recovery")
+    try:
+        state = _read(repo / DEFAULT_PROJECT_DIR / "STATE.md", "STATE.md")
+        bases = set()
+        committed = _common._git_value(repo, "show", f"{head}:{DEFAULT_PROJECT_DIR}/STATE.md") or ""
+        for line in (state + "\n" + committed).splitlines():
+            if not re.search(r"(?i)\bbuild\s+recovery\b", line):
+                continue
+            event = re.fullmatch(r"(?:[^—]*—[ \t]+){1,2}(build recovery: .+)", line)
+            record = recovery._record(event[1] if event else "")
+            if not isinstance(record["branch"], str) or not record["branch"].strip():
+                raise ReviewFindingsError("Invalid build recovery branch in STATE.md")
+            bases.add(record["base"])
+    except (RuntimeError, TypeError, ValueError) as error:
+        raise ReviewFindingsError("Cannot read the STATE.md build recovery log") from error
+    if "## Log" not in state.splitlines() or any(not _common._git_value(repo, "rev-list", "-1", b) for b in bases):
+        raise ReviewFindingsError("Missing STATE.md Log or build recovery base")
+    return {task for base in bases for task in repairs
+            if _common.run_git(repo, "cat-file", "-e", f"{base}:{task}").returncode == 0
+            and not _common._git_value(repo, "log", "-1", "--no-renames", "--diff-filter=AD", f"{base}..{head}", "--", task)}
+
+
+def _blocked_pair(lenses, tasks, wave, cycle):
+    blocked = False
+    for lens, path in lenses.items():
+        text = _strip_comments(_read(path, lens))
+        parsed = parse_lens(text, lens, tasks)
+        verdict = parsed["verdict"]
+        headers = (("# Review — wave", f"{wave}, cycle {cycle}"), ("Cycle:", str(cycle)),
+                   ("Depth:", "deep"), ("Lens:", lens), ("Wave verdict:", verdict))
+        valid = all(re.findall(rf"(?m)^{label}(.*)$", text) == [" " + value] for label, value in headers)
+        if not valid or parsed["problems"] or bool(parsed["findings"]) != (verdict == "blocked"):
+            return False
+        blocked |= verdict == "blocked"
+    return blocked
+
+
+def _matching_fix(path, tasks, wave, cycle):
+    prefix, fields, body = _read(path, "repair").split("---", 2)
+    waves = re.findall(r"(?m)^wave:[ \t]*(\d+)[ \t]*$", fields)
+    if prefix or len(waves) != 1 or int(waves[0]) <= wave:
+        return False
+    if any(_common.unquote(value) == "withdrawn" for value in re.findall(r"(?m)^status:(.*)$", fields)):
+        return False
+    if _section(_strip_comments(body), "Review findings") is None:
+        return False
+    if re.search(r"(?m)^deps:", fields) and tasks.keys().isdisjoint(_frontmatter_list(fields, "deps")):
+        return False
+    refs = re.findall(r"(?i)\bwave\s+(\d+)\s+cycle\s+(\d+)\b", body)
+    return not refs or (str(wave), str(cycle)) in refs
+
+
+def cycle_depth(repo: Path, project: Path, plan_text: str, wave: int, cycle: int, *, depth: Optional[str] = None, head="HEAD") -> str:
+    depth = depth or wave_depth(plan_text, wave)
+    if (depth == "deep" and cycle > 1 and "fix_review_depth" in plan_text
+            and parse_config(plan_text).get("fix_review_depth") == "full"):
+        for earlier in range(1, cycle):
+            lenses = review_paths(project, wave, earlier, "deep")
+            if all(path.is_file() and not path.is_symlink() for path in lenses.values()):
+                fixes = (project / "tasks").glob(f"T[0-9][0-9][0-9]-fix-wave-{wave}-cycle-{earlier}.md")
+                active = Path(DEFAULT_PROJECT_DIR) if project.parent.name == "archive" else project.relative_to(repo)
+                tasks = load_wave_tasks(project, wave)
+                try:
+                    if not _blocked_pair(lenses, tasks, wave, earlier):
+                        continue
+                    paths = {(active / "tasks" / p.name).as_posix() for p in fixes
+                             if p.is_file() and not p.is_symlink() and _matching_fix(p, tasks, wave, earlier)}
+                except (ReviewFindingsError, ValueError):
+                    continue
+                if paths - stale_repairs(repo, paths, head):
+                    return "full"
+    return depth
 
 
 # --- task files ------------------------------------------------------------
@@ -193,7 +273,13 @@ def load_wave_tasks(project: Path, wave: int) -> Dict[str, dict]:
         named = TASK_FILE_NAME.fullmatch(path.name)
         if not named:
             continue
-        text = _read(path, f"task {path.name}")
+        try:
+            text = _read(path, f"task {path.name}")
+        except UnicodeError as error:
+            plan = _read(project / "plan/PLAN.md", "PLAN.md")
+            if parse_config(plan).get("fix_review_depth") != "full":
+                raise
+            raise ReviewFindingsError(f"task {path.name} is not valid UTF-8") from error
         parts = text.split("---", 2)
         if len(parts) < 3:
             raise ReviewFindingsError(f"task {path.name} has no frontmatter")
@@ -441,15 +527,18 @@ def group_findings(findings: Sequence[dict]) -> List[dict]:
     return [groups[key] for key in sorted(groups)]
 
 
-def _earlier_lens_locators(project: Path, wave: int, cycle: int, depth: str, tasks: Dict[str, dict]) -> Dict[str, int]:
+def _earlier_lens_locators(repo: Path, project: Path, wave: int, cycle: int, plan_text: str, tasks: Dict[str, dict]) -> Dict[str, int]:
     first_seen: Dict[str, int] = {}
     for earlier in range(1, cycle):
+        depth = cycle_depth(repo, project, plan_text, wave, earlier)
         for lens, path in review_paths(project, wave, earlier, depth).items():
             if not path.is_file():
                 continue
             try:
                 parsed = parse_lens(path.read_text(encoding="utf-8"), lens, tasks)
-            except (ReviewFindingsError, OSError):
+            except (ReviewFindingsError, OSError, UnicodeError) as error:
+                if isinstance(error, UnicodeError) and parse_config(plan_text).get("fix_review_depth") != "full":
+                    raise
                 continue
             for finding in parsed["findings"]:
                 first_seen.setdefault(finding["locator"], earlier)
@@ -492,7 +581,7 @@ def compute(
     plan_path = project / "plan" / "PLAN.md"
     plan_text = _read(plan_path, "PLAN.md")
     config = parse_config(plan_text)
-    depth = wave_depth(plan_text, wave)
+    depth = cycle_depth(repo, project, plan_text, wave, cycle)
     tasks = load_wave_tasks(project, wave)
     structural: List[dict] = [
         {"kind": "helper-failure", "path": None, "detail": item} for item in helper_failures
@@ -529,7 +618,7 @@ def compute(
             panel = {"path": str(panel_path), "actionable": int(actionable.group(1))}
 
     skeptics_active = config["finding_skeptics"] == "on" and depth == "deep"
-    first_seen = _earlier_lens_locators(project, wave, cycle, depth, tasks)
+    first_seen = _earlier_lens_locators(repo, project, wave, cycle, plan_text, tasks)
     earlier_refuted: Dict[str, dict] = {}
     for earlier in sorted(skeptics_by_cycle):
         if earlier >= cycle:

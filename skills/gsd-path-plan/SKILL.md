@@ -160,6 +160,8 @@ as stated in Lookahead mode.
      this includes quick-lane single waves. Use `full` unless INTENT.md
      records an explicit user request for adversarial review; risk alone
      does not authorize `deep`.
+   - Require an explicit owner ruling for PLAN.md Config `fix_review_depth: full`.
+     Fixes on irreversible waves then get no adversarial lens. Pre-approval requires the default `deep`.
    - When INTENT.md `Surfaces:` is not `none`, require a PLAN.md
      `## Surface contract` block per named surface with its Criteria, Entry,
      States, Walkthrough, and the task that delivers it. Those criteria must be
