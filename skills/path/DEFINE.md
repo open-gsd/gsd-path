@@ -13,7 +13,10 @@ Run this phase in the main conversation; never delegate its interview or
 confirmation.
 
 Primary modes: **standard** (single milestone, below), **program** (a
-multi-milestone program — interview into `.project/CHARTER.md`), and
+multi-milestone program — interview into `.project/CHARTER.md`),
+**program-extension** (optionally amend an existing terminal program's
+`.project/CHARTER.md` via append-only `## Corrections` before extending
+`.project/ROADMAP.md`), and
 **milestone** (derive one milestone's INTENT.md from the approved roadmap; no
 re-interview). Modifiers: **brownfield** when the track's
 `research/evidence-codebase.md` exists, and **supplied-spec** when the user
@@ -32,13 +35,14 @@ follow-up owned by define is resolved in INTENT.md, or the phase blocks.
 If STATE.md exists, require `pipeline_state.py validate --repo <absolute root>
 [--project-dir .project/next]` to pass; otherwise return to `$gsd-path` for
 ownership checking. Legal existing-state
-entry is `inspect/done` (transition to `define/active`; milestone mode when
-ROADMAP.md exists), `roadmap/done`
+entry is `inspect/done` (transition to `define/active`; `program-extension`
+mode when ROADMAP.md is terminal and `STATE.milestone` is null, otherwise
+milestone mode when ROADMAP.md exists), `roadmap/done`
 (transition to `define/active`, milestone mode), or
-`define/active|blocked`. When ROADMAP.md exists, a later milestone or
-lookahead track at `define/active|blocked` also requires both current-track
-inspection artifacts and a Log entry proving `inspect/done` for the same
-milestone after its latest activation. For the first milestone of an extension
+`define/active|blocked`. When ROADMAP.md exists and `STATE.milestone` is set,
+a later milestone or lookahead track at `define/active|blocked` also requires
+both current-track inspection artifacts and a Log entry proving `inspect/done`
+for the same milestone after its latest activation. For the first milestone of an extension
 only, accept inspection on the bound branch with milestone null before extension approval.
 Route to inspect if either the artifacts or the required Log evidence is missing.
 For an intent correction from Plan, a blocked build, or a blocked ship, use the
@@ -136,6 +140,38 @@ done`; require milestone to remain null. Report that research (program
 scope) is next. Research, decide, and the roadmap phase slice the program;
 per-milestone INTENT.md files come later, in milestone mode. Do not write
 INTENT.md in program mode.
+
+## Program extension mode
+
+Entered when `pipeline_state.py route` returns `phase: define`,
+`mode: program-extension` (`inspect/done` or `define/active|blocked` with
+`STATE.milestone` null on a bound extension branch while every entry in
+`.project/ROADMAP.md` is `shipped` or `abandoned`).
+
+1. Read `.project/research/evidence-codebase.md`, `.project/research/DOCS-AUDIT.md`,
+   `.project/CHARTER.md`, `.project/SYNTHESIS.md`, and `.project/ROADMAP.md`.
+2. Present the brownfield ground truth from inspect (and collect any
+   doc-vs-code alignment rulings as in Brownfield mode).
+3. Ask the user what new capabilities or milestones they want to add and
+   whether any charter rules need to change (new vision, expanded
+   `Full scope: in`, modified or retired vetoes, updated constraints, or
+   program success criteria).
+4. If the user amends the charter, append each verbatim ruling under
+   `## Corrections` in `.project/CHARTER.md` (`- <date>: "<verbatim ruling>"`).
+   Never edit or delete text above `## Corrections` or earlier correction
+   entries. Run
+   `python3 <absolute check_handoffs.py> charter-correction --repo <absolute root>`
+   to verify the amendment is strictly append-only. Present **Outcome** (the
+   recorded rulings), **Review** linking the resolved absolute `CHARTER.md`
+   path, and **Next** asking to approve the charter corrections and proceed to
+   roadmap, or adjust.
+5. Once charter scope is settled (amended or unchanged), hand off to
+   `$gsd-path-roadmap` (`program propose --brief <absolute-file> --landing
+   <landing-sha>` or `pipeline_state.py transition` to `roadmap/active` with
+   event `"program extension roadmap started"`). Both transitions re-verify
+   append-only charter corrections against the fetched default branch. Do not
+   write `INTENT.md` in program-extension mode; per-milestone intent runs after
+   extension roadmap approval.
 
 ## Milestone mode
 

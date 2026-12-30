@@ -216,24 +216,12 @@ def _milestone_terminal(factory: Mapping[str, object], status: Mapping[str, obje
 
 
 def _program_extension(repo: Path, state: Mapping[str, object]) -> dict:
-    roadmap = _sibling("roadmap")
     pipeline_state = _sibling("pipeline_state")
     project = repo / ".project"
     path = project / "ROADMAP.md"
-    if not path.is_file():
+    if not path.is_file() or path.is_symlink():
         return {"available": False, "reason": "no program roadmap"}
-    text = pipeline_state._read_real_file(path, "ROADMAP.md")
-    terminal = roadmap.program_terminal(text)
-    shipped = (
-        state.get("phase") == "shipped"
-        and state.get("status") == "done"
-        and state.get("archive")
-    )
-    return {
-        "roadmap_terminal": terminal,
-        "extendable": bool(terminal and shipped),
-        "select_base_status": "complete" if terminal else None,
-    }
+    return pipeline_state.program_extension_status(repo, include_state=False)
 
 
 def enrich_status(repo: Path, status: Mapping[str, object]) -> dict:

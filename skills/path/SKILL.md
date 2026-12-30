@@ -599,20 +599,24 @@ this means every roadmap entry is terminal (`shipped` or `abandoned`).
 On an explicit extension request only, use the verified base and the next
 unused number above both the last roadmap ID and the largest archive prefix.
 Run the normal bind-next below, then enter inspect with milestone null.
-At inspect/done, rerun route. Only for main-track run-phase define/brownfield,
-instead of dispatching Define, run this guarded transition with the bundled
-helper and newly bound branch. Honor pending answers and stop on any failure.
+At inspect/done, rerun route. On a finished program, `route` returns
+`run-phase` `define` with mode `program-extension`. Run the guarded transition
+with the bundled helper and newly bound branch (honoring pending answers and
+stopping on any failure):
 
 ```text
 pipeline_state.py transition --repo <root> --expect-phase inspect --expect-status done --expect-branch <branch> --expect-milestone null --expect-archive null --set-phase define --set-status active --event "definition started"
 ```
 
-At define/active with milestone null, bypass milestone lookup and hand off
-directly to Roadmap. Resume ordinary Define only after roadmap approval
-assigns the milestone. Charter correction is not part of
-an extension yet. Stop if the request exceeds the approved charter. Otherwise
-route to [roadmap](ROADMAP.md) for `program propose` and explicit
-`approve --kind roadmap` approval. For conversion from a
+At `define/active` with milestone null (`mode: program-extension`), follow
+[define](DEFINE.md) in **Program extension mode** so the owner can optionally
+append verbatim charter rulings under `CHARTER.md`'s `## Corrections`
+(validated as append-only by `check_handoffs.py charter-correction`), then
+route to [roadmap](ROADMAP.md) for `program propose` (passing `--landing
+<validate-integrated-landing-sha>` to backfill `Integrated:` on the last
+shipped entry) and explicit `approve --kind roadmap` approval. Resume
+milestone-mode Define only after roadmap approval assigns the milestone. For
+conversion from a
 single milestone, finish integration first, restart normally and request
 program mode at define. Never convert a live ship transaction. Otherwise
 require `status: selected`, require its returned `base` to equal the exact
@@ -699,8 +703,9 @@ SYNTHESIS.md, and LESSONS.md stay active across milestones; they ship inside
 the ship commit but never archive.
 
 Poll `pipeline_state.py program-extension --repo <absolute-root>` to learn
-whether the shipped program is extendable (`extendable: true` when the
-roadmap is terminal and STATE is `shipped/done`).
+whether the shipped program is extendable (`extendable: true` only when the
+roadmap is terminal, STATE is `shipped/done`, and integration is verified;
+returns `next_id`, `next_branch`, `ship`, `landing`, `base`, and `mode`).
 
 ## Factory mode (unattended verified PR)
 

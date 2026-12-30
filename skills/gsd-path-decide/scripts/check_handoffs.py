@@ -1993,15 +1993,84 @@ def _milestone_blocks(text: str) -> List[Tuple[str, str, str, str]]:
     return blocks
 
 
-def _head_file(root: Path, relative: str) -> Optional[str]:
+def _commit_file(root: Path, rev: str, relative: str) -> Optional[str]:
     result = subprocess.run(
-        ["git", "show", f"HEAD:{relative}"],
+        ["git", "show", f"{rev}:{relative}"],
         cwd=root,
         capture_output=True,
         encoding="utf-8", errors="replace",
         check=False,
     )
     return result.stdout if result.returncode == 0 else None
+
+
+def _head_file(root: Path, relative: str) -> Optional[str]:
+    return _commit_file(root, "HEAD", relative)
+
+
+def validate_charter_correction(
+    root: Path,
+    project_dir: str = DEFAULT_PROJECT_DIR,
+    *,
+    base_rev: str = "HEAD",
+) -> Dict[str, object]:
+    """Verify any change to committed CHARTER.md is append-only under ## Corrections."""
+    del project_dir  # CHARTER.md is program-level at .project/CHARTER.md.
+    relative = f"{DEFAULT_PROJECT_DIR}/CHARTER.md"
+    before = _commit_file(root, base_rev, relative)
+    if before is None:
+        return {"phase": "charter-correction", "changed": False, "added": 0}
+    after = _read(root, relative)
+    if after == before:
+        return {"phase": "charter-correction", "changed": False, "added": 0}
+    raw = (root / relative).read_bytes()
+    if b"\r" in raw.replace(b"\r\n", b""):
+        raise HandoffError("CHARTER.md amendment must not contain a lone carriage return")
+    heading_re = re.compile(r"(?m)^## Corrections[ \t]*$")
+    before_match = heading_re.search(before)
+    after_match = heading_re.search(after)
+    if after_match is None:
+        raise HandoffError("CHARTER.md amendments must be appended under ## Corrections")
+    if before_match is not None:
+        before_prefix = before[: before_match.end()]
+        after_prefix = after[: after_match.end()]
+        if after_prefix != before_prefix:
+            raise HandoffError(
+                "CHARTER.md content outside ## Corrections is immutable; append rulings under ## Corrections"
+            )
+        before_tail = before[before_match.end() :]
+        after_tail = after[after_match.end() :]
+    else:
+        before_stripped = before.rstrip("\r\n")
+        after_before_heading = after[: after_match.start()].rstrip("\r\n")
+        if after_before_heading != before_stripped:
+            raise HandoffError(
+                "CHARTER.md content outside ## Corrections is immutable; append rulings under ## Corrections"
+            )
+        before_tail = ""
+        after_tail = after[after_match.end() :]
+    if re.search(r"(?m)^##\s+", after_tail):
+        raise HandoffError("CHARTER.md ## Corrections must not add new top-level sections")
+    before_lines = before_tail.rstrip("\r\n").splitlines()
+    after_lines = after_tail.rstrip("\r\n").splitlines()
+    if after_lines[: len(before_lines)] != before_lines:
+        raise HandoffError("CHARTER.md ## Corrections is append-only; existing entries cannot be edited or removed")
+    added_lines = [line for line in after_lines[len(before_lines) :] if line.strip()]
+    if not added_lines:
+        raise HandoffError("CHARTER.md amendment must append at least one ruling under ## Corrections")
+    bullets = 0
+    for line in added_lines:
+        if line.startswith("- "):
+            bullets += 1
+        elif not line.startswith("  "):
+            raise HandoffError(
+                "CHARTER.md ## Corrections entries must be bullet items starting with '- '"
+            )
+        if re.search(r"<[^>\n]+>", _common.strip_code_spans(_strip_comments(line))):
+            raise HandoffError("CHARTER.md ## Corrections still contains a placeholder")
+    if bullets == 0:
+        raise HandoffError("CHARTER.md ## Corrections entries must start with '- '")
+    return {"phase": "charter-correction", "changed": True, "added": bullets}
 
 
 def _without_roadmap_mutable_fields(block: str) -> str:
@@ -2119,7 +2188,7 @@ def validate_roadmap(
             if milestone not in raw_by_id:
                 raise HandoffError(f"ROADMAP.md removed existing {milestone}")
             new_block = raw_by_id[milestone]
-            if status == "abandoned" and new_block != old_block:
+            if status == "abandoned" and new_block.rstrip("\r\n") != old_block.rstrip("\r\n"):
                 raise HandoffError(f"ROADMAP.md changed abandoned {milestone}")
             shipped_changed = _without_roadmap_mutable_fields(
                 new_block
@@ -3309,7 +3378,18 @@ def parser() -> argparse.ArgumentParser:
     argument_parser = argparse.ArgumentParser(description=__doc__)
     argument_parser.add_argument(
         "phase",
-        choices=("intent", "research", "decide", "roadmap", "patch", "plan", "wave", "final", "effective-contract"),
+        choices=(
+            "intent",
+            "research",
+            "decide",
+            "roadmap",
+            "charter-correction",
+            "patch",
+            "plan",
+            "wave",
+            "final",
+            "effective-contract",
+        ),
     )
     argument_parser.add_argument("--repo", type=Path, required=True)
     argument_parser.add_argument(
@@ -3422,6 +3502,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "research": validate_research,
                 "decide": validate_decide,
                 "roadmap": validate_roadmap,
+                "charter-correction": validate_charter_correction,
                 "patch": validate_patch_findings,
                 "plan": validate_plan,
                 "final": validate_final,

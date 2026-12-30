@@ -212,9 +212,14 @@ class ProgramTests(unittest.TestCase):
                         self.command(self.repo, "propose", "--brief", str(brief), error=reason)
                     charter = project / "CHARTER.md"
                     brief.write_text(draft, encoding="utf-8")
-                    charter.write_text('## Corrections\n- 2026-12-29: "Allow exports."\n', encoding="utf-8")
+                    charter.write_text("# Rewritten\n## Corrections\n", encoding="utf-8")
                     self.command(self.repo, "propose", "--brief", str(brief), error="landed")
-                    git(self.repo, "restore", str(charter))
+                    charter.write_text("## Corrections\n", encoding="utf-8")
+                    if os.name != "nt":  # Git on Windows does not track the executable bit.
+                        charter.chmod(0o755)
+                        self.command(self.repo, "propose", "--brief", str(brief), error="landed")
+                        charter.chmod(0o644)
+                    charter.write_text('## Corrections\n- 2026-12-29: "Allow exports."\n', encoding="utf-8")
                     lessons = project / "LESSONS.md"
                     lessons.write_text("# Lessons\n- Keep it\n", encoding="utf-8")
                     self.command(self.repo, "propose", "--brief", str(brief), error="landed")
@@ -336,7 +341,7 @@ class ProgramTests(unittest.TestCase):
         self.assertEqual(pipeline_state.route_state(repo)["route"]["phase"], "inspect")
         transition("inspection complete", status="done")
         route = pipeline_state.route_state(repo)["route"]
-        self.assertEqual((route["action"], route["phase"], route["mode"]), ("run-phase", "define", "brownfield"))
+        self.assertEqual((route["action"], route["phase"], route["mode"]), ("run-phase", "define", "program-extension"))
         bundle = Path(__file__).resolve().parents[1] / "skills/path"
         router = (bundle / "SKILL.md").read_text(encoding="utf-8").split("explicit extension request")[1]
         script, *args = shlex.split(router.split("```text")[1].split("```")[0])
@@ -449,7 +454,7 @@ class ProgramTests(unittest.TestCase):
         transition("review resumed", status="active")
         self.assertEqual(self.command(repo, "propose", "--brief", str(brief))["status"], "awaiting-approval")
         for slug, text, draft, reason in [
-            ("export", amended, candidate, "landed"),
+            ("export", original + "\n## Extra\n- Nope\n", candidate, "landed"),
             ("export", "replacement", candidate, "landed"),
             ("export", original, candidate.replace("First release", "changed", 1), "history"),
             ("export", original, history + hidden, "landed"),
@@ -459,6 +464,8 @@ class ProgramTests(unittest.TestCase):
                 charter.write_text(text, encoding="utf-8")
                 roadmap.write_text(draft, encoding="utf-8")
                 refuse(reason, slug)
+        charter.write_text(original, encoding="utf-8")
+        roadmap.write_text(candidate, encoding="utf-8")
         git(repo, "commit", "-am", "checkpoint the proposed roadmap")
         state_checkpoint.checkpoint_approval(repo, "roadmap", git(repo, "rev-parse", "HEAD"), selected_milestone="export")
         self.assertEqual(pipeline_state.route_state(repo)["route"]["phase"], "define")

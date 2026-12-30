@@ -98,12 +98,19 @@ updated code. A single-milestone project can start a program at this new
 boundary through charter approval, research and decisions. Existing archives
 keep their numbers.
 
-`program-extension` is read-only. Stop if the charter must change. The first
-new entry can depend only on shipped milestones.
+`program-extension` is read-only and reports `extendable: true` only when the
+roadmap is terminal, STATE is `shipped/done`, and integration is verified
+(along with `next_id`, `next_branch`, `ship`, `landing`, `base`, and `mode`).
+At `define/active` (`mode: program-extension`), the owner may append verbatim
+charter rulings under `CHARTER.md`'s `## Corrections` (validated as
+append-only by `check_handoffs.py charter-correction`). The first new entry
+can depend only on shipped milestones.
 
 At `program propose` and every roadmap approval, Path checks the working tree
 against the default branch last fetched from origin for changes to finished
-program history (only new roadmap entries and appended lessons are allowed):
+program history (only new roadmap entries, `Integrated: null` backfill on the
+last shipped entry to an ancestor landing SHA, append-only `CHARTER.md`
+`## Corrections`, and appended lessons are allowed):
 whoever can push to that branch, or rewrite the control paths that the guard
 hook protects (`.project/STATE.md` and the Git folder), is outside what this
 check can stop, and the pull request against the real default branch is the
@@ -114,9 +121,9 @@ Use tracker briefs as input. The roadmapper translates them to the
 IDs in scope. Supply one or more consecutive Markdown entries starting at
 `### M002 — saved-searches` for a project whose M001 has shipped. Leave
 status pending and Archive and Integrated null. Run `program propose --repo
-"$checkout" --brief "$absolute_file"`. Review the proposed roadmap and
-approve it through the existing roadmap gate. This command never approves
-work or writes back to the tracker.
+"$checkout" --brief "$absolute_file" --landing "$landing_sha"`. Review the
+proposed roadmap and approve it through the existing roadmap gate. This command
+never approves work or writes back to the tracker.
 
 ## Agent and concurrency contract
 
