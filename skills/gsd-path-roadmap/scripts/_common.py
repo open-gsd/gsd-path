@@ -1077,13 +1077,19 @@ def fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def make_in_folder(folder: Path, make: Callable[[], Any] = lambda: None) -> Any:
+def make_in_folder(folder: Path, make: Callable[[], Any] = lambda: None, created: Optional[List[Path]] = None) -> Any:
     """Create folder and run make in it, again when a worktree check removed the empty folder in between."""
     for tries_left in reversed(range(20)):
         try:
-            folder.mkdir(parents=True, exist_ok=True)
+            if created is None:
+                folder.mkdir(parents=True, exist_ok=True)
+            elif not os.path.lexists(folder):
+                for parent in reversed((folder, *folder.parents)):
+                    if not os.path.lexists(parent):
+                        parent.mkdir()
+                        created.insert(0, parent)
         except (FileNotFoundError, FileExistsError):
-            if tries_left:
+            if tries_left and (not os.path.lexists(folder) or folder.is_dir()):
                 continue
             raise
         try:
