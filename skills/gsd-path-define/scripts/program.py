@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -358,6 +359,20 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
     project = repo / ".project"
     original = check_handoffs._head_file(repo, ".project/ROADMAP.md")
     terminal = original and roadmap.program_terminal(original)
+    if not reslice and state.branch and ps._optional_rev(repo, "HEAD"):
+        path = ps._git_path(repo, ps.BIND_NEXT_JOURNAL_DIR) / f"M{ps._bound_branch_number(state.branch):03d}.json"
+        if os.path.lexists(path):
+            binding = ps._read_json(path)
+            base = binding.get("base")
+            if (binding.get("branch") != state.branch or binding.get("stage") != "retired"
+                    or not re.fullmatch("[0-9a-f]{40}", str(base)) or not ps._is_ancestor(repo, base, "HEAD")):
+                raise Error("invalid extension binding")
+        else:
+            remote = f"refs/remotes/origin/{state.default_branch}"
+            base = git(repo, "merge-base", "HEAD", remote) if terminal or ps._optional_rev(repo, f"{remote}:.project/ROADMAP.md") else None
+        if (base and ps._optional_rev(repo, f"{base}:.project/ROADMAP.md")
+                and git(repo, "diff", "--name-only", base, "HEAD", "--", ".project/ROADMAP.md")):
+            raise Error("program extension must preserve committed roadmap history")
     if candidate is not None and not terminal:
         return
     if reslice:
@@ -391,10 +406,13 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
     if original:
         if not terminal:
             raise Error("program still has work, request a boundary re-slice")
-        if git(repo, "status", "--porcelain", "--no-renames", "--", ".project/CHARTER.md"):
+        def changed(*paths):
+            return (git(repo, "diff", "--name-only", "--no-renames", base, "HEAD", "--", *paths)
+                    or git(repo, "status", "--porcelain", "--no-renames", "--untracked-files=all", "--", *paths))
+        if changed(".project/CHARTER.md"):
             raise Error("extension requires unchanged CHARTER.md")
-        if git(repo, "status", "--porcelain", "--no-renames", "--untracked-files=all", "--",
-               ".project/archive", ".project/LESSONS.md", ".project/MEMBERS.md", ".project/SYNTHESIS.md"):
+        if (changed(".project/archive", ".project/LESSONS.md", ".project/MEMBERS.md", ".project/SYNTHESIS.md")
+                or not ps._run_git(repo, "show", ":.project/ROADMAP.md").stdout.startswith(original)):
             raise Error("program extension must preserve settled decisions and project history")
     elif state.phase != "roadmap":
         raise Error("approve a charter, research and decisions before a first roadmap")

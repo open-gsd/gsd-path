@@ -198,6 +198,7 @@ class ProgramTests(unittest.TestCase):
                     branch=branch, default_branch="trunk"), encoding="utf-8")
                 self.commit(self.repo)
                 head = git(self.repo, "rev-parse", "HEAD")
+                git(self.repo, "push", "origin", "HEAD:trunk")
                 brief.write_text(draft.replace("Status: pending", "Status: shipped"), encoding="utf-8")
                 self.command(self.repo, "propose", "--brief", str(brief), error="pending")
                 self.assertEqual(git(self.repo, "status", "--porcelain"), "")
@@ -291,6 +292,25 @@ class ProgramTests(unittest.TestCase):
             return (project / "STATE.md").read_bytes(), roadmap.read_bytes()
 
         synthesis = project / "SYNTHESIS.md"
+
+        def committed_edits(approve):
+            saved = drafts()
+            edits = [(charter, b"changed"), (synthesis, b"changed"), (project / "archive/001-demo/MANIFEST.md", None),
+                     (roadmap, saved[1].replace(b"First release", b"Changed release"))]
+            for path, data in edits:
+                with self.subTest(committed=path.name, approve=approve):
+                    path.unlink() if data is None else path.write_bytes(data)
+                    git(repo, "commit", "-m", "inspect edit", "--", str(path))
+                    head, before = git(repo, "rev-parse", "HEAD"), drafts()
+                    args = ("approve", "--kind", "roadmap", "--milestone", "export", "--expected-head", head) if approve else (
+                        "program", "propose", "--brief", str(brief))
+                    result = subprocess.run([sys.executable, "-B", str(PIPELINE_STATE_SCRIPT), *args, "--repo", str(repo)], capture_output=True)
+                    self.assertEqual((result.returncode, drafts(), git(repo, "rev-parse", "HEAD")), (1, before, head))
+                git(repo, "reset", "--hard", base)
+                (project / "STATE.md").write_bytes(saved[0])
+                roadmap.write_bytes(saved[1])
+
+        committed_edits(False)
         for path in (synthesis, project / "LESSONS.md"):
             with self.subTest(propose=path.name):
                 before = drafts()
@@ -302,6 +322,7 @@ class ProgramTests(unittest.TestCase):
                 self.assertEqual(drafts(), before)
             git(repo, "restore", str(path))
         self.command(repo, "propose", "--brief", str(brief))
+        committed_edits(True)
         candidate = history + appendix
         self.assertIsNone(pipeline_state.load_state(repo)[0].milestone)
         with self.assertRaisesRegex(program.Error, "approval requires"):
