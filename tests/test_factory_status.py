@@ -147,6 +147,14 @@ class FactoryStatusTests(unittest.TestCase):
         self.assertEqual(payload["next_branch"], "gsd-path/M002")
         self.assertEqual(payload["ship"], ship_sha)
         self.assertEqual(payload["mode"], "direct")
+        proof = factory_status.snapshot(published)["completion"]["proof"]
+        with mock.patch.object(integration, "validate_integrated", return_value=proof):
+            (published / ".project/ROADMAP.md").write_text(roadmap_text(), encoding="utf-8")
+            intermediate = factory_status.snapshot(published)["factory_snapshot"]["program_extension"]
+            self.assertTrue(intermediate["integrated"])
+            self.assertFalse(intermediate["extendable"])
+            self.assertIn("non-terminal", intermediate["reason"])
+        run_git(published, "restore", ".project/ROADMAP.md")
         config = self.home / ".gsd-path/config.json"
         config.parent.mkdir(exist_ok=True)
         for mode in ("off", "verified-pr"):

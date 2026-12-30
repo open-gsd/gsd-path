@@ -100,7 +100,7 @@ class ProgramExtensionFollowupTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
 
-    def _make_shipped_program(self) -> tuple[Path, Path, str, str]:
+    def _make_shipped_program(self, *, pending: bool = False) -> tuple[Path, Path, str, str]:
         """Create a shipped external-landing program with a merged landing, published tag, and deleted remote branch."""
         from scripts import integration
         from tests.test_archive_milestone import ArchiveMilestoneTests
@@ -124,6 +124,8 @@ class ProgramExtensionFollowupTests(unittest.TestCase):
             archive="null",
             integrated="null",
         )
+        if pending:
+            roadmap_active += _roadmap_entry(2, "later", depends="[M001]")
         (project / "ROADMAP.md").write_text(roadmap_active, encoding="utf-8")
         run_git(repo, "add", ".project")
         run_git(repo, "commit", "-q", "-m", "program: record charter, synthesis, and active roadmap")
@@ -135,6 +137,7 @@ class ProgramExtensionFollowupTests(unittest.TestCase):
         pipeline_state.record_shipment(
             repo,
             ".project/archive/001-demo",
+            "archive preflight passed; shipment recorded" if pending else
             "archive preflight passed; shipment recorded; program complete",
         )
         run_git(repo, "add", ".project")
@@ -220,6 +223,18 @@ class ProgramExtensionFollowupTests(unittest.TestCase):
         self.assertFalse(before["integrated"])
         self.assertFalse(before["extendable"])
         self.assertTrue(before.get("reason"))
+
+    def test_verified_intermediate_shipment_explains_pending_work(self):
+        from scripts import factory_status
+
+        repo, _, ship, landing = self._make_shipped_program(pending=True)
+        command = json.loads(_run_py(PIPELINE_STATE, "program-extension", "--repo", str(repo)).stdout)
+        factory = factory_status.snapshot(repo)["factory_snapshot"]["program_extension"]
+        for result in (command, factory):
+            self.assertTrue(result["integrated"])
+            self.assertEqual((result["ship"], result["landing"]), (ship, landing))
+            self.assertFalse(result["extendable"])
+            self.assertIn("non-terminal", result["reason"])
 
     def test_end_to_end_extension_with_charter_corrections_and_landing_backfill(self) -> None:
         repo, _, ship_sha, landing_sha = self._make_shipped_program()
@@ -379,6 +394,8 @@ class ProgramExtensionFollowupTests(unittest.TestCase):
             encoding="utf-8",
         )
         charter.write_text(CHARTER_TEMPLATE.replace("Telemetry — owner veto", "Allowed now"), encoding="utf-8")
+        run_git(repo, "add", ".project/CHARTER.md")
+        run_git(repo, "commit", "-qm", "draft: change approved charter", "--", ".project/CHARTER.md")
         bad_check = _run_py(CHECK_HANDOFFS, "charter-correction", "--repo", str(repo), check=False)
         self.assertNotEqual(bad_check.returncode, 0)
         self.assertIn("outside ## Corrections is immutable", bad_check.stderr)
@@ -393,6 +410,9 @@ class ProgramExtensionFollowupTests(unittest.TestCase):
         )
         self.assertNotEqual(bad_propose.returncode, 0)
         self.assertIn("landed", bad_propose.stderr)
+
+        run_git(repo, "reset", "--soft", base_head)
+        run_git(repo, "restore", "--staged", ".project/CHARTER.md")
 
         # 6. Fabricated non-ancestor landing SHA is refused.
         charter.write_text(

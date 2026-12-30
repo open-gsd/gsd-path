@@ -506,9 +506,15 @@ def _remove_checkpoint_temporary(path: Path) -> None:
         temporary.unlink()
 
 
-def _converge_checkpoint_file(path: Path, before: str, after: str, label: str) -> None:
+def _read_approval_roadmap(path: Path, kind: str) -> str:
+    if kind == "roadmap":
+        return pipeline_state._extension_roadmap(path)
+    return pipeline_state._read_real_file(path, "ROADMAP.md")
+
+
+def _converge_checkpoint_file(path: Path, before: str, after: str, label: str, kind: str) -> None:
     _remove_checkpoint_temporary(path)
-    current = pipeline_state._read_real_file(path, label)
+    current = _read_approval_roadmap(path, kind) if label == "ROADMAP.md" else pipeline_state._read_real_file(path, label)
     if current not in {before, after}:
         raise PipelineStateError(f"{label} drifted during checkpoint recovery" + _RESUME_HINT)
     if current != after:
@@ -575,14 +581,14 @@ def _resume_checkpoint_locked(
             state_path,
             str(transaction["state_before"]),
             str(transaction["state_after"]),
-            "STATE.md",
+            "STATE.md", str(transaction["kind"]),
         )
         if roadmap_path is not None:
             _converge_checkpoint_file(
                 roadmap_path,
                 str(transaction["roadmap_before"]),
                 str(transaction["roadmap_after"]),
-                "ROADMAP.md",
+                "ROADMAP.md", str(transaction["kind"]),
             )
     else:
         if pipeline_state._worktree_changes(repo):
@@ -590,7 +596,7 @@ def _resume_checkpoint_locked(
         if pipeline_state._read_real_file(state_path, "STATE.md") != transaction["state_after"]:
             raise PipelineStateError("completed checkpoint has the wrong STATE.md")
         if roadmap_path is not None and (
-            pipeline_state._read_real_file(roadmap_path, "ROADMAP.md")
+            _read_approval_roadmap(roadmap_path, str(transaction["kind"]))
             != transaction["roadmap_after"]
         ):
             raise PipelineStateError("completed checkpoint has the wrong ROADMAP.md")
@@ -842,7 +848,7 @@ def checkpoint_approval(
                 raise PipelineStateError("roadmap approval is legal only on the active track")
             assert selected_milestone is not None
             roadmap_path = project / "ROADMAP.md"
-            roadmap_before = pipeline_state._read_real_file(roadmap_path, "ROADMAP.md")
+            roadmap_before = _read_approval_roadmap(roadmap_path, kind)
             if kind == "roadmap-reslice":
                 baseline_before = pipeline_state._read_real_file(project / "ROADMAP.before-reslice.md", "re-slice baseline")
             roadmap_after = _reslice_roadmap(
@@ -958,7 +964,7 @@ def defer_approval(
                 raise PipelineStateError("roadmap approval is legal only on the active track")
             assert selected_milestone is not None
             roadmap_path = project / "ROADMAP.md"
-            roadmap_before = pipeline_state._read_real_file(roadmap_path, "ROADMAP.md")
+            roadmap_before = _read_approval_roadmap(roadmap_path, kind)
             if kind == "roadmap-reslice":
                 baseline = project / "ROADMAP.before-reslice.md"
                 roadmap_after = _reslice_roadmap(

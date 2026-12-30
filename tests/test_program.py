@@ -262,10 +262,30 @@ class ProgramTests(unittest.TestCase):
         path = project / "ROADMAP.md"
         path.write_text(history, encoding="utf-8")
         self.commit(self.repo)
+        pending_ref = git(self.repo, "rev-parse", "HEAD^")
         state = pipeline_state.load_state(self.repo)[0]
         brief = self.root / "brief.md"
         draft = _roadmap_entry(2, "second", depends="[M001]")
         brief.write_text(draft, encoding="utf-8")
+        synthesis = project / "SYNTHESIS.md"
+        saved = synthesis.read_bytes()
+        synthesis.write_bytes(b"# Changed\n")
+        with self.assertRaisesRegex(program.Error, "landed"):
+            program.validate_proposal(self.repo, state, brief=brief)
+        synthesis.write_bytes(saved)
+        charter = project / "CHARTER.md"
+        if os.name != "nt":
+            charter.chmod(0o755)
+            with self.assertRaisesRegex(program.Error, "landed"):
+                program.validate_proposal(self.repo, state, candidate=history + draft, selected="second")
+            charter.chmod(0o644)
+        approved = charter.read_bytes()
+        charter.write_text("# Rewritten charter\n", encoding="utf-8")
+        self.commit(self.repo)
+        with self.assertRaisesRegex(check_handoffs.HandoffError, "Corrections"):
+            check_handoffs.validate_charter_correction(self.repo)
+        charter.write_bytes(approved)
+        self.commit(self.repo)
         sha = "f" * 40
         candidate = "# Roadmap\n\n## Milestones\n\n" + _roadmap_entry(
             1, "first", status="shipped", archive=".project/archive/001-first", integrated=sha) + draft
@@ -279,19 +299,49 @@ class ProgramTests(unittest.TestCase):
                 with self.assertRaisesRegex(program.Error, "fetched default branch"):
                     program.validate_proposal(self.repo, state, candidate=candidate, selected="second")
 
+        path.write_text(candidate.removesuffix(draft), encoding="utf-8")
+        self.commit(self.repo)
+        with self.assertRaisesRegex(program.Error, "fetched default branch"):
+            program.validate_proposal(self.repo, state, candidate=candidate, selected="second")
         path.write_text(candidate, encoding="utf-8")
         self.commit(self.repo)
         head = git(self.repo, "rev-parse", "HEAD")
         for missing in (False, True):
             with self.subTest(committed=True, missing=missing):
                 if not missing:
-                    git(self.repo, "update-ref", "refs/remotes/origin/trunk", "HEAD~2")
+                    git(self.repo, "update-ref", "refs/remotes/origin/trunk", pending_ref)
                 else:
                     git(self.repo, "update-ref", "-d", "refs/remotes/origin/trunk")
                 with self.assertRaisesRegex(program.Error, "fetched default branch"):
                     state_checkpoint.checkpoint_approval(
                         self.repo, "roadmap", head, selected_milestone="second")
                 self.assertEqual(path.read_text(encoding="utf-8"), candidate)
+
+    def test_four_digit_dependencies_survive_proposal_and_approval(self):
+        from scripts import state_checkpoint
+        from tests.test_program_extension import _roadmap_entry
+
+        project = self.repo / ".project"
+        git(self.repo, "switch", "-c", "gsd-path/M1000")
+        (project / "STATE.md").write_text(state_text(
+            phase="roadmap", status="active", milestone="null", branch="gsd-path/M1000",
+            default_branch="trunk"), encoding="utf-8")
+        path = project / "ROADMAP.md"
+        history = "# Roadmap\n\n## Milestones\n\n" + _roadmap_entry(
+            999, "prior", status="shipped", archive=".project/archive/999-prior")
+        path.write_text(history, encoding="utf-8")
+        self.commit(self.repo)
+        head = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "push", "origin", "HEAD:trunk")
+        brief = self.root / "brief.md"
+        first = _roadmap_entry(1000, "next-step", depends="[M999]")
+        second = _roadmap_entry(1001, "later", depends="[M1000]")
+        brief.write_text(first + second, encoding="utf-8")
+        result = self.command(self.repo, "propose", "--brief", str(brief))
+        self.assertEqual(result["milestones"], ["M1000", "M1001"])
+        state_checkpoint.checkpoint_approval(self.repo, "roadmap", head, selected_milestone="next-step")
+        self.assertEqual(path.read_text(encoding="utf-8"),
+                         history + first.replace("Status: pending", "Status: active") + second)
 
     def test_archive_gap_and_crlf_history_survive_proposal_and_approval(self):
         from scripts import state_checkpoint

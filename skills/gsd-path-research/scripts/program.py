@@ -348,32 +348,29 @@ def synchronize(repo, queue, row, state):
     return {"status": "synchronized", "head": merge, "base": latest}
 
 
-def _is_landed_ancestor(repo, sha, ref):
-    return (
-        ps._optional_rev(repo, f"{sha}^{{commit}}") == sha
-        and ps._is_ancestor(repo, sha, ref)
-    )
+def _require_landing(repo, sha, ref):
+    if not ref.startswith("refs/remotes/origin/"):
+        raise Error("landing SHA requires a finished roadmap on the fetched default branch")
+    if ps._optional_rev(repo, f"{sha}^{{commit}}") != sha or not ps._is_ancestor(repo, sha, ref):
+        raise Error("a finished program only grows: landing SHA is not an ancestor of the fetched default branch")
 
 
 def landed_history(repo, state, candidate):
-    """Return the roadmap of a finished program on the fetched default branch; refuse any rewrite of what landed."""
     if __package__:
         from . import check_handoffs
     else:
         import check_handoffs
-    ref = f"refs/remotes/origin/{state.default_branch}"
-    landed = _common.run_git(repo, "show", f"{ref}:.project/ROADMAP.md")
-    if landed.returncode or not roadmap.program_terminal(landed.stdout):
-        return None
+    ref, landed_roadmap = ps._program_baseline(repo, state)
+    if not landed_roadmap or not roadmap.program_terminal(landed_roadmap):
+        return ref, landed_roadmap, ""
     kept = [".project/" + name for name in ("SYNTHESIS.md", "MEMBERS.md", "archive")]
     changed = git(repo, "diff", "--name-only", "--no-renames", "-z", ref, "--", *kept).split("\0")[:-1]
-    landed_roadmap = landed.stdout
     matched = roadmap.shipped_integrated_prefix(landed_roadmap, candidate)
     if matched is None:
         raise Error("a finished program only grows: restore the history that the default branch has landed")
     filled_prefix, filled_sha = matched
-    if filled_sha is not None and not _is_landed_ancestor(repo, filled_sha, ref):
-        raise Error("a finished program only grows: landing SHA is not an ancestor of the fetched default branch")
+    if filled_sha is not None:
+        _require_landing(repo, filled_sha, ref)
     appendix = candidate[len(filled_prefix):]
     added = appendix.splitlines()
     entry = next(filter(None, added), None)
@@ -393,11 +390,11 @@ def landed_history(repo, state, candidate):
             or lessons != settled and (not lessons.startswith(base := settled.rstrip())  # Abandon strips the end.
                                        or base and not lessons[len(base):lessons.find("\n", len(base)) + 1].isspace()
                                        or lessons and b"\r" in (repo / ".project/LESSONS.md").read_bytes().replace(b"\r\n", b""))
-            or "=> 100755" in git(repo, "diff", "--summary", ref, "--", ".project/CHARTER.md", ".project/LESSONS.md", ".project/ROADMAP.md")
+            or "=> 100755" in git(repo, "diff", "--summary", ref, "--", ".project/LESSONS.md", ".project/ROADMAP.md")
             or any(ps._optional_rev(repo, f"{ref}:" + "/".join(path.split("/")[:3])) for path in changed)
             or git(repo, "ls-files", "--others", "--exclude-standard", "--", ".project/archive")):
         raise Error("a finished program only grows: restore the history that the default branch has landed")
-    return landed_roadmap
+    return ref, landed_roadmap, appendix
 
 
 def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None, reslice=False, landing=None):
@@ -408,12 +405,13 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
     if candidate is None and (not brief or not brief.is_absolute()):
         raise Error("propose requires --brief ABSOLUTE-PATH")
     project = repo / ".project"
-    history = landed_history(repo, state, candidate if candidate is not None else
-                             ps._optional_real_file(project / "ROADMAP.md", "ROADMAP.md") or "")
-    if history is None or reslice:
-        baseline, original = ps._local_program_baseline(repo, state)
-    else:
-        baseline, original = f"refs/remotes/origin/{state.default_branch}", history
+    target = project / "ROADMAP.md"
+    candidate_text = candidate
+    if candidate_text is None:
+        candidate_text = ps._extension_roadmap(target) if target.exists() else ""
+    baseline, original, appendix = landed_history(repo, state, candidate_text)
+    if reslice:
+        original = check_handoffs._head_file(repo, ".project/ROADMAP.md")
     terminal = original and roadmap.program_terminal(original)
     if candidate is not None and not terminal:
         return
@@ -445,11 +443,6 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
     for name in ("CHARTER.md", "SYNTHESIS.md"):
         if not ps._read_real_file(project / name, name).strip():
             raise Error(f"missing program input: {name}")
-    if history is None and terminal:
-        try:
-            check_handoffs.validate_charter_correction(repo, base_rev=baseline)
-        except check_handoffs.HandoffError as error:
-            raise Error(str(error)) from error
     if original:
         if not terminal:
             raise Error("program still has work, request a boundary re-slice")
@@ -457,23 +450,14 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
         raise Error("approve a charter, research and decisions before a first roadmap")
     base_prefix = original
     if landing is not None:
-        if history is None:
-            raise Error("landing SHA requires a finished roadmap on the fetched default branch")
+        _require_landing(repo, landing, baseline)
         base_prefix = roadmap.fill_shipped_integrated(original, landing)
-        if not _is_landed_ancestor(repo, landing, baseline):
-            raise Error("landing SHA is not an ancestor of the fetched default branch")
     if candidate is None:
         appendix = ps._read_real_file(brief, "brief").strip() + "\n"
         prefix = base_prefix or "# Roadmap\n\n## Milestones\n\n"
         candidate = prefix + ("" if prefix.endswith("\n") else "\n") + appendix
     else:
-        matched = roadmap.shipped_integrated_prefix(original, candidate)
-        if matched is None:
-            raise Error("program extension must preserve roadmap and archive history")
-        matched_prefix, filled_sha = matched
-        if filled_sha is not None and history is None:
-            raise Error("landing SHA requires a finished roadmap on the fetched default branch")
-        appendix = candidate[len(matched_prefix):].lstrip("\n")
+        appendix = appendix.lstrip("\n")
     entries = roadmap.roadmap_blocks(appendix)
     if not entries or entries[0]["start"] or "gsd-path/" + entries[0]["id"] != state.branch:
         raise Error("first brief heading must match the next bound milestone ID")
@@ -499,7 +483,7 @@ def propose(repo, brief, *, landing=None):
     state = ps.load_state(repo)[0]
     target = repo / ".project/ROADMAP.md"
     original, base_prefix, candidate, entries = validate_proposal(repo, state, brief=brief, landing=landing)
-    if target.exists() and ps._read_real_file(target, "ROADMAP.md") not in (original, base_prefix, candidate):
+    if target.exists() and ps._extension_roadmap(target) not in (original, base_prefix, candidate):
         raise Error("preserve the existing roadmap draft before proposing another")
     if state.phase == "define":
         ps.transition_state(repo, state.json(), {"phase": "roadmap"}, "program extension roadmap started")

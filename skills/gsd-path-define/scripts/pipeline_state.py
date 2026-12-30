@@ -257,9 +257,13 @@ def _track_root(repo: Path, project_dir: str) -> Path:
 def _read_real_file(path: Path, label: str) -> str:
     if path.is_symlink() or not path.is_file():
         raise PipelineStateError(f"{label} must be a real file: {path}")
-    if path.name in {"ROADMAP.md", "ROADMAP.before-reslice.md"}:
-        return path.read_bytes().decode("utf-8")
     return path.read_text(encoding="utf-8")
+
+
+def _extension_roadmap(path: Path) -> str:
+    if path.is_symlink() or not path.is_file():
+        raise PipelineStateError(f"ROADMAP.md must be a real file: {path}")
+    return path.read_bytes().decode("utf-8")
 
 
 def _optional_real_file(path: Path, label: str) -> Optional[str]:
@@ -671,35 +675,42 @@ def _local_program_baseline(repo: Path, state: PipelineState) -> tuple[str, Opti
                        and row["fields"].get("Status", (-1, ""))[1] == "abandoned"
                        for row in roadmap.roadmap_blocks(current)):
         return "HEAD", current
-    if state.milestone is not None or (current and roadmap.program_terminal(current)):
+    if state.milestone is not None:
         return "HEAD", current
     if not current and not _optional_rev(repo, "HEAD"):
         return "HEAD", current
     changes = _common.run_git(repo, "log", "--first-parent", "--format=%H", "--", ".project/ROADMAP.md")
     if changes.returncode:
         raise PipelineStateError(changes.stderr.strip())
-    for revision in changes.stdout.splitlines()[1:]:
+    baseline = None
+    for revision in changes.stdout.splitlines():
         prior = _common.run_git(repo, "show", f"{revision}:.project/ROADMAP.md")
         if prior.returncode:
             break
         if roadmap.program_terminal(prior.stdout):
-            return revision, prior.stdout
-    return "HEAD", current
+            baseline = revision, prior.stdout
+        elif baseline:
+            break
+    return baseline or ("HEAD", current)
+
+
+def _program_baseline(repo: Path, state: PipelineState) -> tuple[str, Optional[str]]:
+    ref = f"refs/remotes/origin/{state.default_branch}"
+    shown = _common.run_git(repo, "show", f"{ref}:.project/ROADMAP.md")
+    if not shown.returncode and roadmap.program_terminal(shown.stdout):
+        return ref, shown.stdout
+    return _local_program_baseline(repo, state)
 
 
 def _terminal_program_roadmap(
     resolved: Path,
     state: PipelineState,
     lookahead: bool,
-) -> Optional[str]:
+) -> Optional[tuple[str, str]]:
     if lookahead or state.milestone is not None or state.phase not in {"inspect", "define", "roadmap"}:
         return None
-    ref = f"refs/remotes/origin/{state.default_branch}"
-    shown = _common.run_git(resolved, "show", f"{ref}:.project/ROADMAP.md")
-    if not shown.returncode and roadmap.program_terminal(shown.stdout):
-        return shown.stdout
-    _, committed = _local_program_baseline(resolved, state)
-    return committed if committed and roadmap.program_terminal(committed) else None
+    revision, committed = _program_baseline(resolved, state)
+    return (revision, committed) if committed and roadmap.program_terminal(committed) else None
 
 
 def next_program_number(resolved: Path, max_roadmap: int) -> int:
@@ -762,7 +773,7 @@ def program_extension_status(
         result["landing"] = proof["landing"]
         result["base"] = proof["base"]
         result["mode"] = proof["mode"]
-    elif not extendable:
+    if not extendable:
         if not terminal:
             result["reason"] = "program roadmap still has non-terminal milestones"
         elif not shipped:
@@ -2264,11 +2275,13 @@ def transition_state(
                     from scripts import check_handoffs
             if not _read_real_file(project / "CHARTER.md", "CHARTER.md").strip():
                 raise PipelineStateError("program extension requires CHARTER.md")
-            current = _read_real_file(project / "ROADMAP.md", "ROADMAP.md")
-            if roadmap.shipped_integrated_prefix(finished, current) is None:
+            base_rev, original = finished
+            current = _extension_roadmap(project / "ROADMAP.md")
+            matched = roadmap.shipped_integrated_prefix(original, current)
+            if matched is None:
                 raise PipelineStateError("program extension must preserve the finished ROADMAP.md")
-            ref = f"refs/remotes/origin/{state.default_branch}"
-            base_rev = ref if _optional_rev(resolved, f"{ref}:.project/CHARTER.md") else "HEAD"
+            if matched[1] is not None:
+                _program()._require_landing(resolved, matched[1], base_rev)
             try:
                 check_handoffs.validate_charter_correction(resolved, base_rev=base_rev)
             except check_handoffs.HandoffError as error:

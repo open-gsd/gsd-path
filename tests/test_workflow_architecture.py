@@ -148,11 +148,15 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
         return state_checkpoint.checkpoint_approval(repo, "roadmap-reslice", head, selected_milestone="second")
 
     def test_reslice_preserves_active_phase_or_selects_post_abandon_and_commits_once(self):
+        from scripts import promote_lookahead
+
         for phase in ("inspect", "define", "roadmap"):
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
                 repo, head = self.repo(tmp, phase, "null" if phase == "roadmap" else "second")
                 baseline = repo / ".project/ROADMAP.before-reslice.md"
-                baseline.write_bytes((repo / ".project/ROADMAP.md").read_bytes())
+                current = repo / ".project/ROADMAP.md"
+                current.write_bytes(current.read_bytes().replace(b"\n", b"\r\n"))
+                promote_lookahead.snapshot_roadmap(current, baseline)
                 completed = subprocess.run([sys.executable, "-B", str(Path(pipeline_state.__file__)),
                     "approve", "--repo", str(repo), "--kind", "roadmap-reslice",
                     "--milestone", "second", "--expected-head", head],

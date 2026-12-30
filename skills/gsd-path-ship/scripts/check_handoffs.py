@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 if __package__:
-    from .pipeline_state import PipelineStateError, load_state, next_program_number
+    from .pipeline_state import PipelineStateError, load_state, next_program_number, _terminal_program_roadmap
     from . import _common
     from .archive_milestone import (
         ArchiveError, canonical_wave_files, canonical_wave_panel_skip_files,
@@ -25,7 +25,7 @@ if __package__:
     from .discussion_validate import plan_wave_depths
 else:
     try:
-        from pipeline_state import PipelineStateError, load_state, next_program_number
+        from pipeline_state import PipelineStateError, load_state, next_program_number, _terminal_program_roadmap
         import _common
         from archive_milestone import (
             ArchiveError, canonical_wave_files, canonical_wave_panel_skip_files,
@@ -33,7 +33,7 @@ else:
             plan_review_panel_config, validate_panel_skip_receipt)
         from discussion_validate import plan_wave_depths
     except ImportError:  # pragma: no cover - package imports used by tests
-        from scripts.pipeline_state import PipelineStateError, load_state, next_program_number
+        from scripts.pipeline_state import PipelineStateError, load_state, next_program_number, _terminal_program_roadmap
         from scripts import _common
         from scripts.archive_milestone import (
             ArchiveError, canonical_wave_files, canonical_wave_panel_skip_files,
@@ -1601,7 +1601,8 @@ def _inline_ids(value: str, prefix: str, label: str) -> List[str]:
     if inline:
         cleaned = inline.group("body")
     values = [item.strip().strip("`\"'") for item in cleaned.split(",")]
-    pattern = re.compile(rf"^{re.escape(prefix)}\d{{3}}$")
+    digits = r"\d{3,}" if prefix == "M" else r"\d{3}"
+    pattern = re.compile(re.escape(prefix) + digits)
     if not values or any(not pattern.fullmatch(item) for item in values):
         raise HandoffError(f"{label} has an invalid id list: {value}")
     if len(values) != len(set(values)):
@@ -2012,17 +2013,26 @@ def validate_charter_correction(
     root: Path,
     project_dir: str = DEFAULT_PROJECT_DIR,
     *,
-    base_rev: str = "HEAD",
+    base_rev: Optional[str] = None,
 ) -> Dict[str, object]:
     """Verify any change to committed CHARTER.md is append-only under ## Corrections."""
     del project_dir  # CHARTER.md is program-level at .project/CHARTER.md.
     relative = f"{DEFAULT_PROJECT_DIR}/CHARTER.md"
+    if base_rev is None:
+        base_rev = "HEAD"
+        if (root / DEFAULT_PROJECT_DIR / "STATE.md").is_file():
+            state = load_state(root)[0]
+            finished = _terminal_program_roadmap(root, state, False)
+            if finished:
+                base_rev = finished[0]
     before = _commit_file(root, base_rev, relative)
     if before is None:
         return {"phase": "charter-correction", "changed": False, "added": 0}
     path = root / relative
     if not path.is_file() or path.is_symlink():
         raise HandoffError(f"missing real hand-off file: {relative}")
+    if path.stat().st_mode & 0o111:
+        raise HandoffError("CHARTER.md must not be executable")
     normalized = path.read_bytes().replace(b"\r\n", b"\n")
     if b"\r" in normalized:
         raise HandoffError("CHARTER.md amendment must not contain a lone carriage return")
