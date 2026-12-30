@@ -362,8 +362,9 @@ def landed_history(repo, state, candidate):
     if (new[:len(old)] != old or entry and not roadmap.ROADMAP_HEADING_RE.fullmatch(entry)
             or "## Milestones" in map(str.rstrip, added)
             or any(row["fields"].get("Status", (0, ""))[1] == "shipped" for row in roadmap.roadmap_blocks("\n".join(added)))
-            or lessons != settled and (not lessons.startswith(settled + ("" if settled[-1:] in ("", "\n") else "\n"))
-                                       or b"\r" in (repo / ".project/LESSONS.md").read_bytes().replace(b"\r\n", b""))
+            or lessons != settled and (not lessons.startswith(base := settled.rstrip())  # Abandon strips the end.
+                                       or base and not lessons[len(base):lessons.find("\n", len(base)) + 1].isspace()
+                                       or lessons and b"\r" in (repo / ".project/LESSONS.md").read_bytes().replace(b"\r\n", b""))
             or "=> 100755" in git(repo, "diff", "--summary", ref, "--", ".project/LESSONS.md", ".project/ROADMAP.md")
             or any(ps._optional_rev(repo, f"{ref}:" + "/".join(path.split("/")[:3])) for path in changed)
             or git(repo, "ls-files", "--others", "--exclude-standard", "--", ".project/archive")):

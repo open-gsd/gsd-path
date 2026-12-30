@@ -240,6 +240,51 @@ class ProgramTests(unittest.TestCase):
                 self.assertIn("Status: active", roadmap.read_text(encoding="utf-8"))
                 self.assertEqual((old / "manifest.md").read_text(), "immutable")
 
+    def test_reslice_after_abandon_for_every_lessons_ending(self):
+        project, brief, start = self.repo / ".project", self.root / "brief.md", git(self.repo, "rev-parse", "HEAD")
+
+        def block(number, slug, status="pending"):
+            return entry(number, slug, status=status).replace("Status:", "Surfaces: none\nStatus:").replace(
+                "Archive: null", "Archive: null" if status == "pending" else f"Archive: .project/archive/{number:03d}-{slug}") + (
+                "Scope: in\n- Export\nScope: out\n- None\nSuccess criteria\n1. Export works\n"
+                "Risks\n- Format drift\nOpen questions\n- None\n")
+
+        closed = block(1, "first", "abandoned") + block(2, "second", "shipped")
+        brief.write_text(block(3, "third") + block(4, "fourth"), encoding="utf-8")
+
+        def run(script, *args):
+            result = subprocess.run([sys.executable, "-B", str(Path(PIPELINE_STATE_SCRIPT).with_name(script)), *args,
+                                     "--repo", str(self.repo)], capture_output=True, encoding="utf-8")
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        def state(**fields):
+            (project / "STATE.md").write_text(state_text(
+                status="active", branch="gsd-path/M003", default_branch="trunk", **fields), encoding="utf-8")
+            self.commit(self.repo)
+
+        for ending in ("\n\n", "\n\n\n", " \n", ""):
+            with self.subTest(ending=ending):
+                git(self.repo, "switch", "-C", "gsd-path/M003", start)
+                git(self.repo, "clean", "-fdq")
+                (project / "ROADMAP.md").write_text("# Roadmap\n\n## Milestones\n\n" + closed, encoding="utf-8")
+                (project / "LESSONS.md").write_bytes(("# Lessons\n- Keep" + ending).encode())
+                state(milestone="null", phase="define")
+                git(self.repo, "push", "--force", "origin", "HEAD:trunk")
+                self.command(self.repo, "propose", "--brief", str(brief))
+                run("pipeline_state.py", "approve", "--kind", "roadmap", "--milestone", "third",
+                    "--expected-head", git(self.repo, "rev-parse", "HEAD"))
+                for name in ("intent/INTENT.md", "research/SYNTHESIS.md"):
+                    (project / name).parent.mkdir(exist_ok=True)
+                    (project / name).write_text("# Demo\n", encoding="utf-8")
+                state(milestone="third", phase="build")
+                run("archive_milestone.py", "abandon", "--slug", "third", "--reason", "stop")
+                self.assertEqual((project / "LESSONS.md").read_text(encoding="utf-8"),
+                                 "# Lessons\n- Keep\n\n- 003-third — abandoned: stop\n")
+                (project / "ROADMAP.before-reslice.md").write_bytes((project / "ROADMAP.md").read_bytes())
+                run("pipeline_state.py", "approve", "--kind", "roadmap-reslice", "--milestone", "fourth",
+                    "--expected-head", git(self.repo, "rev-parse", "HEAD"))
+                self.assertEqual(pipeline_state.load_state(self.repo)[0].milestone, "fourth")
+
     def test_extend_shipped_program(self):
         from scripts import archive_milestone, members, pipeline_git, promote_lookahead, state_checkpoint
         from tests.test_archive_milestone import ArchiveMilestoneTests
