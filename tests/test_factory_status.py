@@ -51,7 +51,7 @@ class FactoryStatusTests(unittest.TestCase):
         self.assertTrue(roadmap.program_terminal(terminal))
 
     def test_program_extension_command(self):
-        from scripts import pipeline_git
+        from scripts import integration, pipeline_git
         from tests.test_archive_milestone import ArchiveMilestoneTests
 
         repo = self._repo(phase="shipped", integration="pull-request")
@@ -147,7 +147,18 @@ class FactoryStatusTests(unittest.TestCase):
         self.assertEqual(payload["next_branch"], "gsd-path/M002")
         self.assertEqual(payload["ship"], ship_sha)
         self.assertEqual(payload["mode"], "direct")
-        self.assertTrue(factory_status.snapshot(published)["factory_snapshot"]["program_extension"]["extendable"])
+        config = self.home / ".gsd-path/config.json"
+        config.parent.mkdir(exist_ok=True)
+        for mode in ("off", "verified-pr"):
+            with self.subTest(mode=mode):
+                config.write_text(json.dumps({"factory": mode}), encoding="utf-8")
+                with mock.patch.object(integration, "validate_integrated", wraps=integration.validate_integrated) as verify:
+                    snapshot = factory_status.snapshot(published)
+                self.assertEqual(snapshot["factory_snapshot"]["factory"]["mode"], mode)
+                extension = snapshot["factory_snapshot"]["program_extension"]
+                self.assertTrue(extension["extendable"])
+                self.assertEqual(extension["landing"], snapshot["completion"]["proof"]["landing"])
+                self.assertEqual(verify.call_count, 1)
 
     def test_factory_snapshot_disabled_by_default(self):
         repo = self._repo()

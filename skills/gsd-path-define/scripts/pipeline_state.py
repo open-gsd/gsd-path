@@ -693,19 +693,23 @@ def _terminal_program_extension(
 def program_extension_status(
     repo: Path,
     *,
-    include_state: bool = True,
+    snapshot: Optional[Mapping[str, object]] = None,
 ) -> dict[str, object]:
     """Report whether a shipped program roadmap is verified and ready to extend."""
     resolved = _repo_root(repo)
-    state, _, _ = load_state(resolved)
     project = _track_root(resolved, ".project")
     path = project / "ROADMAP.md"
     if not path.is_file() or path.is_symlink():
         raise PipelineStateError("program extension requires ROADMAP.md")
     text = _read_real_file(path, "ROADMAP.md")
     terminal = roadmap.program_terminal(text)
-    shipped = bool(state.phase == "shipped" and state.status == "done" and state.archive)
-    completion = _completion_status(resolved, state.json(), ".project")
+    if snapshot is None:
+        state = load_state(resolved)[0].json()
+        completion = _completion_status(resolved, state, ".project")
+    else:
+        state = snapshot["state"]
+        completion = snapshot["completion"]
+    shipped = bool(state["phase"] == "shipped" and state["status"] == "done" and state["archive"])
     integrated = completion["status"] == "verified"
     extendable = bool(terminal and shipped and integrated)
     result: dict[str, object] = {
@@ -746,14 +750,14 @@ def program_extension_status(
             result["reason"] = "program roadmap still has non-terminal milestones"
         elif not shipped:
             result["reason"] = (
-                f"program extension requires shipped/done state, got {state.phase}/{state.status}"
+                f"program extension requires shipped/done state, got {state['phase']}/{state['status']}"
             )
         else:
             result["reason"] = str(
                 completion.get("reason") or "milestone integration is not verified"
             )
-    if include_state:
-        result["state"] = state.json()
+    if snapshot is None:
+        result["state"] = state
     return result
 
 
@@ -812,7 +816,7 @@ def status_state(repo: Path, project_dir: str = ".project") -> dict[str, object]
         else None
     )
     # The key keeps its name for status consumers; the ref follows STATE.
-    default_branch = load_state(resolved, project_dir)[0].default_branch
+    default_branch = routed["default_branch"]
     origin_main = (
         _optional_rev(resolved, f"refs/remotes/origin/{default_branch}") if has_git else None
     )
@@ -844,6 +848,7 @@ def status_state(repo: Path, project_dir: str = ".project") -> dict[str, object]
                 resolved,
                 {
                     "state": state,
+                    "completion": completion,
                     "route": route,
                     "pending_answers": pending,
                     "pending_error": pending_error,
@@ -2231,7 +2236,8 @@ def transition_state(
                 raise PipelineStateError(f"{state.phase} handoff failed: {error}") from error
         if (project_dir == ".project"
                 and (state.phase, state.status, after.phase, after.status)
-                == ("define", "active", "roadmap", "active")):
+                == ("define", "active", "roadmap", "active")
+                and _terminal_program_extension(resolved, project, state, False)):
             if __package__:
                 from . import check_handoffs
             else:
@@ -3000,7 +3006,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 import factory_status
             result = factory_status.snapshot(args.repo, args.project_dir)
         elif args.command == "program-extension":
-            result = program_extension_status(args.repo, include_state=True)
+            result = program_extension_status(args.repo)
         elif args.command == "prepare-build-recovery":
             if args.project_dir != ".project":
                 raise PipelineStateError("build recovery requires the active track")

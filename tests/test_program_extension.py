@@ -360,6 +360,11 @@ class ProgramExtensionFollowupTests(unittest.TestCase):
         bad_check = _run_py(CHECK_HANDOFFS, "charter-correction", "--repo", str(repo), check=False)
         self.assertNotEqual(bad_check.returncode, 0)
         self.assertIn("outside ## Corrections is immutable", bad_check.stderr)
+        with self.assertRaisesRegex(pipeline_state.PipelineStateError, "charter correction"):
+            pipeline_state.transition_state(
+                repo, pipeline_state.load_state(repo)[0].json(), {"phase": "roadmap"},
+                "program extension roadmap started",
+            )
         bad_propose = _run_py(
             PIPELINE_STATE, "program", "propose", "--repo", str(repo), "--brief", str(brief),
             "--landing", landing_sha, check=False,
@@ -462,6 +467,27 @@ class ProgramExtensionFollowupTests(unittest.TestCase):
         )
         run_git(repo, "add", ".project/CHARTER.md")
         run_git(repo, "commit", "-q", "-m", "fixture: charter with first correction")
+
+        charter = project / "CHARTER.md"
+        committed = charter.read_bytes()
+        charter.write_bytes(committed.rstrip(b"\r\n") + b"\r")
+        with self.assertRaisesRegex(check_handoffs.HandoffError, "carriage return"):
+            check_handoffs.validate_charter_correction(repo)
+        charter.write_bytes(committed.replace(b"\n", b"\r\n"))
+        self.assertFalse(check_handoffs.validate_charter_correction(repo)["changed"])
+
+        for amendment in (
+            b"  except for exports\n- New ruling\n",
+            b"- New ruling\n  ## Extra\n",
+            b"- \n- New ruling\n",
+            b"- New ruling\n- <!-- TODO -->\n",
+        ):
+            with self.subTest(amendment=amendment):
+                charter.write_bytes(committed + amendment)
+                with self.assertRaises(check_handoffs.HandoffError):
+                    check_handoffs.validate_charter_correction(repo)
+        charter.write_bytes(committed + b"- Allow export\n  for owners only.\n- Keep the audit log.\n")
+        self.assertEqual(check_handoffs.validate_charter_correction(repo)["added"], 2)
 
         # Editing an earlier correction fails.
         (project / "CHARTER.md").write_text(

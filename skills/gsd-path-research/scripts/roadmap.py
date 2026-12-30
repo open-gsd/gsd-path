@@ -270,13 +270,6 @@ def _contract_without_trailing_blanks(value: tuple[str, ...]) -> tuple[str, ...]
     return tuple(result)
 
 
-def _lines_without_trailing_blanks(lines: list[str]) -> list[str]:
-    result = [line.rstrip("\r\n") for line in lines]
-    while result and result[-1] == "":
-        result.pop()
-    return result
-
-
 def program_terminal(content: str) -> bool:
     """Whether every roadmap milestone is terminal (shipped or abandoned)."""
     return select_lookahead(content).get("status") == "complete"
@@ -346,11 +339,6 @@ def reslice(before: str, candidate: str, phase: str, selected: str, amend_active
         elif status == "active" and amend_active:
             # Intent is not approved: the scope may change, the identity may not.
             changed = _entry_identity(block) != _entry_identity(new)
-        elif status == "abandoned":
-            changed = (
-                _lines_without_trailing_blanks(before_lines[block["start"]:block["end"]])
-                != _lines_without_trailing_blanks(candidate_lines[new["start"]:new["end"]])
-            )
         else:
             changed = before_lines[block["start"]:block["end"]] != candidate_lines[new["start"]:new["end"]]
         if changed:

@@ -443,7 +443,7 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
         if not ps._read_real_file(project / name, name).strip():
             raise Error(f"missing program input: {name}")
     ref = f"refs/remotes/origin/{state.default_branch}"
-    if history is None and ps._optional_rev(repo, "HEAD:.project/CHARTER.md"):
+    if terminal and history is None:
         try:
             check_handoffs.validate_charter_correction(repo, base_rev="HEAD")
         except check_handoffs.HandoffError as error:
@@ -454,9 +454,11 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
     elif state.phase != "roadmap":
         raise Error("approve a charter, research and decisions before a first roadmap")
     base_prefix = original
-    if original and landing is not None:
+    if landing is not None:
+        if history is None:
+            raise Error("landing SHA requires a finished roadmap on the fetched default branch")
         base_prefix = roadmap.fill_shipped_integrated(original, landing)
-        if history is not None and not _is_landed_ancestor(repo, landing, ref):
+        if not _is_landed_ancestor(repo, landing, ref):
             raise Error("landing SHA is not an ancestor of the fetched default branch")
     if candidate is None:
         appendix = ps._read_real_file(brief, "brief").strip() + "\n"
@@ -467,8 +469,8 @@ def validate_proposal(repo, state, *, brief=None, candidate=None, selected=None,
         if matched is None:
             raise Error("program extension must preserve roadmap and archive history")
         matched_prefix, filled_sha = matched
-        if filled_sha is not None and history is not None and not _is_landed_ancestor(repo, filled_sha, ref):
-            raise Error("landing SHA is not an ancestor of the fetched default branch")
+        if filled_sha is not None and history is None:
+            raise Error("landing SHA requires a finished roadmap on the fetched default branch")
         appendix = candidate[len(matched_prefix):].lstrip("\n")
     entries = roadmap.roadmap_blocks(appendix)
     if not entries or entries[0]["start"] or "gsd-path/" + entries[0]["id"] != state.branch:

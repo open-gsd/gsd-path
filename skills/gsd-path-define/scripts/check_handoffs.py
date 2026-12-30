@@ -2020,12 +2020,15 @@ def validate_charter_correction(
     before = _commit_file(root, base_rev, relative)
     if before is None:
         return {"phase": "charter-correction", "changed": False, "added": 0}
-    after = _read(root, relative)
+    path = root / relative
+    if not path.is_file() or path.is_symlink():
+        raise HandoffError(f"missing real hand-off file: {relative}")
+    normalized = path.read_bytes().replace(b"\r\n", b"\n")
+    if b"\r" in normalized:
+        raise HandoffError("CHARTER.md amendment must not contain a lone carriage return")
+    after = normalized.decode("utf-8")
     if after == before:
         return {"phase": "charter-correction", "changed": False, "added": 0}
-    raw = (root / relative).read_bytes()
-    if b"\r" in raw.replace(b"\r\n", b""):
-        raise HandoffError("CHARTER.md amendment must not contain a lone carriage return")
     heading_re = re.compile(r"(?m)^## Corrections[ \t]*$")
     before_match = heading_re.search(before)
     after_match = heading_re.search(after)
@@ -2041,36 +2044,36 @@ def validate_charter_correction(
         before_tail = before[before_match.end() :]
         after_tail = after[after_match.end() :]
     else:
-        before_stripped = before.rstrip("\r\n")
-        after_before_heading = after[: after_match.start()].rstrip("\r\n")
-        if after_before_heading != before_stripped:
+        prefix = after[: after_match.start()]
+        if not prefix.startswith(before) or prefix[len(before):].strip("\n"):
             raise HandoffError(
                 "CHARTER.md content outside ## Corrections is immutable; append rulings under ## Corrections"
             )
         before_tail = ""
         after_tail = after[after_match.end() :]
-    if re.search(r"(?m)^##\s+", after_tail):
+    if re.search(r"(?m)^[ \t]*#{1,6}(?:[ \t]|$)", _strip_comments(after_tail)):
         raise HandoffError("CHARTER.md ## Corrections must not add new top-level sections")
-    before_lines = before_tail.rstrip("\r\n").splitlines()
-    after_lines = after_tail.rstrip("\r\n").splitlines()
-    if after_lines[: len(before_lines)] != before_lines:
+    amendment = after_tail[len(before_tail):]
+    if not after_tail.startswith(before_tail) or (
+        before_tail and not before_tail.endswith("\n") and not amendment.startswith("\n")
+    ):
         raise HandoffError("CHARTER.md ## Corrections is append-only; existing entries cannot be edited or removed")
-    added_lines = [line for line in after_lines[len(before_lines) :] if line.strip()]
-    if not added_lines:
-        raise HandoffError("CHARTER.md amendment must append at least one ruling under ## Corrections")
-    bullets = 0
-    for line in added_lines:
+    rulings = []
+    for line in _strip_comments(amendment).splitlines():
+        if not line.strip():
+            continue
         if line.startswith("- "):
-            bullets += 1
-        elif not line.startswith("  "):
-            raise HandoffError(
-                "CHARTER.md ## Corrections entries must be bullet items starting with '- '"
-            )
-        if re.search(r"<[^>\n]+>", _common.strip_code_spans(_strip_comments(line))):
+            rulings.append(line[2:])
+        elif rulings and line.startswith("  "):
+            rulings[-1] += "\n" + line
+        else:
+            raise HandoffError("CHARTER.md ## Corrections entries must start with '- '")
+    if not rulings or any(not ruling.strip() for ruling in rulings):
+        raise HandoffError("CHARTER.md amendment must append nonempty rulings under ## Corrections")
+    for ruling in rulings:
+        if re.search(r"<[^>\n]+>", _common.strip_code_spans(ruling)):
             raise HandoffError("CHARTER.md ## Corrections still contains a placeholder")
-    if bullets == 0:
-        raise HandoffError("CHARTER.md ## Corrections entries must start with '- '")
-    return {"phase": "charter-correction", "changed": True, "added": bullets}
+    return {"phase": "charter-correction", "changed": True, "added": len(rulings)}
 
 
 def _without_roadmap_mutable_fields(block: str) -> str:
@@ -2188,7 +2191,13 @@ def validate_roadmap(
             if milestone not in raw_by_id:
                 raise HandoffError(f"ROADMAP.md removed existing {milestone}")
             new_block = raw_by_id[milestone]
-            if status == "abandoned" and new_block.rstrip("\r\n") != old_block.rstrip("\r\n"):
+            if (status == "abandoned" and previous.endswith(old_block) and not previous.endswith("\n")
+                    and len(ids) > len(previous_blocks) and all(
+                        _roadmap_field(raw, "Status", key) in {"shipped", "abandoned"}
+                        for key, raw in previous_blocks.items()
+                    )):
+                old_block += "\n"
+            if status == "abandoned" and new_block != old_block:
                 raise HandoffError(f"ROADMAP.md changed abandoned {milestone}")
             shipped_changed = _without_roadmap_mutable_fields(
                 new_block

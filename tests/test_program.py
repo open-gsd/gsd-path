@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from scripts import build_state, integration, pipeline_state, program
+from scripts import build_state, check_handoffs, integration, pipeline_state, program, roadmap
 from tests.test_build_state import run_git as git, task_text
 from tests.test_pipeline_state import PIPELINE_STATE_SCRIPT, state_text
 
@@ -204,7 +204,9 @@ class ProgramTests(unittest.TestCase):
                 brief.write_text(draft.replace("Status: pending", "Status: shipped"), encoding="utf-8")
                 self.command(self.repo, "propose", "--brief", str(brief), error="pending")
                 self.assertEqual(git(self.repo, "status", "--porcelain"), "")
-                if not single:
+                if single:
+                    (project / "CHARTER.md").write_text("# Approved charter\n", encoding="utf-8")
+                else:
                     blocked = draft.replace("Depends on: []", "Depends on: [M001]")
                     hidden = draft + "## Milestones\n\n" + block(4, "fourth").replace("Depends on: []", "Depends on: [M999]")
                     for invalid, reason in [(blocked, "dependency-ready"), (hidden, "Milestones section")]:
@@ -244,6 +246,64 @@ class ProgramTests(unittest.TestCase):
                 state_checkpoint.checkpoint_approval(self.repo, "roadmap", head, selected_milestone=slug)
                 self.assertIn("Status: active", roadmap.read_text(encoding="utf-8"))
                 self.assertEqual((old / "manifest.md").read_text(), "immutable")
+
+    def test_backfill_requires_fetched_terminal_history_at_proposal_and_approval(self):
+        from tests.test_program_extension import _roadmap_entry
+
+        project = self.repo / ".project"
+        git(self.repo, "update-ref", "refs/remotes/origin/trunk", "HEAD")
+        git(self.repo, "switch", "-c", "gsd-path/M002")
+        (project / "STATE.md").write_text(state_text(
+            phase="roadmap", status="active", milestone="null", branch="gsd-path/M002",
+            default_branch="trunk"), encoding="utf-8")
+        history = "# Roadmap\n\n## Milestones\n\n" + _roadmap_entry(
+            1, "first", status="shipped", archive=".project/archive/001-first")
+        path = project / "ROADMAP.md"
+        path.write_text(history, encoding="utf-8")
+        self.commit(self.repo)
+        state = pipeline_state.load_state(self.repo)[0]
+        brief = self.root / "brief.md"
+        draft = _roadmap_entry(2, "second", depends="[M001]")
+        brief.write_text(draft, encoding="utf-8")
+        sha = "f" * 40
+        candidate = "# Roadmap\n\n## Milestones\n\n" + _roadmap_entry(
+            1, "first", status="shipped", archive=".project/archive/001-first", integrated=sha) + draft
+        self.assertEqual(program.validate_proposal(self.repo, state, brief=brief)[2], history + draft)
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                if missing:
+                    git(self.repo, "update-ref", "-d", "refs/remotes/origin/trunk")
+                with self.assertRaisesRegex(program.Error, "fetched default branch"):
+                    program.validate_proposal(self.repo, state, brief=brief, landing=sha)
+                with self.assertRaisesRegex(program.Error, "fetched default branch"):
+                    program.validate_proposal(self.repo, state, candidate=candidate, selected="second")
+
+    def test_abandoned_entry_keeps_separator_during_reslice_and_handoff(self):
+        from tests.test_program_extension import _roadmap_entry
+
+        project = self.repo / ".project"
+        (project / "STATE.md").write_text(state_text(
+            phase="roadmap", status="active", milestone="null", branch="gsd-path/M001"), encoding="utf-8")
+        first = "# Roadmap\n\n## Milestones\n\n" + _roadmap_entry(
+            1, "first", status="abandoned", archive=".project/archive/001-first")
+        second = _roadmap_entry(2, "second")
+        path = project / "ROADMAP.md"
+        path.write_text(first.rstrip("\n"), encoding="utf-8")
+        self.commit(self.repo)
+        self.assertEqual(check_handoffs.validate_roadmap(self.repo, candidate=first + second)["milestones"],
+                         ["M001", "M002"])
+        before = first + "\n" + second
+        path.write_text(before, encoding="utf-8")
+        self.commit(self.repo)
+        self.assertEqual(check_handoffs.validate_roadmap(self.repo)["milestones"], ["M001", "M002"])
+        self.assertIn("Status: active", roadmap.reslice(before, before, "roadmap", "second"))
+        for separator in ("", "\n\n"):
+            with self.subTest(separator=separator):
+                candidate = first + separator + second
+                with self.assertRaisesRegex(check_handoffs.HandoffError, "changed abandoned"):
+                    check_handoffs.validate_roadmap(self.repo, candidate=candidate)
+                with self.assertRaisesRegex(roadmap.RoadmapError, "abandoned"):
+                    roadmap.reslice(before, candidate, "roadmap", "second")
 
     def test_reslice_after_abandon_for_every_lessons_ending(self):
         project, brief, start = self.repo / ".project", self.root / "brief.md", git(self.repo, "rev-parse", "HEAD")
