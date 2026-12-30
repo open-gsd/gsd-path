@@ -357,9 +357,13 @@ def landed_history(repo, state, candidate):
     kept = [".project/" + name for name in ("CHARTER.md", "SYNTHESIS.md", "MEMBERS.md", "archive")]
     changed = git(repo, "diff", "--name-only", "--no-renames", "-z", ref, "--", *kept).split("\0")[:-1]
     old, new = landed[0].stdout.removesuffix("\n").split("\n"), candidate.split("\n")
-    entry = next(filter(None, new[len(old):]), None)
+    added, entry = new[len(old):], next(filter(None, new[len(old):]), None)
+    lessons, settled = ps._optional_real_file(repo / ".project/LESSONS.md", "LESSONS.md") or "", landed[1].stdout
     if (new[:len(old)] != old or entry and not roadmap.ROADMAP_HEADING_RE.fullmatch(entry)
-            or not (ps._optional_real_file(repo / ".project/LESSONS.md", "LESSONS.md") or "").startswith(landed[1].stdout)
+            or "## Milestones" in map(str.rstrip, added)
+            or any(row["fields"].get("Status", (0, ""))[1] == "shipped" for row in roadmap.roadmap_blocks("\n".join(added)))
+            or lessons != settled and not lessons.startswith(settled + ("" if settled[-1:] in ("", "\n") else "\n"))
+            or "=> 100755" in git(repo, "diff", "--summary", ref, "--", ".project/LESSONS.md", ".project/ROADMAP.md")
             or any(ps._optional_rev(repo, f"{ref}:" + "/".join(path.split("/")[:3])) for path in changed)
             or git(repo, "ls-files", "--others", "--exclude-standard", "--", ".project/archive")):
         raise Error("a finished program only grows: restore the history that the default branch has landed")
