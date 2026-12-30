@@ -170,9 +170,8 @@ def _blocked_pair(lenses, tasks, wave, cycle):
         verdict = parsed["verdict"]
         headers = (("# Review — wave", f"{wave}, cycle {cycle}"), ("Cycle:", str(cycle)),
                    ("Depth:", "deep"), ("Lens:", lens), ("Wave verdict:", verdict))
-        if any(re.findall(rf"(?m)^{label}(.*)$", text) != [" " + value] for label, value in headers):
-            return False
-        if parsed["problems"] or bool(parsed["findings"]) != (verdict == "blocked"):
+        valid = all(re.findall(rf"(?m)^{label}(.*)$", text) == [" " + value] for label, value in headers)
+        if not valid or parsed["problems"] or bool(parsed["findings"]) != (verdict == "blocked"):
             return False
         blocked |= verdict == "blocked"
     return blocked
@@ -181,10 +180,9 @@ def _blocked_pair(lenses, tasks, wave, cycle):
 def _matching_fix(path, tasks, wave, cycle):
     prefix, fields, body = _read(path, "repair").split("---", 2)
     waves = re.findall(r"(?m)^wave:[ \t]*(\d+)[ \t]*$", fields)
-    if prefix or len(waves) != 1 or int(waves[0]) <= wave or _section(body, "Review findings") is None:
-        return False
-    if re.search(r"(?m)^status:\s*withdrawn\b", fields) or (
-            re.search(r"(?m)^deps:", fields) and tasks.keys().isdisjoint(_frontmatter_list(fields, "deps"))):
+    if (prefix or len(waves) != 1 or int(waves[0]) <= wave or _section(body, "Review findings") is None
+            or re.search(r"(?m)^status:\s*withdrawn\b", fields)
+            or re.search(r"(?m)^deps:", fields) and tasks.keys().isdisjoint(_frontmatter_list(fields, "deps"))):
         return False
     refs = re.findall(r"(?i)\bwave\s+(\d+)\s+cycle\s+(\d+)\b", body)
     return not refs or (str(wave), str(cycle)) in refs
@@ -528,7 +526,9 @@ def _earlier_lens_locators(repo: Path, project: Path, wave: int, cycle: int, pla
                 continue
             try:
                 parsed = parse_lens(path.read_text(encoding="utf-8"), lens, tasks)
-            except (ReviewFindingsError, OSError, UnicodeError):
+            except (ReviewFindingsError, OSError, UnicodeError) as error:
+                if isinstance(error, UnicodeError) and parse_config(plan_text).get("fix_review_depth") != "full":
+                    raise
                 continue
             for finding in parsed["findings"]:
                 first_seen.setdefault(finding["locator"], earlier)
