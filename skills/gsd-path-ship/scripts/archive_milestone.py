@@ -1313,7 +1313,7 @@ def update_abandoned_roadmap(
 ) -> None:
     if path.is_symlink() or not path.is_file():
         raise ArchiveError(f"milestone abandon requires a real ROADMAP.md: {path}")
-    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    lines = path.read_bytes().decode("utf-8").splitlines(keepends=True)
     headings = []
     for index, line in enumerate(lines):
         match = ROADMAP_HEADING_PATTERN.fullmatch(line.rstrip("\r\n"))

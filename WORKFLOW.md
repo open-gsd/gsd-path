@@ -98,25 +98,43 @@ updated code. A single-milestone project can start a program at this new
 boundary through charter approval, research and decisions. Existing archives
 keep their numbers.
 
-`program-extension` is read-only. Stop if the charter must change. The first
-new entry can depend only on shipped milestones.
+`pipeline_state.py program-extension --repo "$checkout"` and the factory
+snapshot's `program_extension` report `extendable: true` only when every
+milestone is shipped or abandoned, STATE is `shipped/done` with an archive,
+and integration is verified. Otherwise, check `reason`. A terminal roadmap
+provides `next_id` and `next_branch` using one more than the largest roadmap
+or archive number. When `integrated` is true, the proof includes `ship`,
+`landing`, `base`, and `mode`.
 
-At `program propose` and every roadmap approval, Path checks the working tree
-against the default branch last fetched from origin for changes to finished
-program history (only new roadmap entries and appended lessons are allowed):
-whoever can push to that branch, or rewrite the control paths that the guard
+After inspection, Define runs in `program-extension` mode with no milestone
+assigned. The owner may append verbatim rulings under `## Corrections` in
+`CHARTER.md`. Start each ruling with a hyphen and a space.
+Run `check_handoffs.py charter-correction
+--repo "$checkout"` before entering Roadmap in `extension` mode.
+
+At `program propose` and roadmap approval, Path checks finished program history
+against the default branch last fetched from origin. It allows the charter
+corrections above, appended lessons, new milestones and the optional landing
+record below. Keep `SYNTHESIS.md`, `MEMBERS.md` and existing archives intact.
+Whoever can push to that branch, or rewrite the control paths that the guard
 hook protects (`.project/STATE.md` and the Git folder), is outside what this
 check can stop, and the pull request against the real default branch is the
 second line.
 
 Use tracker briefs as input. The roadmapper translates them to the
 [roadmap format](https://github.com/open-gsd/gsd-path/blob/main/skills/gsd-path/templates/roadmap.md) and retains tracker
-IDs in scope. Supply one or more consecutive Markdown entries starting at
-`### M002 — saved-searches` for a project whose M001 has shipped. Leave
-status pending and Archive and Integrated null. Run `program propose --repo
-"$checkout" --brief "$absolute_file"`. Review the proposed roadmap and
-approve it through the existing roadmap gate. This command never approves
-work or writes back to the tracker.
+IDs in scope. Supply consecutive Markdown entries starting at `next_id`
+(for example, `### M002 — saved-searches` when M001 is the highest number
+in both the roadmap and archives). The first entry can depend only on shipped
+milestones. Leave status pending and Archive and Integrated null.
+
+Run `pipeline_state.py program propose --repo "$checkout" --brief "$absolute_file"`.
+To fill `Integrated: null` on the last shipped entry during an extension,
+add `--landing "$landing_sha"` using the verified `landing` value. Path requires a
+full 40-character lowercase hexadecimal commit SHA reachable from the fetched
+default branch. Omit the flag for a first roadmap after conversion. Review
+the proposal and use the existing [roadmap approval gate](#phase-35--roadmap-gsd-path-roadmap).
+The proposal command never approves work or writes back to the tracker.
 
 ## Agent and concurrency contract
 
@@ -323,7 +341,8 @@ was asked.
 **Input:** a raw idea — or, brownfield, the inspection artifacts. **Output:**
 `.project/intent/INTENT.md`; program mode instead writes `.project/CHARTER.md`
 and defers INTENT.md to per-milestone derivation (milestone mode, `Lane:
-milestone`).
+milestone`). For a [finished program extension](#more-work-after-shipping),
+Define reviews the existing charter and defers INTENT.md until roadmap approval.
 
 Brownfield mode inverts the opening: present ground truth first, then
 interview only on deltas — this milestone's goal, what must change, what

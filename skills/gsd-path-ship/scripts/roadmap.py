@@ -275,10 +275,56 @@ def program_terminal(content: str) -> bool:
     return select_lookahead(content).get("status") == "complete"
 
 
+def fill_shipped_integrated(content: str, landing: str) -> str:
+    """Record the landing commit SHA on the last shipped roadmap entry."""
+    if not re.fullmatch(r"[0-9a-f]{40}", landing):
+        raise RoadmapError(f"landing must be a full lowercase commit SHA: {landing}")
+    shipped = [
+        block
+        for block in roadmap_blocks(content)
+        if block["fields"].get("Status", (-1, ""))[1] == "shipped"
+    ]
+    if not shipped:
+        raise RoadmapError("ROADMAP.md has no shipped milestone to record integration on")
+    last = shipped[-1]
+    lines = content.splitlines(keepends=True)
+    replace_field(lines, last["start"], last["end"], "Integrated", {"null", landing}, landing)
+    return "".join(lines)
+
+
+def shipped_integrated_prefix(landed: str, candidate: str) -> Optional[tuple[str, Optional[str]]]:
+    """Match candidate against landed roadmap, allowing only Integrated: null -> SHA on the last shipped entry."""
+    if candidate.startswith(landed):
+        return landed, None
+    shipped = [
+        block
+        for block in roadmap_blocks(landed)
+        if block["fields"].get("Status", (-1, ""))[1] == "shipped"
+    ]
+    if not shipped:
+        return None
+    last = shipped[-1]
+    integrated = last["fields"].get("Integrated")
+    if integrated is None or integrated[1] != "null":
+        return None
+    line_index = integrated[0]
+    candidate_lines = candidate.splitlines(keepends=True)
+    if line_index >= len(candidate_lines):
+        return None
+    match = re.fullmatch(r"Integrated:\s*([0-9a-f]{40})(?:\s*#.*)?", candidate_lines[line_index].rstrip("\r\n"))
+    if match is None:
+        return None
+    sha = match.group(1)
+    filled = fill_shipped_integrated(landed, sha)
+    if candidate.startswith(filled):
+        return filled, sha
+    return None
+
+
 def reslice(before: str, candidate: str, phase: str, selected: str, amend_active: bool = False) -> str:
     old_blocks = roadmap_blocks(before)
-    before_lines = before.splitlines(keepends=True)
-    candidate_lines = candidate.splitlines(keepends=True)
+    before_lines = before.replace("\r\n", "\n").splitlines(keepends=True)
+    candidate_lines = candidate.replace("\r\n", "\n").splitlines(keepends=True)
     for block in old_blocks:
         status = block["fields"].get("Status", (-1, ""))[1]
         if status not in {"active", "shipped", "abandoned"}:

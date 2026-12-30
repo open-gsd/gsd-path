@@ -99,7 +99,7 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
         run_git(repo, "add", ".project")
         run_git(repo, "commit", "-m", "fixture")
         if phase == "roadmap":
-            (project / "ROADMAP.md").write_text(draft, encoding="utf-8")
+            (project / "ROADMAP.md").write_bytes(draft.encode("utf-8"))
             for status in ("blocked", "active"):
                 pipeline_state.transition_state(repo, pipeline_state.load_state(repo)[0].json(), {"status": status}, "gate " + status)
         return repo, run_git(repo, "rev-parse", "HEAD").stdout.strip()
@@ -148,11 +148,16 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
         return state_checkpoint.checkpoint_approval(repo, "roadmap-reslice", head, selected_milestone="second")
 
     def test_reslice_preserves_active_phase_or_selects_post_abandon_and_commits_once(self):
+        from scripts import promote_lookahead
+
         for phase in ("inspect", "define", "roadmap"):
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
                 repo, head = self.repo(tmp, phase, "null" if phase == "roadmap" else "second")
                 baseline = repo / ".project/ROADMAP.before-reslice.md"
-                baseline.write_bytes((repo / ".project/ROADMAP.md").read_bytes())
+                current = repo / ".project/ROADMAP.md"
+                checkout = current.read_bytes().replace(b"\n", b"\r\n")
+                current.write_bytes(checkout)
+                promote_lookahead.snapshot_roadmap(current, baseline)
                 completed = subprocess.run([sys.executable, "-B", str(Path(pipeline_state.__file__)),
                     "approve", "--repo", str(repo), "--kind", "roadmap-reslice",
                     "--milestone", "second", "--expected-head", head],
@@ -162,6 +167,8 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
                 self.assertEqual(result["state"]["status"], "active")
                 self.assertEqual(result["state"]["milestone"], "second")
                 self.assertFalse(baseline.exists())
+                expected = checkout.replace(b"Status: pending", b"Status: active", 1) if phase == "roadmap" else checkout
+                self.assertEqual(current.read_bytes(), expected)
                 self.assertIn("Status: active", (repo / ".project/ROADMAP.md").read_text(encoding="utf-8"))
                 self.assertEqual(run_git(repo, "rev-list", "--count", head + "..HEAD").stdout.strip(), "1")
                 self.assertEqual(run_git(repo, "status", "--porcelain").stdout, "")
@@ -323,19 +330,39 @@ raise SystemExit(pipeline_state.main(["status", "--repo", sys.argv[1]]))
         return roadmap, baseline, terminal, extension
 
     def test_one_extension_route(self):
-        bundle = Path(__file__).resolve().parents[1] / "skills/path"
-        router = " ".join((bundle / "SKILL.md").read_text(encoding="utf-8").split())
-        self.assertEqual(router.count("explicit extension request"), 1)
-        instruction = router.split("explicit extension request")[1].split("For conversion")[0]
-        self.assertRegex(instruction, r"inspect/done.*run-phase define/brownfield.*instead of dispatching Define.*definition started"
-                         r".*define/active.*milestone null.*bypass milestone lookup.*ROADMAP.md.*`program propose`.*`approve --kind roadmap`")
-        self.assertNotIn("roadmap-reslice", router)
-        self.assertEqual(router.count("program propose"), 1)
-        self.assertEqual(router.count("approve --kind roadmap"), 1)
-        self.assertNotIn("program-extension re-slice", (bundle / "ROADMAP.md").read_text(encoding="utf-8"))
-        define = " ".join((bundle / "DEFINE.md").read_text(encoding="utf-8").split())
-        self.assertRegex(define, r"inspect/done.*bound branch with milestone null before extension approval"
-                         r".*roadmap/done.*first milestone after initial or extension roadmap approval")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _ = self.repo(tmp, milestone="null")
+            project = repo / ".project"
+            (project / "CHARTER.md").write_text("# Charter\n", encoding="utf-8")
+            (project / "ROADMAP.md").write_text(
+                roadmap_text().replace("Status: pending", "Status: shipped"), encoding="utf-8")
+            run_git(repo, "add", ".project")
+            run_git(repo, "commit", "-m", "finished program")
+            charter = project / "CHARTER.md"
+            original = charter.read_bytes()
+            charter.write_bytes(b"# Committed rewrite\n")
+            run_git(repo, "commit", "-am", "draft charter rewrite")
+            branch = pipeline_state.load_state(repo)[0].default_branch
+            tracked = f"refs/remotes/origin/{branch}"
+            self.assertEqual(pipeline_state.route_state(repo)["route"]["action"], "block")
+            run_git(repo, "update-ref", tracked, "HEAD~2")
+            self.assertEqual(pipeline_state.route_state(repo)["route"]["action"], "block")
+            run_git(repo, "update-ref", tracked, "HEAD^")
+            charter.write_bytes(original)
+            for phase, status, target, mode in (
+                ("inspect", "done", "define", "program-extension"),
+                ("define", "active", "define", "program-extension"),
+                ("define", "blocked", "define", "program-extension"),
+                ("roadmap", "active", "roadmap", "extension"),
+                ("roadmap", "blocked", "roadmap", "extension"),
+            ):
+                with self.subTest(phase=phase, status=status):
+                    (project / "STATE.md").write_text(state_text(
+                        phase=phase, status=status, milestone="null", branch="gsd-path/M002",
+                    ), encoding="utf-8")
+                    route = pipeline_state.route_state(repo)["route"]
+                    self.assertEqual((route["action"], route["phase"], route.get("mode")),
+                                     ("run-phase", target, mode))
 
     def test_reslice_requires_an_existing_active_entry(self):
         with tempfile.TemporaryDirectory() as tmp:

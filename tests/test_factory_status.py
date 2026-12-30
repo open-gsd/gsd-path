@@ -51,6 +51,9 @@ class FactoryStatusTests(unittest.TestCase):
         self.assertTrue(roadmap.program_terminal(terminal))
 
     def test_program_extension_command(self):
+        from scripts import integration, pipeline_git
+        from tests.test_archive_milestone import ArchiveMilestoneTests
+
         repo = self._repo(phase="shipped", integration="pull-request")
         path = repo / ".project/STATE.md"
         path.write_bytes(
@@ -67,16 +70,103 @@ class FactoryStatusTests(unittest.TestCase):
         )
         terminal = roadmap_text().replace("Status: pending", "Status: shipped")
         (repo / ".project/ROADMAP.md").write_bytes(terminal.encode("utf-8"))
-        result = subprocess.run(
+        unverified = subprocess.run(
             [sys.executable, "-B", str(ROOT / "scripts/pipeline_state.py"),
              "program-extension", "--repo", str(repo)],
             check=True,
             capture_output=True,
             encoding="utf-8",
         )
-        payload = json.loads(result.stdout)
+        unverified_payload = json.loads(unverified.stdout)
+        self.assertTrue(unverified_payload["roadmap_terminal"])
+        self.assertFalse(unverified_payload["integrated"])
+        self.assertFalse(unverified_payload["extendable"])
+        self.assertTrue(unverified_payload.get("reason"))
+        snap = factory_status.snapshot(repo)["factory_snapshot"]["program_extension"]
+        self.assertFalse(snap["extendable"])
+        self.assertFalse(snap["integrated"])
+
+        case = ArchiveMilestoneTests()
+        published = Path(self.tmp.name) / "published"
+        published.mkdir()
+        case.make_publishable_bound_repo(published, Path(self.tmp.name) / "origin.git")
+        (published / ".project/CHARTER.md").write_text("# Charter — demo\n\n## Corrections\n", encoding="utf-8")
+        (published / ".project/ROADMAP.md").write_text(
+            "# Roadmap — demo\n\n## Milestones\n\n"
+            "### M001 — demo\n\n"
+            "Goal: demo\n"
+            "Depends on: []\n"
+            "Surfaces: none\n"
+            "Status: active\n"
+            "Archive: null\n"
+            "Integrated: null\n\n"
+            "Scope: in\n- Demo\n\n"
+            "Scope: out\n- None\n\n"
+            "Success criteria\n1. Demo works\n\n"
+            "Risks\n- None known\n\n"
+            "Open questions\n- None\n",
+            encoding="utf-8",
+        )
+        run_git(published, "add", ".project/CHARTER.md", ".project/ROADMAP.md")
+        run_git(published, "commit", "-q", "-m", "program: add charter and roadmap")
+        case.restamp_final_review(published)
+        archive = case.prepare_archive(published)
+        self.assertEqual(case.render_manifest(published).returncode, 0)
+        self.assertEqual(case.preflight(published).returncode, 0)
+        reviewed_head = run_git(published, "rev-parse", "HEAD").stdout.strip()
+        pipeline_state.record_shipment(
+            published,
+            ".project/archive/001-demo",
+            "archive preflight passed; shipment recorded; program complete",
+        )
+        run_git(published, "add", ".project")
+        run_git(
+            published,
+            "commit",
+            "-q",
+            "-m",
+            pipeline_git.ship_subject(archive.name),
+            "-m",
+            pipeline_git.ship_commit_body(archive.relative_to(published).as_posix(), reviewed_head),
+        )
+        ship_sha = run_git(published, "rev-parse", "HEAD").stdout.strip()
+        integrated = case.integrate(published)
+        self.assertEqual(integrated.returncode, 0, integrated.stderr)
+        verified = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts/pipeline_state.py"),
+             "program-extension", "--repo", str(published)],
+            check=True,
+            capture_output=True,
+            encoding="utf-8",
+        )
+        payload = json.loads(verified.stdout)
         self.assertTrue(payload["roadmap_terminal"])
+        self.assertTrue(payload["integrated"])
         self.assertTrue(payload["extendable"])
+        self.assertEqual(payload["next_id"], "M002")
+        self.assertEqual(payload["next_branch"], "gsd-path/M002")
+        self.assertEqual(payload["ship"], ship_sha)
+        self.assertEqual(payload["mode"], "direct")
+        proof = factory_status.snapshot(published)["completion"]["proof"]
+        with mock.patch.object(integration, "validate_integrated", return_value=proof):
+            (published / ".project/ROADMAP.md").write_text(roadmap_text(), encoding="utf-8")
+            intermediate = factory_status.snapshot(published)["factory_snapshot"]["program_extension"]
+            self.assertTrue(intermediate["integrated"])
+            self.assertFalse(intermediate["extendable"])
+            self.assertIn("non-terminal", intermediate["reason"])
+        run_git(published, "restore", ".project/ROADMAP.md")
+        config = self.home / ".gsd-path/config.json"
+        config.parent.mkdir(exist_ok=True)
+        for mode in ("off", "verified-pr"):
+            with self.subTest(mode=mode):
+                config.write_text(json.dumps({"factory": mode}), encoding="utf-8")
+                with mock.patch.object(integration, "validate_integrated", wraps=integration.validate_integrated) as verify:
+                    snapshot = factory_status.snapshot(published)
+                self.assertEqual(snapshot["factory_snapshot"]["factory"]["mode"], mode)
+                extension = snapshot["factory_snapshot"]["program_extension"]
+                self.assertTrue(extension["extendable"])
+                self.assertEqual(extension["landing"], snapshot["completion"]["proof"]["landing"])
+                self.assertEqual(verify.call_count, 1)
 
     def test_factory_snapshot_disabled_by_default(self):
         repo = self._repo()

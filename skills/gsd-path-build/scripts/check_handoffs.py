@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 if __package__:
-    from .pipeline_state import PipelineStateError, load_state
+    from .pipeline_state import PipelineStateError, load_state, next_program_number, _terminal_program_roadmap, _extension_roadmap
     from . import _common
     from .archive_milestone import (
         ArchiveError, canonical_wave_files, canonical_wave_panel_skip_files,
@@ -25,7 +25,7 @@ if __package__:
     from .discussion_validate import plan_wave_depths
 else:
     try:
-        from pipeline_state import PipelineStateError, load_state
+        from pipeline_state import PipelineStateError, load_state, next_program_number, _terminal_program_roadmap, _extension_roadmap
         import _common
         from archive_milestone import (
             ArchiveError, canonical_wave_files, canonical_wave_panel_skip_files,
@@ -33,7 +33,7 @@ else:
             plan_review_panel_config, validate_panel_skip_receipt)
         from discussion_validate import plan_wave_depths
     except ImportError:  # pragma: no cover - package imports used by tests
-        from scripts.pipeline_state import PipelineStateError, load_state
+        from scripts.pipeline_state import PipelineStateError, load_state, next_program_number, _terminal_program_roadmap, _extension_roadmap
         from scripts import _common
         from scripts.archive_milestone import (
             ArchiveError, canonical_wave_files, canonical_wave_panel_skip_files,
@@ -92,7 +92,7 @@ PLAN_TASK_ROW = re.compile(
     r"\s*(?P<deps>[^|]+?)\s*\|\s*(?P<files>[^|]+?)\s*\|\s*$"
 )
 MILESTONE_HEADING = re.compile(
-    r"(?m)^### (?P<id>M\d{3}) — (?P<slug>\S.*?)\s*$"
+    r"(?m)^### (?P<id>M\d{3,}) — (?P<slug>\S.*?)\s*$"
 )
 SURFACE_HEADING = re.compile(
     r"(?m)^### (?P<surface>\S.*?) — (?P<task>T\d{3})\s*$"
@@ -251,14 +251,16 @@ def _require_state_one_of(
     root: Path,
     expected: Set[Tuple[str, str]],
     project_dir: str,
-) -> None:
-    values = _require_pipeline(root, project_dir)
+    approval_state=None,
+) -> str:
+    values = _require_pipeline(root, project_dir) if approval_state is None else approval_state.json()
     actual = (values["phase"], values["status"])
     if actual not in expected:
         rendered = ", ".join(f"{phase}/{status}" for phase, status in sorted(expected))
         raise HandoffError(
             f"STATE.md must be one of {rendered}, found {actual[0]}/{actual[1]}"
         )
+    return actual[0]
 
 
 def _line_value(text: str, label: str) -> str:
@@ -1601,7 +1603,8 @@ def _inline_ids(value: str, prefix: str, label: str) -> List[str]:
     if inline:
         cleaned = inline.group("body")
     values = [item.strip().strip("`\"'") for item in cleaned.split(",")]
-    pattern = re.compile(rf"^{re.escape(prefix)}\d{{3}}$")
+    digits = r"\d{3,}" if prefix == "M" else r"\d{3}"
+    pattern = re.compile(re.escape(prefix) + digits)
     if not values or any(not pattern.fullmatch(item) for item in values):
         raise HandoffError(f"{label} has an invalid id list: {value}")
     if len(values) != len(set(values)):
@@ -1993,9 +1996,9 @@ def _milestone_blocks(text: str) -> List[Tuple[str, str, str, str]]:
     return blocks
 
 
-def _head_file(root: Path, relative: str) -> Optional[str]:
+def _commit_file(root: Path, rev: str, relative: str) -> Optional[str]:
     result = subprocess.run(
-        ["git", "show", f"HEAD:{relative}"],
+        ["git", "show", f"{rev}:{relative}"],
         cwd=root,
         capture_output=True,
         encoding="utf-8", errors="replace",
@@ -2004,22 +2007,123 @@ def _head_file(root: Path, relative: str) -> Optional[str]:
     return result.stdout if result.returncode == 0 else None
 
 
+def _head_file(root: Path, relative: str) -> Optional[str]:
+    return _commit_file(root, "HEAD", relative)
+
+
+def validate_charter_correction(
+    root: Path,
+    project_dir: str = DEFAULT_PROJECT_DIR,
+    *,
+    base_rev: Optional[str] = None,
+) -> Dict[str, object]:
+    """Verify any change to committed CHARTER.md is append-only under ## Corrections."""
+    del project_dir  # CHARTER.md is program-level at .project/CHARTER.md.
+    relative = f"{DEFAULT_PROJECT_DIR}/CHARTER.md"
+    if base_rev is None:
+        project = root / DEFAULT_PROJECT_DIR
+        if (project / "ROADMAP.md").exists() and not (project / "STATE.md").is_file():
+            raise HandoffError("program charter correction requires STATE.md")
+        if (project / "STATE.md").is_file():
+            try:
+                state = load_state(root)[0]
+                finished = _terminal_program_roadmap(root, state, False)
+                if finished:
+                    if __package__:
+                        from . import program
+                    else:
+                        import program
+                    candidate = _extension_roadmap(project / "ROADMAP.md")
+                    return program.landed_history(root, finished, candidate)[1]
+            except PipelineStateError as error:
+                raise HandoffError(str(error)) from error
+        base_rev = "HEAD"
+    path = root / relative
+    before = _commit_file(root, base_rev, relative)
+    if before is None and base_rev == "HEAD":
+        return {"phase": "charter-correction", "changed": False, "added": 0}
+    if not path.is_file() or path.is_symlink():
+        raise HandoffError(f"missing real hand-off file: {relative}")
+    index = _common.run_git(root, "ls-files", "--stage", "--", relative)
+    committed = _common.run_git(root, "ls-tree", "HEAD", "--", relative)
+    if index.returncode or committed.returncode:
+        raise HandoffError("unable to read CHARTER.md Git mode")
+    if path.stat().st_mode & 0o111 or any(
+        row.startswith("100755 ") for row in (index.stdout + committed.stdout).splitlines()
+    ):
+        raise HandoffError("CHARTER.md must not be executable")
+    if before is None:
+        raise HandoffError("the fetched program is missing CHARTER.md")
+    normalized = path.read_bytes().replace(b"\r\n", b"\n")
+    if b"\r" in normalized:
+        raise HandoffError("CHARTER.md amendment must not contain a lone carriage return")
+    after = normalized.decode("utf-8")
+    if after == before:
+        return {"phase": "charter-correction", "changed": False, "added": 0}
+    heading_re = re.compile(r"(?m)^## Corrections[ \t]*$")
+    before_match = heading_re.search(before)
+    after_match = heading_re.search(after)
+    if after_match is None:
+        raise HandoffError("CHARTER.md amendments must be appended under ## Corrections")
+    if before_match is not None:
+        before_prefix = before[: before_match.end()]
+        after_prefix = after[: after_match.end()]
+        if after_prefix != before_prefix:
+            raise HandoffError(
+                "CHARTER.md content outside ## Corrections is immutable; append rulings under ## Corrections"
+            )
+        before_tail = before[before_match.end() :]
+        after_tail = after[after_match.end() :]
+    else:
+        prefix = after[: after_match.start()]
+        if not prefix.startswith(before) or prefix[len(before):].strip("\n"):
+            raise HandoffError(
+                "CHARTER.md content outside ## Corrections is immutable; append rulings under ## Corrections"
+            )
+        before_tail = ""
+        after_tail = after[after_match.end() :]
+    if re.search(r"(?m)^[ \t]*#{1,6}(?:[ \t]|$)", _strip_comments(after_tail)):
+        raise HandoffError("CHARTER.md ## Corrections must not add new top-level sections")
+    amendment = after_tail[len(before_tail):]
+    if not after_tail.startswith(before_tail) or (
+        before_tail and not before_tail.endswith("\n") and not amendment.startswith("\n")
+    ):
+        raise HandoffError("CHARTER.md ## Corrections is append-only; existing entries cannot be edited or removed")
+    rulings = []
+    for line in _strip_comments(amendment).splitlines():
+        if not line.strip():
+            continue
+        if line.startswith("- "):
+            rulings.append(line[2:])
+        elif rulings and line.startswith("  "):
+            rulings[-1] += "\n" + line
+        else:
+            raise HandoffError("CHARTER.md ## Corrections entries must start with '- '")
+    if not rulings or any(not ruling.strip() for ruling in rulings):
+        raise HandoffError("CHARTER.md amendment must append nonempty rulings under ## Corrections")
+    for ruling in rulings:
+        _reject_placeholder(ruling, "CHARTER.md ## Corrections")
+    return {"phase": "charter-correction", "changed": True, "added": len(rulings)}
+
+
 def _without_roadmap_mutable_fields(block: str) -> str:
     return re.sub(r"(?m)^(?:Status|Archive|Integrated):.*\n?", "", block).strip()
 
 
 def validate_roadmap(
-    root: Path, project_dir: str = DEFAULT_PROJECT_DIR, *, candidate: Optional[str] = None
+    root: Path, project_dir: str = DEFAULT_PROJECT_DIR, *, candidate: Optional[str] = None,
+    extension_base: Optional[str] = None, approval_state=None,
 ) -> Dict[str, object]:
     """Validate roadmap structure and dependency ordering."""
 
     # A milestone-boundary re-slice keeps its entering inspect or define state.
-    _require_state_one_of(
+    phase = _require_state_one_of(
         root,
         {("roadmap", "active"), ("inspect", "active"), ("define", "active")},
         project_dir,
+        approval_state,
     )
-    if _require_pipeline(root, project_dir)["phase"] == "define":
+    if phase == "define":
         if __package__:
             from . import build_recovery
         else:
@@ -2032,7 +2136,7 @@ def validate_roadmap(
         if reopened:
             raise HandoffError("roadmap re-slice is not legal after intent approval")
     relative = f"{project_dir}/ROADMAP.md"
-    text = _read(root, relative) if candidate is None else candidate
+    text = _read(root, relative) if candidate is None else candidate.replace("\r\n", "\n")
     if re.search(r"(?m)^## Wave |^\|\s*Task\s*\||^Files:\s*", text):
         raise HandoffError("ROADMAP.md must not contain waves, tasks, or file lists")
     # A backticked marker mention is text, not a placeholder (#548).
@@ -2042,20 +2146,23 @@ def validate_roadmap(
     blocks = _milestone_blocks(text)
     ids = [milestone for milestone, _, _, _ in blocks]
     previous = _head_file(root, relative)
-    first = 1
-    if previous:
-        first = int(_milestone_blocks(previous)[0][0][1:])
-    elif project_dir == ".project" and (root / ".project/archive").is_dir():
-        # Converting a single-milestone history must never reuse an archive ID.
-        if __package__:
-            from .archive_milestone import archive_sequence_entries
-        else:
-            from archive_milestone import archive_sequence_entries
-        try:
-            first = max(archive_sequence_entries(root), default=0) + 1
-        except ArchiveError as error:
-            raise HandoffError(str(error)) from error
-    expected = [f"M{number:03d}" for number in range(first, first + len(ids))]
+    baseline = extension_base.replace("\r\n", "\n") if extension_base else previous
+    prior = _milestone_blocks(baseline) if baseline else []
+    expected: List[str] = []
+    for key, _, block, _ in prior:
+        if _roadmap_field(block, "Status", key) not in {"shipped", "abandoned"}:
+            first = int(key[1:])
+            break
+        expected.append(key)
+    else:
+        last = max((int(key[1:]) for key in expected), default=0)
+        first = last + 1
+        if project_dir == ".project" and len(ids) > len(expected):
+            try:
+                first = next_program_number(root, last)
+            except PipelineStateError as error:
+                raise HandoffError(str(error)) from error
+    expected.extend(f"M{first + index:03d}" for index in range(len(ids) - len(expected)))
     if ids != expected:
         raise HandoffError("ROADMAP.md milestone ids must be unique, ordered, and contiguous")
 
@@ -2119,6 +2226,12 @@ def validate_roadmap(
             if milestone not in raw_by_id:
                 raise HandoffError(f"ROADMAP.md removed existing {milestone}")
             new_block = raw_by_id[milestone]
+            if (status == "abandoned" and previous.endswith(old_block) and not previous.endswith("\n")
+                    and len(ids) > len(previous_blocks) and all(
+                        _roadmap_field(raw, "Status", key) in {"shipped", "abandoned"}
+                        for key, raw in previous_blocks.items()
+                    )):
+                old_block += "\n"
             if status == "abandoned" and new_block != old_block:
                 raise HandoffError(f"ROADMAP.md changed abandoned {milestone}")
             shipped_changed = _without_roadmap_mutable_fields(
@@ -3309,7 +3422,18 @@ def parser() -> argparse.ArgumentParser:
     argument_parser = argparse.ArgumentParser(description=__doc__)
     argument_parser.add_argument(
         "phase",
-        choices=("intent", "research", "decide", "roadmap", "patch", "plan", "wave", "final", "effective-contract"),
+        choices=(
+            "intent",
+            "research",
+            "decide",
+            "roadmap",
+            "charter-correction",
+            "patch",
+            "plan",
+            "wave",
+            "final",
+            "effective-contract",
+        ),
     )
     argument_parser.add_argument("--repo", type=Path, required=True)
     argument_parser.add_argument(
@@ -3422,6 +3546,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "research": validate_research,
                 "decide": validate_decide,
                 "roadmap": validate_roadmap,
+                "charter-correction": validate_charter_correction,
                 "patch": validate_patch_findings,
                 "plan": validate_plan,
                 "final": validate_final,

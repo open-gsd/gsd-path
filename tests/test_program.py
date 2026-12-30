@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from scripts import build_state, integration, pipeline_state, program
+from scripts import build_state, check_handoffs, integration, pipeline_state, program, roadmap
 from tests.test_build_state import run_git as git, task_text
 from tests.test_pipeline_state import PIPELINE_STATE_SCRIPT, state_text
 
@@ -204,7 +204,9 @@ class ProgramTests(unittest.TestCase):
                 brief.write_text(draft.replace("Status: pending", "Status: shipped"), encoding="utf-8")
                 self.command(self.repo, "propose", "--brief", str(brief), error="pending")
                 self.assertEqual(git(self.repo, "status", "--porcelain"), "")
-                if not single:
+                if single:
+                    (project / "CHARTER.md").write_text("# Approved charter\n", encoding="utf-8")
+                else:
                     blocked = draft.replace("Depends on: []", "Depends on: [M001]")
                     hidden = draft + "## Milestones\n\n" + block(4, "fourth").replace("Depends on: []", "Depends on: [M999]")
                     for invalid, reason in [(blocked, "dependency-ready"), (hidden, "Milestones section")]:
@@ -212,9 +214,14 @@ class ProgramTests(unittest.TestCase):
                         self.command(self.repo, "propose", "--brief", str(brief), error=reason)
                     charter = project / "CHARTER.md"
                     brief.write_text(draft, encoding="utf-8")
-                    charter.write_text('## Corrections\n- 2026-12-29: "Allow exports."\n', encoding="utf-8")
+                    charter.write_text("# Rewritten\n## Corrections\n", encoding="utf-8")
                     self.command(self.repo, "propose", "--brief", str(brief), error="landed")
-                    git(self.repo, "restore", str(charter))
+                    charter.write_text("## Corrections\n", encoding="utf-8")
+                    if os.name != "nt":  # Git on Windows does not track the executable bit.
+                        charter.chmod(0o755)
+                        self.command(self.repo, "propose", "--brief", str(brief), error="landed")
+                        charter.chmod(0o644)
+                    charter.write_text('## Corrections\n- 2026-12-29: "Allow exports."\n', encoding="utf-8")
                     lessons = project / "LESSONS.md"
                     lessons.write_text("# Lessons\n- Keep it\n", encoding="utf-8")
                     self.command(self.repo, "propose", "--brief", str(brief), error="landed")
@@ -240,6 +247,315 @@ class ProgramTests(unittest.TestCase):
                 self.assertIn("Status: active", roadmap.read_text(encoding="utf-8"))
                 self.assertEqual((old / "manifest.md").read_text(), "immutable")
 
+    def test_backfill_requires_fetched_terminal_history_at_proposal_and_approval(self):
+        from scripts import state_checkpoint
+        from tests.test_program_extension import _roadmap_entry
+
+        project = self.repo / ".project"
+        git(self.repo, "update-ref", "refs/remotes/origin/trunk", "HEAD")
+        git(self.repo, "switch", "-c", "gsd-path/M002")
+        (project / "STATE.md").write_text(state_text(
+            phase="roadmap", status="active", milestone="null", branch="gsd-path/M002",
+            default_branch="trunk"), encoding="utf-8")
+        history = "# Roadmap\n\n## Milestones\n\n" + _roadmap_entry(
+            1, "first", status="shipped", archive=".project/archive/001-first")
+        path = project / "ROADMAP.md"
+        git(self.repo, "config", "core.autocrlf", "false")
+        path.write_bytes(history.encode("utf-8"))
+        self.commit(self.repo)
+        pending_ref = git(self.repo, "rev-parse", "HEAD^")
+        terminal_ref = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "update-ref", "refs/remotes/origin/trunk", terminal_ref)
+        state = pipeline_state.load_state(self.repo)[0]
+        brief = self.root / "brief.md"
+        draft = _roadmap_entry(2, "second", depends="[M001]")
+        brief.write_bytes(draft.encode("utf-8"))
+        sha = "f" * 40
+        candidate = "# Roadmap\n\n## Milestones\n\n" + _roadmap_entry(
+            1, "first", status="shipped", archive=".project/archive/001-first", integrated=sha) + draft
+        second = _roadmap_entry(2, "second", status="shipped", archive=".project/archive/002-second")
+        self.assertIsNone(roadmap.shipped_integrated_prefix(
+            history + second, history.replace("Integrated: null", "Integrated: " + terminal_ref) + second))
+        protected = project / "MEMBERS.md"
+        protected.write_bytes(b"# Unauthorized membership\n")
+        with self.assertRaisesRegex(program.Error, "landed"):
+            program.validate_proposal(self.repo, state, brief=brief)
+        protected.unlink()
+        self.assertEqual(program.validate_proposal(self.repo, state, brief=brief)[2], history + draft)
+        with self.assertRaisesRegex(program.Error, "ancestor"):
+            program.validate_proposal(self.repo, state, candidate=candidate, selected="second")
+        git(self.repo, "update-ref", "refs/remotes/origin/trunk", pending_ref)
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                if missing:
+                    git(self.repo, "update-ref", "-d", "refs/remotes/origin/trunk")
+                with self.assertRaisesRegex(program.Error, "fetched default branch"):
+                    program.validate_proposal(self.repo, state, brief=brief, landing=sha)
+                with self.assertRaisesRegex(program.Error, "fetched default branch"):
+                    program.validate_proposal(self.repo, state, candidate=candidate, selected="second")
+
+        git(self.repo, "rm", ".project/ROADMAP.md")
+        self.commit(self.repo)
+        path.write_bytes(candidate.removesuffix(draft).encode("utf-8"))
+        self.commit(self.repo)
+        with self.assertRaisesRegex(program.Error, "fetched default branch"):
+            program.validate_proposal(self.repo, state, candidate=candidate, selected="second")
+        path.write_bytes(candidate.encode("utf-8"))
+        self.commit(self.repo)
+        head = git(self.repo, "rev-parse", "HEAD")
+        for missing in (False, True):
+            with self.subTest(committed=True, missing=missing):
+                if not missing:
+                    git(self.repo, "update-ref", "refs/remotes/origin/trunk", pending_ref)
+                else:
+                    git(self.repo, "update-ref", "-d", "refs/remotes/origin/trunk")
+                with self.assertRaisesRegex(program.Error, "fetched default branch"):
+                    state_checkpoint.checkpoint_approval(
+                        self.repo, "roadmap", head, selected_milestone="second")
+                self.assertEqual(path.read_bytes(), candidate.encode("utf-8"))
+                with self.assertRaisesRegex(program.Error, "fetched default branch"):
+                    program.validate_proposal(self.repo, state, brief=brief)
+                with self.assertRaisesRegex(check_handoffs.HandoffError, "fetched default branch"):
+                    check_handoffs.validate_charter_correction(self.repo)
+        git(self.repo, "update-ref", "refs/remotes/origin/trunk", terminal_ref)
+        with self.assertRaisesRegex(program.Error, "ancestor"):
+            program.validate_proposal(self.repo, state, candidate=candidate, selected="second")
+
+    def test_finished_history_rejects_archive_additions_and_executable_charter(self):
+        from scripts import state_checkpoint
+        from tests.test_program_extension import _roadmap_entry
+
+        project = self.repo / ".project"
+        git(self.repo, "switch", "-c", "gsd-path/M002")
+        (project / "STATE.md").write_bytes(state_text(
+            phase="roadmap", status="active", milestone="null", branch="gsd-path/M002",
+            default_branch="trunk").encode())
+        history = "# Roadmap\n\n## Milestones\n\n" + _roadmap_entry(
+            1, "first", status="shipped", archive=".project/archive/001-first")
+        path = project / "ROADMAP.md"
+        path.write_bytes(history.encode())
+        self.commit(self.repo)
+        git(self.repo, "push", "origin", "HEAD:trunk")
+        state = pipeline_state.load_state(self.repo)[0]
+        brief = self.root / "brief.md"
+        draft = _roadmap_entry(2, "second", depends="[M001]")
+        brief.write_bytes(draft.encode())
+        for stage in ("untracked", "staged", "committed"):
+            with self.subTest(archive=stage):
+                extra = project / "archive/004-legacy/MANIFEST.md"
+                extra.parent.mkdir(parents=True, exist_ok=True)
+                extra.write_bytes(b"# Extra\n")
+                if stage == "staged":
+                    git(self.repo, "add", ".project/archive")
+                if stage == "committed":
+                    self.commit(self.repo)
+                with self.assertRaisesRegex(program.Error, "landed"):
+                    program.validate_proposal(self.repo, state, brief=brief)
+                with self.assertRaisesRegex(program.Error, "landed"):
+                    program.validate_proposal(self.repo, state, candidate=history + draft, selected="second")
+        with self.assertRaisesRegex(check_handoffs.HandoffError, "landed"):
+            check_handoffs.validate_charter_correction(self.repo)
+        path.write_bytes((history + draft).encode())
+        self.commit(self.repo)
+        with self.assertRaisesRegex(program.Error, "landed"):
+            state_checkpoint.checkpoint_approval(
+                self.repo, "roadmap", git(self.repo, "rev-parse", "HEAD"), selected_milestone="second")
+        binding = project / "REPOSITORY.md"
+        binding.write_bytes(b"Kind: new-github\n")
+        with self.assertRaisesRegex(program.Error, "landed"):
+            state_checkpoint.defer_approval(self.repo, "roadmap", selected_milestone="second")
+        binding.unlink()
+        git(self.repo, "rm", "-r", ".project/archive/004-legacy")
+        self.commit(self.repo)
+        path.write_bytes((history + draft.replace("Status: pending", "Status: abandoned")).encode())
+        with self.assertRaisesRegex(check_handoffs.HandoffError, "landed"):
+            check_handoffs.validate_charter_correction(self.repo)
+        path.write_bytes((history + draft).encode())
+        git(self.repo, "config", "core.filemode", "false")
+        git(self.repo, "update-index", "--chmod=+x", ".project/CHARTER.md")
+        for committed in (False, True):
+            with self.subTest(executable=committed):
+                if committed:
+                    git(self.repo, "commit", "-m", "mode-only change")
+                with self.assertRaisesRegex(check_handoffs.HandoffError, "executable"):
+                    check_handoffs.validate_charter_correction(self.repo)
+                with self.assertRaisesRegex(program.Error, "executable"):
+                    program.validate_proposal(self.repo, state, brief=brief)
+
+    def test_four_digit_dependencies_survive_proposal_and_approval(self):
+        from scripts import state_checkpoint
+        from tests.test_program_extension import _roadmap_entry
+
+        project = self.repo / ".project"
+        git(self.repo, "switch", "-c", "gsd-path/M1000")
+        (project / "STATE.md").write_text(state_text(
+            phase="roadmap", status="active", milestone="null", branch="gsd-path/M1000",
+            default_branch="trunk"), encoding="utf-8")
+        path = project / "ROADMAP.md"
+        history = "# Roadmap\n\n## Milestones\n\n" + _roadmap_entry(
+            999, "prior", status="shipped", archive=".project/archive/999-prior")
+        path.write_text(history, encoding="utf-8")
+        self.commit(self.repo)
+        head = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "push", "origin", "HEAD:trunk")
+        brief = self.root / "brief.md"
+        first = _roadmap_entry(1000, "next-step", depends="[M999]")
+        second = _roadmap_entry(1001, "later", depends="[M1000]")
+        brief.write_text(first + second, encoding="utf-8")
+        result = self.command(self.repo, "propose", "--brief", str(brief))
+        self.assertEqual(result["milestones"], ["M1000", "M1001"])
+        state_checkpoint.checkpoint_approval(self.repo, "roadmap", head, selected_milestone="next-step")
+        self.assertEqual(path.read_text(encoding="utf-8"),
+                         history + first.replace("Status: pending", "Status: active") + second)
+
+    def test_checkout_conversion_preserves_landed_blob_during_extension(self):
+        from scripts import state_checkpoint
+        from tests.test_program_extension import _roadmap_entry
+
+        project = self.repo / ".project"
+        git(self.repo, "switch", "-c", "gsd-path/M002")
+        (project / ".gitattributes").write_bytes(b"ROADMAP.md text eol=crlf\n")
+        (project / "STATE.md").write_bytes(state_text(
+            phase="roadmap", status="active", milestone="null", branch="gsd-path/M002",
+            default_branch="trunk").encode())
+        path = project / "ROADMAP.md"
+        original = ("# Roadmap\n\n## Milestones\n\n" + _roadmap_entry(
+            1, "first", status="shipped", archive=".project/archive/001-first")).encode()
+        path.write_bytes(original)
+        self.commit(self.repo)
+        head = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "push", "origin", "HEAD:trunk")
+        path.unlink()
+        git(self.repo, "restore", ".project/ROADMAP.md")
+        checkout = original.replace(b"\n", b"\r\n")
+        self.assertEqual(path.read_bytes(), checkout)
+        brief = self.root / "brief.md"
+        brief.write_bytes(_roadmap_entry(2, "second", depends="[M001]").encode())
+        self.command(self.repo, "propose", "--brief", str(brief), "--landing", head)
+        expected = checkout.replace(b"Integrated: null", b"Integrated: " + head.encode())
+        self.assertTrue(path.read_bytes().startswith(expected))
+        state_checkpoint.checkpoint_approval(self.repo, "roadmap", head, selected_milestone="second")
+        self.assertTrue(path.read_bytes().startswith(expected))
+        blob = subprocess.check_output(["git", "show", "HEAD:.project/ROADMAP.md"], cwd=self.repo)
+        self.assertTrue(blob.startswith(original.replace(b"Integrated: null", b"Integrated: " + head.encode())))
+
+    def test_unfinished_approval_rechecks_charter_mode_and_fetched_history(self):
+        from scripts import state_checkpoint
+        from tests.test_program_extension import _roadmap_entry
+
+        project = self.repo / ".project"
+        git(self.repo, "switch", "-c", "gsd-path/M002")
+        git(self.repo, "config", "core.filemode", "true" if os.name != "nt" else "false")
+        (project / "STATE.md").write_bytes(state_text(
+            phase="roadmap", status="active", milestone="null", branch="gsd-path/M002",
+            default_branch="trunk").encode())
+        history = "# Roadmap\n\n## Milestones\n\n" + _roadmap_entry(
+            1, "first", status="shipped", archive=".project/archive/001-first")
+        path = project / "ROADMAP.md"
+        path.write_bytes(history.encode())
+        self.commit(self.repo)
+        head = git(self.repo, "rev-parse", "HEAD")
+        ref = "refs/remotes/origin/trunk"
+        git(self.repo, "push", "origin", "HEAD:trunk")
+        path.write_bytes((history + _roadmap_entry(2, "second", depends="[M001]")).encode())
+
+        def approve():
+            state_checkpoint.checkpoint_approval(self.repo, "roadmap", head, selected_milestone="second")
+
+        with mock.patch.object(state_checkpoint, "isolation_checkpoint", side_effect=state_checkpoint.IsolationError("interrupted")):
+            with self.assertRaisesRegex(program.Error, "interrupted"):
+                approve()
+        charter = project / "CHARTER.md"
+        mode = charter.stat().st_mode
+        if os.name != "nt":
+            charter.chmod(mode | 0o100)
+            with self.assertRaisesRegex(program.Error, "executable"):
+                approve()
+            self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+            charter.chmod(mode)
+        git(self.repo, "update-ref", "-d", ref)
+        with self.assertRaisesRegex(program.Error, "fetched"):
+            state_checkpoint.resume_checkpoint(self.repo)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+        git(self.repo, "update-ref", ref, head)
+        self.assertEqual(state_checkpoint.resume_checkpoint(self.repo)["state"]["milestone"], "second")
+
+    def test_archive_gap_and_crlf_history_survive_proposal_and_approval(self):
+        from scripts import state_checkpoint
+        from tests.test_program_extension import _roadmap_entry
+
+        project = self.repo / ".project"
+        git(self.repo, "switch", "-c", "gsd-path/M005")
+        git(self.repo, "config", "core.autocrlf", "false")
+        (project / "STATE.md").write_text(state_text(
+            phase="roadmap", status="active", milestone="null", branch="gsd-path/M005",
+            default_branch="trunk"), encoding="utf-8")
+        old = project / "archive/004-legacy"
+        old.mkdir(parents=True)
+        (old / "manifest.md").write_bytes(b"# Manifest\n")
+        path = project / "ROADMAP.md"
+        landed = ("# Roadmap\n\n## Milestones\n\n" + _roadmap_entry(
+            1, "first", status="shipped", archive=".project/archive/001-first")).replace("\n", "\r\n").encode()
+        path.write_bytes(landed)
+        self.commit(self.repo)
+        head = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "push", "origin", "HEAD:trunk")
+        brief = self.root / "brief.md"
+        first = _roadmap_entry(5, "fifth", depends="[M001]")
+        second = _roadmap_entry(6, "sixth", depends="[M005]")
+        brief.write_text(first + _roadmap_entry(7, "seventh"), encoding="utf-8")
+        self.command(self.repo, "propose", "--brief", str(brief), error="contiguous")
+        brief.write_text(first + second, encoding="utf-8")
+        result = self.command(self.repo, "propose", "--brief", str(brief), "--landing", head)
+        self.assertEqual(result["milestones"], ["M005", "M006"])
+        expected = landed.replace(b"Integrated: null", b"Integrated: " + head.encode())
+        self.assertEqual(path.read_bytes(), expected + (first + second).encode())
+        path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n", 1))
+        with self.assertRaisesRegex(program.Error, "history"):
+            state_checkpoint.checkpoint_approval(self.repo, "roadmap", head, selected_milestone="fifth")
+        path.write_bytes(expected + (first + second).encode())
+        state_checkpoint.checkpoint_approval(self.repo, "roadmap", head, selected_milestone="fifth")
+        self.assertEqual(path.read_bytes(), expected + (first.replace("Status: pending", "Status: active") + second).encode())
+
+        (project / "STATE.md").write_bytes(state_text(
+            phase="inspect", status="active", milestone="fifth", branch="gsd-path/M005",
+            default_branch="trunk").encode())
+        (project / "ROADMAP.before-reslice.md").write_bytes(path.read_bytes())
+        state_checkpoint.checkpoint_approval(
+            self.repo, "roadmap-reslice", git(self.repo, "rev-parse", "HEAD"), selected_milestone="fifth")
+        self.assertTrue(subprocess.check_output(["git", "show", "HEAD:.project/ROADMAP.md"], cwd=self.repo).startswith(expected))
+        (project / "REPOSITORY.md").write_bytes(b"Kind: new-github\n")
+        (project / "ROADMAP.before-reslice.md").write_bytes(path.read_bytes())
+        state_checkpoint.defer_approval(self.repo, "roadmap-reslice", selected_milestone="fifth")
+        self.assertTrue(path.read_bytes().startswith(expected))
+
+    def test_abandoned_entry_keeps_separator_during_reslice_and_handoff(self):
+        from tests.test_program_extension import _roadmap_entry
+
+        project = self.repo / ".project"
+        (project / "STATE.md").write_text(state_text(
+            phase="roadmap", status="active", milestone="null", branch="gsd-path/M001"), encoding="utf-8")
+        first = "# Roadmap\n\n## Milestones\n\n" + _roadmap_entry(
+            1, "first", status="abandoned", archive=".project/archive/001-first")
+        second = _roadmap_entry(2, "second")
+        path = project / "ROADMAP.md"
+        path.write_text(first.rstrip("\n"), encoding="utf-8")
+        self.commit(self.repo)
+        self.assertEqual(check_handoffs.validate_roadmap(self.repo, candidate=first + second)["milestones"],
+                         ["M001", "M002"])
+        before = first + "\n" + second
+        path.write_text(before, encoding="utf-8")
+        self.commit(self.repo)
+        self.assertEqual(check_handoffs.validate_roadmap(self.repo)["milestones"], ["M001", "M002"])
+        self.assertIn("Status: active", roadmap.reslice(before, before, "roadmap", "second"))
+        for separator in ("", "\n\n"):
+            with self.subTest(separator=separator):
+                candidate = first + separator + second
+                with self.assertRaisesRegex(check_handoffs.HandoffError, "changed abandoned"):
+                    check_handoffs.validate_roadmap(self.repo, candidate=candidate)
+                with self.assertRaisesRegex(roadmap.RoadmapError, "abandoned"):
+                    roadmap.reslice(before, candidate, "roadmap", "second")
+
     def test_reslice_after_abandon_for_every_lessons_ending(self):
         project, brief, start = self.repo / ".project", self.root / "brief.md", git(self.repo, "rev-parse", "HEAD")
 
@@ -249,7 +565,9 @@ class ProgramTests(unittest.TestCase):
                 "Scope: in\n- Export\nScope: out\n- None\nSuccess criteria\n1. Export works\n"
                 "Risks\n- Format drift\nOpen questions\n- None\n")
 
+        git(self.repo, "config", "core.autocrlf", "false")
         closed = block(1, "first", "abandoned") + block(2, "second", "shipped")
+        prefix = ("# Roadmap\n\n## Milestones\n\n" + closed).replace("\n", "\r\n").encode()
         brief.write_text(block(3, "third") + block(4, "fourth"), encoding="utf-8")
 
         def run(script, *args):
@@ -266,7 +584,7 @@ class ProgramTests(unittest.TestCase):
             with self.subTest(ending=ending):
                 git(self.repo, "switch", "-C", "gsd-path/M003", start)
                 git(self.repo, "clean", "-fdq")
-                (project / "ROADMAP.md").write_text("# Roadmap\n\n## Milestones\n\n" + closed, encoding="utf-8")
+                (project / "ROADMAP.md").write_bytes(prefix)
                 (project / "LESSONS.md").write_bytes(("# Lessons\n- Keep" + ending).encode())
                 state(milestone="null", phase="define")
                 git(self.repo, "push", "--force", "origin", "HEAD:trunk")
@@ -278,12 +596,18 @@ class ProgramTests(unittest.TestCase):
                     (project / name).write_text("# Demo\n", encoding="utf-8")
                 state(milestone="third", phase="build")
                 run("archive_milestone.py", "abandon", "--slug", "third", "--reason", "stop")
+                self.assertTrue((project / "ROADMAP.md").read_bytes().startswith(prefix))
                 self.assertEqual((project / "LESSONS.md").read_text(encoding="utf-8"),
                                  "# Lessons\n- Keep\n\n- 003-third — abandoned: stop\n")
                 (project / "ROADMAP.before-reslice.md").write_bytes((project / "ROADMAP.md").read_bytes())
                 run("pipeline_state.py", "approve", "--kind", "roadmap-reslice", "--milestone", "fourth",
                     "--expected-head", git(self.repo, "rev-parse", "HEAD"))
                 self.assertEqual(pipeline_state.load_state(self.repo)[0].milestone, "fourth")
+                self.assertTrue((project / "ROADMAP.md").read_bytes().startswith(prefix))
+                (project / "ROADMAP.before-reslice.md").write_bytes((project / "ROADMAP.md").read_bytes())
+                run("pipeline_state.py", "approve", "--kind", "roadmap-reslice", "--milestone", "fourth",
+                    "--expected-head", git(self.repo, "rev-parse", "HEAD"))
+                self.assertTrue((project / "ROADMAP.md").read_bytes().startswith(prefix))
 
     def test_extend_shipped_program(self):
         from scripts import archive_milestone, members, pipeline_git, promote_lookahead, state_checkpoint
@@ -336,7 +660,7 @@ class ProgramTests(unittest.TestCase):
         self.assertEqual(pipeline_state.route_state(repo)["route"]["phase"], "inspect")
         transition("inspection complete", status="done")
         route = pipeline_state.route_state(repo)["route"]
-        self.assertEqual((route["action"], route["phase"], route["mode"]), ("run-phase", "define", "brownfield"))
+        self.assertEqual((route["action"], route["phase"], route["mode"]), ("run-phase", "define", "program-extension"))
         bundle = Path(__file__).resolve().parents[1] / "skills/path"
         router = (bundle / "SKILL.md").read_text(encoding="utf-8").split("explicit extension request")[1]
         script, *args = shlex.split(router.split("```text")[1].split("```")[0])
@@ -449,7 +773,7 @@ class ProgramTests(unittest.TestCase):
         transition("review resumed", status="active")
         self.assertEqual(self.command(repo, "propose", "--brief", str(brief))["status"], "awaiting-approval")
         for slug, text, draft, reason in [
-            ("export", amended, candidate, "landed"),
+            ("export", original + "\n## Extra\n- Nope\n", candidate, "landed"),
             ("export", "replacement", candidate, "landed"),
             ("export", original, candidate.replace("First release", "changed", 1), "history"),
             ("export", original, history + hidden, "landed"),
@@ -459,6 +783,8 @@ class ProgramTests(unittest.TestCase):
                 charter.write_text(text, encoding="utf-8")
                 roadmap.write_text(draft, encoding="utf-8")
                 refuse(reason, slug)
+        charter.write_text(original, encoding="utf-8")
+        roadmap.write_text(candidate, encoding="utf-8")
         git(repo, "commit", "-am", "checkpoint the proposed roadmap")
         state_checkpoint.checkpoint_approval(repo, "roadmap", git(repo, "rev-parse", "HEAD"), selected_milestone="export")
         self.assertEqual(pipeline_state.route_state(repo)["route"]["phase"], "define")
@@ -493,8 +819,26 @@ class ProgramTests(unittest.TestCase):
         git(repo, "add", ".project")
         git(repo, "commit", "-m", "build: abandon milestone export")
         reslice.write_bytes(roadmap.read_bytes())
+        abandoned_head = git(repo, "rev-parse", "HEAD")
+        extra = project / "archive/004-extra/MANIFEST.md"
+        extra.parent.mkdir()
+        extra.write_bytes(b"unapproved\n")
+        git(repo, "add", ".project/archive/004-extra")
+        git(repo, "commit", "-m", "unrelated change after abandonment")
+        with self.assertRaisesRegex(program.Error, "program propose"):
+            state_checkpoint.checkpoint_approval(
+                repo, "roadmap-reslice", git(repo, "rev-parse", "HEAD"), selected_milestone="share")
+        git(repo, "reset", "--keep", abandoned_head)
         state_checkpoint.checkpoint_approval(repo, "roadmap-reslice", git(repo, "rev-parse", "HEAD"), selected_milestone="share")
         self.assertEqual(pipeline_state.load_state(repo)[0].milestone, "share")
+        reslice.write_bytes(roadmap.read_bytes())
+        head = git(repo, "rev-parse", "HEAD")
+        manifest = project / "archive/002-export/MANIFEST.md"
+        manifest.write_bytes(b"changed\n")
+        with self.assertRaisesRegex(program.Error, "archive"):
+            state_checkpoint.checkpoint_approval(repo, "roadmap-reslice", head, selected_milestone="share")
+        git(repo, "restore", ".project/archive/002-export")
+        state_checkpoint.checkpoint_approval(repo, "roadmap-reslice", head, selected_milestone="share")
 
     def test_finish_uses_actual_archive_and_remote_tag_proof(self):
         from tests.test_archive_milestone import ArchiveMilestoneTests

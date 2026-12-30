@@ -260,6 +260,12 @@ def _read_real_file(path: Path, label: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def _extension_roadmap(path: Path) -> str:
+    if path.is_symlink() or not path.is_file():
+        raise PipelineStateError(f"ROADMAP.md must be a real file: {path}")
+    return path.read_bytes().decode("utf-8")
+
+
 def _optional_real_file(path: Path, label: str) -> Optional[str]:
     if not path.exists() and not path.is_symlink():
         return None
@@ -662,6 +668,117 @@ def _next_skill(route: Mapping[str, object]) -> Optional[str]:
     return None
 
 
+def _program_baseline(repo: Path, state: PipelineState, *, reslice: bool = False) -> Optional[tuple[str, str]]:
+    ref = f"refs/remotes/origin/{state.default_branch}"
+    revision = _optional_rev(repo, ref)
+    if revision:
+        shown = _common.run_git(repo, "cat-file", "--filters", f"{revision}:.project/ROADMAP.md")
+        if not shown.returncode and roadmap.program_terminal(shown.stdout):
+            return revision, shown.stdout
+    if reslice:
+        return None
+    path = repo / ".project/ROADMAP.md"
+    if (_optional_rev(repo, "HEAD:.project/ROADMAP.md")
+            or any(event.startswith("program extension started ")
+                   for _, event in _build_recovery()._events(load_state(repo)[1]))
+            or path.is_file() and any(row["fields"].get("Status", (-1, ""))[1] in {"shipped", "abandoned"}
+                                      for row in roadmap.roadmap_blocks(_extension_roadmap(path)))):
+        raise PipelineStateError("program extension requires a finished roadmap on the fetched default branch")
+    return None
+
+
+def _terminal_program_roadmap(
+    resolved: Path,
+    state: PipelineState,
+    lookahead: bool,
+) -> Optional[tuple[str, str]]:
+    if lookahead or state.milestone is not None or state.phase not in {"inspect", "define", "roadmap"}:
+        return None
+    if state.phase == "roadmap":
+        for phase, event in reversed(list(_build_recovery()._events(load_state(resolved)[1]))):
+            if phase != "roadmap" or event in {"roadmap re-slice started", "roadmap started", "program extension roadmap started"}:
+                break
+            if event.startswith("milestone abandoned: "):
+                return None
+    return _program_baseline(resolved, state)
+
+
+def next_program_number(resolved: Path, max_roadmap: int) -> int:
+    project = resolved / ".project"
+    max_archive = 0
+    if (project / "archive").is_dir():
+        if __package__:
+            from .archive_milestone import ArchiveError, archive_sequence_entries
+        else:
+            try:
+                from archive_milestone import ArchiveError, archive_sequence_entries
+            except ModuleNotFoundError:  # pragma: no cover - package imports
+                from scripts.archive_milestone import ArchiveError, archive_sequence_entries
+        try:
+            max_archive = max(archive_sequence_entries(resolved), default=0)
+        except ArchiveError as error:
+            raise PipelineStateError(str(error)) from error
+    return max(max_roadmap, max_archive) + 1
+
+
+def program_extension_status(
+    repo: Path,
+    *,
+    snapshot: Optional[Mapping[str, object]] = None,
+) -> dict[str, object]:
+    """Report whether a shipped program roadmap is verified and ready to extend."""
+    resolved = _repo_root(repo)
+    project = _track_root(resolved, ".project")
+    path = project / "ROADMAP.md"
+    if not path.is_file() or path.is_symlink():
+        raise PipelineStateError("program extension requires ROADMAP.md")
+    text = _read_real_file(path, "ROADMAP.md")
+    terminal = roadmap.program_terminal(text)
+    if snapshot is None:
+        state = load_state(resolved)[0].json()
+        completion = _completion_status(resolved, state, ".project")
+    else:
+        state = snapshot["state"]
+        completion = snapshot["completion"]
+    shipped = bool(state["phase"] == "shipped" and state["status"] == "done" and state["archive"])
+    integrated = completion["status"] == "verified"
+    extendable = bool(terminal and shipped and integrated)
+    result: dict[str, object] = {
+        "roadmap_terminal": terminal,
+        "integrated": integrated,
+        "extendable": extendable,
+        "select_base_status": (
+            "complete" if terminal else roadmap.select_lookahead(text).get("status")
+        ),
+    }
+    if terminal:
+        blocks = roadmap.roadmap_blocks(text)
+        max_roadmap = max((int(block["id"][1:]) for block in blocks), default=0)
+        next_number = next_program_number(resolved, max_roadmap)
+        result["next_id"] = f"M{next_number:03d}"
+        result["next_branch"] = f"gsd-path/M{next_number:03d}"
+    if integrated:
+        proof = completion["proof"]
+        result["ship"] = proof["commit"]
+        result["landing"] = proof["landing"]
+        result["base"] = proof["base"]
+        result["mode"] = proof["mode"]
+    if not extendable:
+        if not terminal:
+            result["reason"] = "program roadmap still has non-terminal milestones"
+        elif not shipped:
+            result["reason"] = (
+                f"program extension requires shipped/done state, got {state['phase']}/{state['status']}"
+            )
+        else:
+            result["reason"] = str(
+                completion.get("reason") or "milestone integration is not verified"
+            )
+    if snapshot is None:
+        result["state"] = state
+    return result
+
+
 def _completion_status(repo: Path, state: Mapping[str, object], project_dir: str) -> dict:
     if project_dir != ".project" or state.get("phase") != "shipped":
         return {"status": "not-shipped"}
@@ -717,7 +834,7 @@ def status_state(repo: Path, project_dir: str = ".project") -> dict[str, object]
         else None
     )
     # The key keeps its name for status consumers; the ref follows STATE.
-    default_branch = load_state(resolved, project_dir)[0].default_branch
+    default_branch = routed["default_branch"]
     origin_main = (
         _optional_rev(resolved, f"refs/remotes/origin/{default_branch}") if has_git else None
     )
@@ -749,6 +866,7 @@ def status_state(repo: Path, project_dir: str = ".project") -> dict[str, object]
                 resolved,
                 {
                     "state": state,
+                    "completion": completion,
                     "route": route,
                     "pending_answers": pending,
                     "pending_error": pending_error,
@@ -1563,7 +1681,19 @@ def _route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]
             )
 
     phase, status = state.phase, state.status
+    try:
+        extension = _terminal_program_roadmap(resolved, state, lookahead) is not None
+    except PipelineStateError as error:
+        return _route_result(state, "block", reason=str(error))
     if phase == "inspect":
+        if status == "done" and extension:
+            return _route_result(
+                state,
+                "run-phase",
+                phase="define",
+                mode="program-extension",
+                reason="state is inspect/done on a terminal program",
+            )
         return _route_result(
             state,
             "run-phase",
@@ -1576,7 +1706,12 @@ def _route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]
             state,
             "run-phase",
             phase="define",
-            reason=f"state is {phase}/{status}",
+            mode="program-extension" if extension else None,
+            reason=(
+                f"state is {phase}/{status} on a terminal program"
+                if extension
+                else f"state is {phase}/{status}"
+            ),
         )
     if phase == "define":
         lane = _intent_lane(track)
@@ -1647,8 +1782,12 @@ def _route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]
             state,
             "run-phase",
             phase="define" if status == "done" else "roadmap",
-            mode="milestone" if status == "done" else "normal",
-            reason=f"state is {phase}/{status}",
+            mode="milestone" if status == "done" else ("extension" if extension else "normal"),
+            reason=(
+                f"state is {phase}/{status} on a terminal program"
+                if status != "done" and extension
+                else f"state is {phase}/{status}"
+            ),
         )
     if phase == "plan" and status == "blocked":
         return _route_result(
@@ -2010,7 +2149,8 @@ def _validate_transition(
         },
         ("decide", "done", "roadmap", "active"): {"roadmap started"},
         ("define", "active", "roadmap", "active"): {
-            "roadmap re-slice started"
+            "roadmap re-slice started",
+            "program extension roadmap started",
         },
         ("define", "done", "plan", "active"): {"planning started"},
         ("decide", "done", "plan", "active"): {"planning started"},
@@ -2115,6 +2255,14 @@ def transition_state(
                 validator(resolved, project_dir)
             except check_handoffs.HandoffError as error:
                 raise PipelineStateError(f"{state.phase} handoff failed: {error}") from error
+        if (project_dir == ".project"
+                and (state.phase, state.status, after.phase, after.status)
+                == ("define", "active", "roadmap", "active")
+                and (finished := _terminal_program_roadmap(resolved, state, False)) is not None):
+            if not _read_real_file(project / "CHARTER.md", "CHARTER.md").strip():
+                raise PipelineStateError("program extension requires CHARTER.md")
+            current = _extension_roadmap(project / "ROADMAP.md")
+            _program().landed_history(resolved, finished, current)
         if (project_dir == ".project" and (state.phase, state.status) == ("plan", "done")
                 and (after.phase, after.status) == ("build", "active")):
             _program().gate(resolved, "build")
@@ -2814,6 +2962,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     program.add_argument("--milestone")
     program.add_argument("--checkout", type=Path)
     program.add_argument("--brief", type=Path)
+    program.add_argument("--landing")
     program.add_argument("--template", type=Path)
     lookahead = subparsers.add_parser("open-lookahead")
     lookahead.add_argument("--repo", required=True, type=Path)
@@ -2869,25 +3018,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 import factory_status
             result = factory_status.snapshot(args.repo, args.project_dir)
         elif args.command == "program-extension":
-            if __package__:
-                from . import factory_status, roadmap
-            else:
-                import factory_status
-                import roadmap
-            resolved = _repo_root(args.repo)
-            state, _, _ = load_state(resolved)
-            path = _track_root(resolved, ".project") / "ROADMAP.md"
-            if not path.is_file():
-                raise PipelineStateError("program extension requires ROADMAP.md")
-            text = _read_real_file(path, "ROADMAP.md")
-            terminal = roadmap.program_terminal(text)
-            shipped = state.phase == "shipped" and state.status == "done" and state.archive
-            result = {
-                "roadmap_terminal": terminal,
-                "extendable": bool(terminal and shipped),
-                "select_base_status": "complete" if terminal else roadmap.select_lookahead(text).get("status"),
-                "state": state.json(),
-            }
+            result = program_extension_status(args.repo)
         elif args.command == "prepare-build-recovery":
             if args.project_dir != ".project":
                 raise PipelineStateError("build recovery requires the active track")
